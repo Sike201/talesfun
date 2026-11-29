@@ -62,6 +62,8 @@ export default function TokenCandlestickChart({
   solUsd,
   livePriceSol = null,
   totalSupply = null,
+  /** Pin mcap headline to the same USD figure as the token stat strip. */
+  liveMarketCapUsd = null,
 }: {
   mint: string;
   ticker?: string;
@@ -70,6 +72,7 @@ export default function TokenCandlestickChart({
   livePriceSol?: number | null;
   /** Current circulating / mint supply (UI units) for market-cap mode. */
   totalSupply?: number | null;
+  liveMarketCapUsd?: number | null;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -441,13 +444,20 @@ export default function TokenCandlestickChart({
     return () => window.removeEventListener("higher:trade-complete", onTradeComplete);
   }, [mint, scalePoint]);
 
-  // Prefer live spot for the headline so it matches the token stat strip
-  // (candle lastClose can lag until the next merge).
+  // Prefer live figures for the headline so they match the token stat strip.
+  // Historical mcap candles use current float × past spots (can spike pre-grad);
+  // the tip must still equal header mcap.
   const headlineValue =
-    metric === "mcap" && !(supply > 0)
-      ? null
+    metric === "mcap"
+      ? liveMarketCapUsd != null && liveMarketCapUsd > 0
+        ? liveMarketCapUsd
+        : supply > 0 && livePriceSol != null && livePriceSol > 0
+          ? scalePoint(livePriceSol, "mcap", solUsdRate, supply)
+          : supply > 0
+            ? lastClose
+            : null
       : livePriceSol != null && livePriceSol > 0
-        ? scalePoint(livePriceSol, metric, solUsdRate, supply)
+        ? scalePoint(livePriceSol, "price", solUsdRate, supply)
         : lastClose;
   const headline =
     headlineValue != null

@@ -743,26 +743,29 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
 
   if (!token) {
     return validMintPk ? (
-      <div className="min-h-screen px-6 py-8 max-w-6xl mx-auto">
-        <div className="flex gap-4 mb-6 animate-pulse">
-          <div className="w-12 h-12 rounded-lg bg-gray-200" />
+      <div data-tales-page className="min-h-screen bg-[#0a0a0a] px-6 py-8 max-w-6xl mx-auto">
+        <div className="mb-6 flex gap-4 animate-pulse">
+          <div className="h-12 w-12 rounded-lg bg-white/[0.08]" />
           <div className="flex-1 space-y-2 pt-1">
-            <div className="h-5 bg-gray-200 rounded w-48" />
-            <div className="h-3 bg-gray-100 rounded w-32" />
+            <div className="h-5 w-48 rounded bg-white/[0.08]" />
+            <div className="h-3 w-32 rounded bg-white/[0.05]" />
           </div>
         </div>
-        <div className="grid lg:grid-cols-3 gap-6">
-          <div className="lg:col-span-2 space-y-4">
-            <div className="h-36 bg-gray-100 rounded-lg" />
-            <div className="h-52 bg-gray-100 rounded-lg" />
+        <div className="grid gap-6 lg:grid-cols-3">
+          <div className="space-y-4 lg:col-span-2">
+            <div className="h-36 rounded-2xl bg-white/[0.06] ring-1 ring-white/[0.06]" />
+            <div className="h-52 rounded-2xl bg-white/[0.05] ring-1 ring-white/[0.05]" />
           </div>
-          <div className="h-80 bg-gray-100 rounded-xl" />
+          <div className="h-80 rounded-2xl bg-white/[0.06] ring-1 ring-white/[0.06]" />
         </div>
-        <p className="text-center text-xs text-gray-400 mt-6">Loading token…</p>
+        <p className="mt-6 text-center text-xs text-white/35">Loading token…</p>
       </div>
     ) : (
-      <div className="flex items-center justify-center min-h-[60vh]">
-        <p className="text-sm text-gray-400 animate-pulse">Loading token...</p>
+      <div
+        data-tales-page
+        className="flex min-h-[60vh] items-center justify-center bg-[#0a0a0a]"
+      >
+        <p className="animate-pulse text-sm text-white/40">Loading token…</p>
       </div>
     );
   }
@@ -977,6 +980,16 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                   Thin
                 </span>
               ) : null}
+              {displayLiqUsd != null &&
+              displayMarketCapUsd > 0 &&
+              displayLiqUsd > displayMarketCapUsd ? (
+                <span
+                  className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-white/45"
+                  title="Pool TVL (≈2× SOL reserve) can exceed circulating mcap after graduation burns shrink supply. Header mcap uses live mint supply × spot — not the stale 1B token_state supply."
+                >
+                  &gt; mcap
+                </span>
+              ) : null}
             </p>
           </div>
           <div>
@@ -994,7 +1007,10 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
               ticker={token.ticker}
               solUsd={solUsd}
               livePriceSol={displayPriceSol > 0 ? displayPriceSol : null}
-              totalSupply={displaySupplyUi}
+              totalSupply={displaySupplyUi > 0 ? displaySupplyUi : null}
+              liveMarketCapUsd={
+                displayMarketCapUsd > 0 ? displayMarketCapUsd : null
+              }
             />
 
             <TokenGraduatedFeed
@@ -1317,6 +1333,11 @@ function BondingPhasePage({
               totalSupply={
                 Number.isFinite(token.totalSupply) && token.totalSupply > 0
                   ? token.totalSupply
+                  : null
+              }
+              liveMarketCapUsd={
+                Number.isFinite(displayMcapUsd) && displayMcapUsd > 0
+                  ? displayMcapUsd
                   : null
               }
             />
