@@ -1376,12 +1376,12 @@ function LeveragePanel({
           {
             id: "long" as const,
             label: "Long",
-            icon: <OmnipairLongIcon className="size-7" />,
+            icon: <OmnipairLongIcon className="size-4" />,
           },
           {
             id: "short" as const,
             label: "Short",
-            icon: <OmnipairShortIcon className="size-7" />,
+            icon: <OmnipairShortIcon className="size-4" />,
           },
         ]}
         value={direction}
