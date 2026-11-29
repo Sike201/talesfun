@@ -32,7 +32,10 @@ import { useWalletBalances } from "@/hooks/useWalletBalances";
 import { useMintHolderCount } from "@/hooks/useMintHolderCount";
 import { useOmnipairPoolState } from "@/hooks/useOmnipairPoolState";
 import { lamportsStrToSol, volume24hUsdFormatted } from "@/lib/volume24h";
-import { requestTokenPhaseSync } from "@/lib/requestTokenPhaseSync";
+import {
+  requestTokenGraduationSync,
+  requestTokenPhaseSync,
+} from "@/lib/requestTokenPhaseSync";
 import TokenCandlestickChart from "@/components/ui/TokenCandlestickChart";
 import TradingInterface from "@/components/ui/TradingInterface";
 import TokenGraduatedFeed from "@/components/token/TokenGraduatedFeed";
@@ -49,6 +52,7 @@ import {
   marketCapUsdFromSpot,
 } from "@/lib/marketStats";
 import { readLocalTradeHistory } from "@/lib/recentActivityLocal";
+import { getTokenSupplyCached } from "@/lib/rpcClientCache";
 
 /** Row shape from Supabase / GET /api/tokens/[mint]/trades */
 type TradeHistoryRow = {
@@ -421,9 +425,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
           timed("sol_usd", fetch("/api/sol-usd").then(r => r.json())),
           timed(
             "mint_supply",
-            connection
-              .getTokenSupply(new PublicKey(canonicalMint))
-              .catch(() => null)
+            getTokenSupplyCached(connection, new PublicKey(canonicalMint)).catch(
+              () => null
+            )
           ),
         ]);
 
@@ -476,6 +480,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
 
         setToken(next);
         requestTokenPhaseSync(canonicalMint);
+        if (next.phase === "graduated") {
+          requestTokenGraduationSync(canonicalMint);
+        }
 
         const slowest = timings.reduce(
           (a, b) => (a.ms >= b.ms ? a : b),
@@ -524,7 +531,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
 
     async function refreshMintSupply() {
       try {
-        const supply = await connection.getTokenSupply(validMintPk!);
+        const supply = await getTokenSupplyCached(connection, validMintPk!);
         const ui =
           supply.value.uiAmount != null && supply.value.uiAmount > 0
             ? supply.value.uiAmount
@@ -679,7 +686,8 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
               next = { ...next, totalSupply: liveSupply };
             } else {
               try {
-                const supply = await connection.getTokenSupply(
+                const supply = await getTokenSupplyCached(
+                  connection,
                   new PublicKey(canonicalMint)
                 );
                 const ui =
@@ -710,6 +718,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             next = applyTokenMarketCapUsd(next, su);
             setToken(next);
             requestTokenPhaseSync(canonicalMint);
+            if (next.phase === "graduated") {
+              requestTokenGraduationSync(canonicalMint);
+            }
           })(),
           refetchTradesAndVol(canonicalMint),
         ]);
@@ -1120,7 +1131,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                       const [pda] = getTokenStatePDA(mintPk);
                       const [stateRes, supplyRes] = await Promise.all([
                         (program.account as any).tokenState.fetch(pda),
-                        connection.getTokenSupply(mintPk).catch(() => null),
+                        getTokenSupplyCached(connection, mintPk).catch(() => null),
                       ]);
                       const su =
                         typeof solUsd === "number" && solUsd > 0 ? solUsd : undefined;
@@ -1138,6 +1149,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                       }
                       setToken(applyTokenMarketCapUsd(next, solUsd));
                       void requestTokenPhaseSync(token.mint);
+                      requestTokenGraduationSync(token.mint, {
+                        bootstrapSignature: sig,
+                      });
                     } catch (e) {
                       console.error(e);
                       toast.error(

@@ -44,6 +44,28 @@ export type FetchOmnipairPoolSnapshotResult =
   | { ok: true; data: OmnipairPoolSnapshot }
   | { ok: false; message: string };
 
+type SnapshotCacheEntry = {
+  expiresAt: number;
+  value: FetchOmnipairPoolSnapshotResult;
+};
+
+const snapshotCache = new Map<string, SnapshotCacheEntry>();
+const snapshotInFlight = new Map<string, Promise<FetchOmnipairPoolSnapshotResult>>();
+
+function snapshotKey(
+  connection: Connection,
+  pairAddress: string,
+  projectMintAddress: string,
+  walletPubkey: PublicKey | null
+): string {
+  return [
+    (connection.rpcEndpoint || "rpc").toLowerCase(),
+    pairAddress.trim(),
+    projectMintAddress.trim(),
+    walletPubkey?.toBase58() || "",
+  ].join("|");
+}
+
 function getReadOnlyOmnipairProgram(connection: Connection): Program<Omnipair> {
   const dummyWallet = {
     publicKey: PublicKey.default,
@@ -245,4 +267,39 @@ export async function fetchOmnipairPoolSnapshot(
     projectMintAddress,
     walletPubkey
   );
+}
+
+export async function fetchOmnipairPoolSnapshotCached(
+  connection: Connection,
+  pairAddress: string,
+  projectMintAddress: string,
+  walletPubkey: PublicKey | null,
+  ttlMs = 5_000
+): Promise<FetchOmnipairPoolSnapshotResult> {
+  const key = snapshotKey(connection, pairAddress, projectMintAddress, walletPubkey);
+  const now = Date.now();
+  const cached = snapshotCache.get(key);
+  if (cached && cached.expiresAt > now) return cached.value;
+
+  const inFlight = snapshotInFlight.get(key);
+  if (inFlight) return inFlight;
+
+  const req = fetchOmnipairPoolSnapshot(
+    connection,
+    pairAddress,
+    projectMintAddress,
+    walletPubkey
+  )
+    .then((res) => {
+      snapshotCache.set(key, { value: res, expiresAt: Date.now() + ttlMs });
+      snapshotInFlight.delete(key);
+      return res;
+    })
+    .catch((e) => {
+      snapshotInFlight.delete(key);
+      throw e;
+    });
+
+  snapshotInFlight.set(key, req);
+  return req;
 }

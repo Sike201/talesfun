@@ -70,10 +70,13 @@ export async function GET(request: NextRequest) {
   }
 
   const skipBonding = request.nextUrl.searchParams.get("skipBonding") === "1";
+  const forceBondingBackfill =
+    request.nextUrl.searchParams.get("forceBondingBackfill") === "1";
   const warmEnough = mintFilter
     ? (sums.get(mintFilter) ?? BigInt(0)) > BigInt(0)
     : sums.size > 0;
-  if (mintFilter && !skipBonding && !warmEnough) {
+  // Keep bonding scans off the default request path; run via cron or explicit force flag.
+  if (mintFilter && !skipBonding && forceBondingBackfill && !warmEnough) {
     try {
       const connection = getIndexerRpcConnection();
       const bonding = await indexBondingTradesForMint(connection, mintFilter, {
@@ -101,6 +104,7 @@ export async function GET(request: NextRequest) {
     console.info("[volume24h] skip bonding backfill", {
       mint: mintFilter,
       skipBonding,
+      forceBondingBackfill,
       warmEnough,
     });
   }

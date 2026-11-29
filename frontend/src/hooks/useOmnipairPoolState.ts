@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import {
-  fetchOmnipairPoolSnapshot,
+  fetchOmnipairPoolSnapshotCached,
   type OmnipairPoolSnapshot,
 } from "@/lib/omnipairPoolState";
 
@@ -44,7 +44,7 @@ export function useOmnipairPoolState(params: {
     }
     setLoading(true);
     setError(null);
-    const res = await fetchOmnipairPoolSnapshot(
+    const res = await fetchOmnipairPoolSnapshotCached(
       connection,
       pairAddress,
       projectMint,

@@ -17,6 +17,7 @@ import {
   getTokenStatePDA,
 } from "@/lib/program";
 import { sendBootstrapOmnipairPoolTx } from "@/lib/omnipairBootstrap";
+import { syncGraduationMetricsForMint } from "@/lib/graduationMetrics";
 
 /** JSON array of 64 secret key bytes (same format as Solana CLI keypair export). */
 export function loadBootstrapKeeperKeypair(): Keypair | null {
@@ -151,6 +152,16 @@ export async function runOmnipairBootstrapKeeperCycle(options?: {
         mint,
         ticker,
         lpUri,
+      });
+      await syncGraduationMetricsForMint({
+        connection,
+        mint,
+        bootstrapSignature: sig,
+      }).catch((e) => {
+        console.warn("[omnipair keeper] graduation metrics sync failed", {
+          mint: mintStr,
+          error: e instanceof Error ? e.message : String(e),
+        });
       });
       result.succeeded.push({ mint: mintStr, signature: sig });
     } catch (e) {

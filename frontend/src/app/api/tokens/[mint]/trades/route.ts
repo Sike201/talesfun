@@ -90,6 +90,7 @@ export async function GET(
     const offset = parseInt(searchParams.get("offset") || "0", 10);
     const skipChain = searchParams.get("skipChain") === "1";
     const forceSync = searchParams.get("sync") === "1";
+    const syncBonding = searchParams.get("syncBonding") === "1";
     const gammPool = searchParams.get("gammPool")?.trim() || undefined;
 
     const bySig = collectKnownRows(mint);
@@ -104,8 +105,9 @@ export async function GET(
     const warmEnough = bySig.size >= Math.min(5, limit);
     const shouldSyncOmnipair =
       !skipChain && (forceSync || bySig.size === 0 || !warmEnough);
-    const shouldSyncBonding =
-      !skipChain && (forceSync || bySig.size === 0);
+    // Bonding backfill moved off the request critical path. Keep it opt-in on this route
+    // so normal token page loads are not blocked by expensive historical scans.
+    const shouldSyncBonding = !skipChain && (forceSync || syncBonding);
 
     let source: "supabase" | "chain" | "merged" =
       bySig.size > 0 ? "supabase" : "supabase";
@@ -189,6 +191,7 @@ export async function GET(
       console.info("[trade-history] warm supabase fast-path", {
         mint,
         rows: bySig.size,
+        bondingBackfill: "disabled_by_default",
         ms: Date.now() - started,
       });
     }

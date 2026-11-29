@@ -6,6 +6,14 @@ import {
   getTokenStatePDA,
 } from "@/lib/program";
 import { supabaseAdmin } from "@/lib/supabase-server";
+import { syncGraduationMetricsForMint } from "@/lib/graduationMetrics";
+import {
+  loadBootstrapKeeperKeypair,
+  runOmnipairBootstrapKeeperCycle,
+} from "@/lib/omnipairBootstrapKeeper";
+
+const bootstrapAttemptByMint = new Map<string, number>();
+const AUTO_BOOTSTRAP_COOLDOWN_MS = 30_000;
 
 /**
  * POST /api/tokens/[mint]/sync-phase
@@ -14,7 +22,7 @@ import { supabaseAdmin } from "@/lib/supabase-server";
  * No wallet signature — safe to call after trades or page load.
  */
 export async function POST(
-  _req: NextRequest,
+  req: NextRequest,
   ctx: { params: Promise<{ mint: string }> }
 ) {
   const { mint: rawMint } = await ctx.params;
@@ -54,11 +62,54 @@ export async function POST(
       });
     }
 
+    const autoBootstrap =
+      req.nextUrl.searchParams.get("bootstrap") !== "0" &&
+      req.headers.get("x-auto-bootstrap") !== "0";
+
+    const gammIsDefault = (state.gammPool as PublicKey).equals(PublicKey.default);
+
+    const shouldAttemptBootstrapNow = () => {
+      const now = Date.now();
+      const last = bootstrapAttemptByMint.get(mint) ?? 0;
+      if (now - last < AUTO_BOOTSTRAP_COOLDOWN_MS) return false;
+      bootstrapAttemptByMint.set(mint, now);
+      return true;
+    };
+
     if (row.phase === chainPhase) {
-      return Response.json({
+      const out: Record<string, unknown> = {
         ok: true,
         synced: false,
         phase: chainPhase,
+      };
+      if (chainPhase === "graduated") {
+        try {
+          out.graduation = await syncGraduationMetricsForMint({
+            connection,
+            mint: mintPk,
+          });
+        } catch (e) {
+          out.graduationSyncError = e instanceof Error ? e.message : String(e);
+        }
+      }
+      if (chainPhase === "graduated" && gammIsDefault && autoBootstrap) {
+        if (shouldAttemptBootstrapNow()) {
+          const keeper = loadBootstrapKeeperKeypair();
+          if (keeper) {
+            try {
+              out.bootstrap = await runOmnipairBootstrapKeeperCycle({ maxMints: 1 });
+            } catch (e) {
+              out.bootstrapError = e instanceof Error ? e.message : String(e);
+            }
+          } else {
+            out.bootstrapSkipped = "keeper_not_configured";
+          }
+        } else {
+          out.bootstrapSkipped = "cooldown";
+        }
+      }
+      return Response.json({
+        ...out,
       });
     }
 
@@ -71,12 +122,42 @@ export async function POST(
       return Response.json({ error: upErr.message }, { status: 500 });
     }
 
-    return Response.json({
+    const out: Record<string, unknown> = {
       ok: true,
       synced: true,
       phase: chainPhase,
       previousPhase: row.phase,
-    });
+    };
+
+    if (chainPhase === "graduated") {
+      try {
+        out.graduation = await syncGraduationMetricsForMint({
+          connection,
+          mint: mintPk,
+        });
+      } catch (e) {
+        out.graduationSyncError = e instanceof Error ? e.message : String(e);
+      }
+    }
+
+    if (chainPhase === "graduated" && gammIsDefault && autoBootstrap) {
+      if (shouldAttemptBootstrapNow()) {
+        const keeper = loadBootstrapKeeperKeypair();
+        if (keeper) {
+          try {
+            out.bootstrap = await runOmnipairBootstrapKeeperCycle({ maxMints: 1 });
+          } catch (e) {
+            out.bootstrapError = e instanceof Error ? e.message : String(e);
+          }
+        } else {
+          out.bootstrapSkipped = "keeper_not_configured";
+        }
+      } else {
+        out.bootstrapSkipped = "cooldown";
+      }
+    }
+
+    return Response.json(out);
   } catch (e) {
     console.error("[sync-phase]", mint, e);
     return Response.json(
