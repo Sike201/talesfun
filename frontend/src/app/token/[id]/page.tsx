@@ -991,16 +991,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                   Thin
                 </span>
               ) : null}
-              {displayLiqUsd != null &&
-              displayMarketCapUsd > 0 &&
-              displayLiqUsd > displayMarketCapUsd ? (
-                <span
-                  className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-white/45"
-                  title="Pool TVL (≈2× SOL reserve) can exceed circulating mcap after graduation burns shrink supply. Header mcap uses live mint supply × spot — not the stale 1B token_state supply."
-                >
-                  &gt; mcap
-                </span>
-              ) : null}
             </p>
           </div>
           <div>
