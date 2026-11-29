@@ -87,7 +87,6 @@ function TalesSegmentToggle<T extends string>({
   value,
   onChange,
   disabled,
-  tone = "neutral",
 }: {
   options: [
     { id: T; label: string; icon?: ReactNode },
@@ -96,24 +95,11 @@ function TalesSegmentToggle<T extends string>({
   value: T;
   onChange: (v: T) => void;
   disabled?: boolean;
-  tone?: "neutral" | "signed";
 }) {
   return (
     <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-white/[0.08] bg-white/[0.06]">
-      {options.map((opt, i) => {
+      {options.map(opt => {
         const active = value === opt.id;
-        const signed =
-          tone === "signed"
-            ? i === 0
-              ? active
-                ? "bg-emerald-500/15 text-emerald-300"
-                : "bg-[#0c0c0c] text-white/40 hover:text-white/60"
-              : active
-                ? "bg-red-500/15 text-red-300"
-                : "bg-[#0c0c0c] text-white/40 hover:text-white/60"
-            : active
-              ? "bg-white/[0.08] text-white"
-              : "bg-[#0c0c0c] text-white/40 hover:text-white/60";
         return (
           <button
             key={opt.id}
@@ -122,7 +108,9 @@ function TalesSegmentToggle<T extends string>({
             onClick={() => onChange(opt.id)}
             className={cn(
               "inline-flex items-center justify-center gap-2 px-2 py-2.5 text-sm font-semibold transition-colors disabled:opacity-50",
-              signed
+              active
+                ? "bg-white/[0.08] text-white"
+                : "bg-[#0c0c0c] text-white/40 hover:text-white/60"
             )}
           >
             {opt.icon ? (
@@ -134,6 +122,80 @@ function TalesSegmentToggle<T extends string>({
               </span>
             ) : null}
             {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Separate Long / Short tickets — premium side picker. */
+function TalesSideTickets({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: "long" | "short";
+  onChange: (v: "long" | "short") => void;
+  disabled?: boolean;
+}) {
+  const sides = [
+    {
+      id: "long" as const,
+      label: "Long",
+      Icon: OmnipairLongIcon,
+      active:
+        "border-emerald-400/35 bg-gradient-to-b from-emerald-500/[0.22] to-emerald-500/[0.08] text-emerald-300 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]",
+      idle: "border-white/[0.07] bg-white/[0.03] text-white/45 hover:border-emerald-400/20 hover:bg-emerald-500/[0.06] hover:text-emerald-300/80",
+      coinActive: "bg-emerald-400 text-black",
+      coinIdle: "bg-white/[0.06] text-white/45",
+    },
+    {
+      id: "short" as const,
+      label: "Short",
+      Icon: OmnipairShortIcon,
+      active:
+        "border-red-400/35 bg-gradient-to-b from-red-500/[0.22] to-red-500/[0.08] text-red-300 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]",
+      idle: "border-white/[0.07] bg-white/[0.03] text-white/45 hover:border-red-400/20 hover:bg-red-500/[0.06] hover:text-red-300/80",
+      coinActive: "bg-red-400 text-black",
+      coinIdle: "bg-white/[0.06] text-white/45",
+    },
+  ];
+
+  return (
+    <div
+      role="group"
+      aria-label="Side"
+      className="grid grid-cols-2 gap-2"
+    >
+      {sides.map(side => {
+        const active = value === side.id;
+        return (
+          <button
+            key={side.id}
+            type="button"
+            aria-pressed={active}
+            disabled={disabled}
+            onClick={() => onChange(side.id)}
+            className={cn(
+              "group relative flex h-12 items-center gap-2.5 overflow-hidden rounded-2xl border px-3 text-left transition-[color,background-color,border-color,transform] duration-200 ease-out",
+              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25",
+              "active:scale-[0.985] disabled:pointer-events-none disabled:opacity-45",
+              active ? side.active : side.idle
+            )}
+          >
+            <span
+              aria-hidden
+              className={cn(
+                "grid size-7 shrink-0 place-items-center rounded-full transition-colors duration-200",
+                active ? side.coinActive : side.coinIdle
+              )}
+            >
+              <side.Icon className="size-3.5" />
+            </span>
+            <span className="text-[15px] font-semibold tracking-tight">
+              {side.label}
+            </span>
           </button>
         );
       })}
@@ -1370,21 +1432,9 @@ function LeveragePanel({
 
   return (
     <div className="space-y-2.5">
-      <TalesSegmentToggle
-        tone="signed"
-        options={[
-          {
-            id: "long" as const,
-            label: "Long",
-            icon: <OmnipairLongIcon className="size-4" />,
-          },
-          {
-            id: "short" as const,
-            label: "Short",
-            icon: <OmnipairShortIcon className="size-4" />,
-          },
-        ]}
+      <TalesSideTickets
         value={direction}
+        disabled={loading}
         onChange={d => {
           if (hasOpen && openPos && d !== openPos.direction) {
             toast("Close your open position before flipping side");
@@ -1397,7 +1447,6 @@ function LeveragePanel({
 
       {hasOpen ? (
         <TalesSegmentToggle
-          tone="neutral"
           options={[
             { id: "open" as const, label: "Open" },
             { id: "close" as const, label: "Close" },
