@@ -14,6 +14,7 @@ import { ChevronDown } from "lucide-react";
 import toast from "react-hot-toast";
 import type { Trade } from "@/types";
 import { cn, formatNumber, formatUSD, shortenAddress } from "@/lib/utils";
+import { OmnipairSideCoin } from "@/components/ui/OmnipairSideIcons";
 import {
   dismissOpenPosition,
   listOpenPositions,
@@ -245,23 +246,17 @@ export default function TokenPositionsList({
     if (!onChain || !omnipairPoolSnapshot || !connectedWallet) return [];
     const projectIs0 = onChain.token0.equals(omnipairPoolSnapshot.projectMint);
     const debtProject = projectIs0 ? onChain.debt0Raw : onChain.debt1Raw;
-    const collSol = NATIVE_MINT.equals(onChain.token0)
-      ? onChain.collateral0
-      : onChain.collateral1;
-    const debtSol = NATIVE_MINT.equals(onChain.token0)
-      ? onChain.debt0Raw
-      : onChain.debt1Raw;
     const isShort = debtProject > BigInt(0);
-    const isLongLev =
-      !isShort && debtSol > BigInt(0) && collSol === BigInt(0);
-    if (!isShort && !isLongLev) return [];
+    // Never infer synthetic "long" from debt-only state. Borrow positions can carry
+    // SOL debt and must not be rendered as leverage longs unless explicitly opened.
+    if (!isShort) return [];
     return [
       {
         id: "onchain-trade",
         mint,
         wallet: connectedWallet,
         kind: "trade" as const,
-        direction: (isShort ? "short" : "long") as "long" | "short",
+        direction: "short" as const,
         leverage: 0,
         marginUi: 0,
         entrySpotSol: spotSol,
@@ -516,7 +511,13 @@ export default function TokenPositionsList({
         >
           <span className="flex min-w-0 items-center gap-2">
             <TokenAvatar src={projectIcon} fallback={ticker} />
-            <span className="truncate text-[13px] font-medium text-white/90">
+            <OmnipairSideCoin direction={p.direction} />
+            <span
+              className={cn(
+                "truncate text-[13px] font-medium",
+                p.direction === "long" ? "text-emerald-400" : "text-red-400"
+              )}
+            >
               {lev}
               {sideLabel} {ticker}
             </span>

@@ -152,6 +152,36 @@ function applySlippageFloor(raw: bigint, slipBps: number): bigint {
 }
 
 /**
+ * UI helper: approximate minimum SOL a sell can receive after Omnipair utilization
+ * haircut + platform fee model + user slippage setting.
+ */
+export function quoteOmnipairSellMinSolUi(params: {
+  snapshot: OmnipairPoolSnapshot;
+  amountUi: number;
+  slippagePercent: number;
+}): number {
+  const { snapshot, amountUi, slippagePercent } = params;
+  if (!(amountUi > 0) || !Number.isFinite(amountUi)) return 0;
+  const amountIn = BigInt(
+    Math.floor(amountUi * 10 ** snapshot.projectTokenDecimals)
+  );
+  if (amountIn <= BigInt(0)) return 0;
+  const rProj = BigInt(snapshot.reserveProjectRaw);
+  const rSol = BigInt(snapshot.reserveSolRaw);
+  if (rProj <= BigInt(0) || rSol <= BigInt(0)) return 0;
+  const expectedOut = quoteSellSolOutCpmm(rProj, rSol, amountIn);
+  if (expectedOut <= BigInt(0)) return 0;
+  const afterUtil = (expectedOut * BigInt(18)) / BigInt(100);
+  const afterFee = (afterUtil * BigInt(9700)) / BigInt(10_000);
+  const minAmountOut = applySlippageFloor(
+    afterFee,
+    slipBpsFromPercent(slippagePercent)
+  );
+  if (minAmountOut <= BigInt(0)) return 0;
+  return Number(minAmountOut) / 1e9;
+}
+
+/**
  * Constant-product SOL out for **sell** (project token → WSOL), same invariant as xy=k vaults:
  * Δy = y * Δx / (x + Δx) with x = project reserve (raw), y = WSOL reserve (raw), Δx = token in (raw).
  *
@@ -775,6 +805,20 @@ export async function buildOmnipairSwapIxs(
     }
   }
 
+  // Always unwrap WSOL back to native SOL after sells.
+  // Buy flow keeps WSOL lifecycle internal to wrap/swap operations.
+  if (side === "sell" && !tempWsolKp) {
+    ixs.push(
+      createCloseAccountInstruction(
+        userWsolAccount,
+        owner,
+        owner,
+        [],
+        TOKEN_PROGRAM_ID
+      )
+    );
+  }
+
   // Ephemeral WSOL → unwrap native SOL back to the wallet after the swap.
   if (tempWsolKp) {
     ixs.push(
@@ -806,7 +850,7 @@ export async function buildOmnipairSwapIxs(
  * Build and submit an Omnipair `swap` for this launchpad pool (WSOL ↔ project token).
  *
  * **Buy:** wraps SOL → WSOL ATA (`SystemProgram.transfer` + `syncNative`), swaps WSOL → token.
- * **Sell:** swaps token → WSOL; output stays in the wallet WSOL ATA (native SOL unwrap is optional / wallet UI).
+ * **Sell:** swaps token → WSOL, then closes WSOL account so proceeds settle as native SOL.
  */
 export async function sendOmnipairSwapTx(
   params: SendOmnipairSwapTxParams
