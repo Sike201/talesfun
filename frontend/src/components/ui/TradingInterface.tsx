@@ -114,18 +114,6 @@ function TalesSegmentToggle<T extends string>({
             : active
               ? "bg-white/[0.08] text-white"
               : "bg-[#0c0c0c] text-white/40 hover:text-white/60";
-        const coinTone =
-          tone === "signed"
-            ? i === 0
-              ? active
-                ? "bg-emerald-500 text-white"
-                : "bg-white/[0.08] text-white/55"
-              : active
-                ? "bg-red-500 text-white"
-                : "bg-white/[0.08] text-white/55"
-            : active
-              ? "bg-white/20 text-white"
-              : "bg-white/[0.08] text-white/55";
         return (
           <button
             key={opt.id}
@@ -140,10 +128,7 @@ function TalesSegmentToggle<T extends string>({
             {opt.icon ? (
               <span
                 aria-hidden
-                className={cn(
-                  "grid size-7 shrink-0 place-items-center rounded-full",
-                  coinTone
-                )}
+                className="grid size-7 shrink-0 place-items-center"
               >
                 {opt.icon}
               </span>
@@ -1391,12 +1376,12 @@ function LeveragePanel({
           {
             id: "long" as const,
             label: "Long",
-            icon: <OmnipairLongIcon className="size-4" />,
+            icon: <OmnipairLongIcon className="size-7" />,
           },
           {
             id: "short" as const,
             label: "Short",
-            icon: <OmnipairShortIcon className="size-4" />,
+            icon: <OmnipairShortIcon className="size-7" />,
           },
         ]}
         value={direction}
