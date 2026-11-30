@@ -24,7 +24,8 @@ export type CanonicalTradeRow = {
 };
 
 export async function upsertCanonicalTrade(
-  row: CanonicalTradeRow
+  row: CanonicalTradeRow,
+  opts?: { ignoreDuplicates?: boolean }
 ): Promise<{ ok: true; id?: string } | { ok: false; error: string }> {
   // Always journal locally so charts work even when Supabase is down.
   try {
@@ -36,9 +37,12 @@ export async function upsertCanonicalTrade(
   try {
     const { data, error } = await supabaseAdmin
       .from("trades")
-      .upsert(row, { onConflict: "signature", ignoreDuplicates: false })
+      .upsert(row, {
+        onConflict: "signature",
+        ignoreDuplicates: opts?.ignoreDuplicates ?? false,
+      })
       .select("id")
-      .single();
+      .maybeSingle();
 
     if (error) {
       // Local copy already saved — treat as soft failure for callers that only care about persistence.

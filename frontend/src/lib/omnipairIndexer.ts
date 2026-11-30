@@ -292,7 +292,9 @@ export async function indexOmnipairSwapsForMint(
       known.add(signature);
 
       if (persist) {
-        const up = await upsertCanonicalTrade(tradeRow);
+        const up = await upsertCanonicalTrade(tradeRow, {
+          ignoreDuplicates: true,
+        });
         if (!up.ok) {
           result.errors.push(`upsert ${signature}: ${up.error}`);
         }
