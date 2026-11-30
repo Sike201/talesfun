@@ -40,6 +40,7 @@ import {
   poolMaxMarginUi,
   poolSafeCf,
 } from "@/lib/poolMaxLeverage";
+import { estimateLongOpenFlows } from "@/lib/leverageSizePreview";
 import {
   dismissOpenPosition,
   listOpenPositions,
@@ -1182,17 +1183,35 @@ function LeveragePanel({
     direction === "short" ? Math.max(0, marginNum) : 0;
   const marginRequired =
     direction === "long" ? marginRequiredSol : marginRequiredToken;
+  // Long size uses CPMM impact (matches Phantom fill) — mid×lev overstates on thin pools.
+  const longFlows =
+    direction === "long" &&
+    marginRequiredSol > 0 &&
+    lockedLev > 0 &&
+    omnipairPoolSnapshot
+      ? estimateLongOpenFlows({
+          snapshot: omnipairPoolSnapshot,
+          marginSol: marginRequiredSol,
+          leverage: lockedLev,
+        })
+      : null;
   const sizeNum =
     marginRequired > 0 && lockedLev > 0
       ? direction === "long"
-        ? spot > 0
-          ? (marginRequiredSol * lockedLev) / spot
-          : 0
+        ? longFlows && longFlows.positionTokenUi > 0
+          ? longFlows.positionTokenUi
+          : spot > 0
+            ? (marginRequiredSol * lockedLev) / spot
+            : 0
         : marginRequiredToken * lockedLev
       : 0;
   const notionalToken = sizeNum > 0 ? sizeNum : 0;
   const previewPosValueUsd =
-    notionalToken > 0 ? notionalToken * currentPriceUSD : 0;
+    notionalToken > 0
+      ? direction === "long" && longFlows && longFlows.execSpotSol > 0
+        ? notionalToken * longFlows.execSpotSol * usd
+        : notionalToken * currentPriceUSD
+      : 0;
   const hasSize = sizeNum > 0;
   const marginValueUsd =
     direction === "long"

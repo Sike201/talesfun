@@ -466,6 +466,11 @@ export type BuildOmnipairSwapIxsResult = {
   amountIn: bigint;
   /** Slippage-floor minimum out (raw). Useful for bundling AddCollateral after buy. */
   minAmountOut: bigint;
+  /**
+   * Expected out after protocol fee (before slippage floor). Use for same-tx
+   * AddCollateral sizing so Phantom nets to deposit-only instead of +token/−token.
+   */
+  expectedAmountOut: bigint;
   side: OmnipairSwapSide;
   projectMint: PublicKey;
   owner: PublicKey;
@@ -548,6 +553,7 @@ export async function buildOmnipairSwapIxs(
 
   let amountIn: bigint;
   let minAmountOut: bigint;
+  let expectedAmountOut = BigInt(0);
 
   // Platform overlay (30 bps) — buy: skim SOL before wrap; sell: skim WSOL after swap.
   // Skip native SOL fee skim when WSOL is pre-funded in-tx (borrow→buy); fee already taken on borrow.
@@ -583,6 +589,7 @@ export async function buildOmnipairSwapIxs(
     }
     // Omnipair takes swap fees beyond plain CPMM — haircut before user slippage floor.
     const afterFee = (expectedOut * BigInt(9700)) / BigInt(10_000);
+    expectedAmountOut = afterFee;
     minAmountOut = applySlippageFloor(afterFee, slipBps);
     if (minAmountOut <= BigInt(0)) throw new Error("Min output after slippage is zero");
     const linearTokens = BigInt(
@@ -624,6 +631,8 @@ export async function buildOmnipairSwapIxs(
     if (expectedOut <= BigInt(0)) {
       throw new Error("Expected SOL output too small (pool quote)");
     }
+    // Fee-only expected for same-tx collateral sizing (Phantom nets clean).
+    expectedAmountOut = (expectedOut * BigInt(9700)) / BigInt(10_000);
     // Thin / high-utilization Omnipair pools often pay ~15–25% of naive CPMM mid on
     // sells (observed ~5× worse than spot on graduated launch pools). Haircut hard
     // before user slippage so minOut stays achievable.
@@ -863,6 +872,8 @@ export async function buildOmnipairSwapIxs(
     signers: extraSigners,
     amountIn,
     minAmountOut,
+    expectedAmountOut:
+      expectedAmountOut > BigInt(0) ? expectedAmountOut : minAmountOut,
     side,
     projectMint,
     owner,

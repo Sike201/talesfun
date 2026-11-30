@@ -7,6 +7,42 @@
 import type { OmnipairPoolSnapshot } from "./omnipairPoolState";
 import { poolSafeCf } from "./poolMaxLeverage";
 
+/** Constant-product token out for SOL in (matches omnipairSwap quoteBuyTokenOutCpmm). */
+function quoteBuyTokenOutUi(
+  reserveSolRaw: bigint,
+  reserveProjectRaw: bigint,
+  amountInSolUi: number,
+  projectDecimals: number
+): number {
+  const amountIn = BigInt(Math.max(0, Math.floor(amountInSolUi * 1e9)));
+  if (amountIn <= BigInt(0) || reserveSolRaw <= BigInt(0)) return 0;
+  const denom = reserveSolRaw + amountIn;
+  if (denom <= BigInt(0)) return 0;
+  const outRaw = (reserveProjectRaw * amountIn) / denom;
+  // Protocol fee haircut (~3%) so preview tracks wallet fills.
+  const afterFee = (outRaw * BigInt(9700)) / BigInt(10_000);
+  return Number(afterFee) / 10 ** projectDecimals;
+}
+
+/** Constant-product SOL out for token in. */
+function quoteSellSolOutUi(
+  reserveProjectRaw: bigint,
+  reserveSolRaw: bigint,
+  amountInTokenUi: number,
+  projectDecimals: number
+): number {
+  const amountIn = BigInt(
+    Math.max(0, Math.floor(amountInTokenUi * 10 ** projectDecimals))
+  );
+  if (amountIn <= BigInt(0) || reserveProjectRaw <= BigInt(0)) return 0;
+  const denom = reserveProjectRaw + amountIn;
+  if (denom <= BigInt(0)) return 0;
+  const outRaw = (reserveSolRaw * amountIn) / denom;
+  const afterUtil = (outRaw * BigInt(18)) / BigInt(100);
+  const afterFee = (afterUtil * BigInt(9700)) / BigInt(10_000);
+  return Number(afterFee) / 1e9;
+}
+
 export type LongOpenFlows = {
   /** SOL margin taken from the wallet (debt-asset funding). */
   marginSol: number;
@@ -18,6 +54,8 @@ export type LongOpenFlows = {
   spendSol: number;
   /** Wallet SOL debit ≈ margin (borrowed SOL is not a wallet credit). */
   netWalletDebitSol: number;
+  /** Effective avg SOL per token after CPMM impact (for USD preview). */
+  execSpotSol: number;
 };
 
 export function estimateLongOpenFlows(params: {
@@ -29,19 +67,40 @@ export function estimateLongOpenFlows(params: {
   const lev = Math.max(1, params.leverage);
   const spot = params.snapshot.spotPriceSol;
   const reserveSol = Number(params.snapshot.reserveSolRaw) / 1e9;
+  const rSol = BigInt(params.snapshot.reserveSolRaw);
+  const rProj = BigInt(params.snapshot.reserveProjectRaw);
+  const dec = params.snapshot.projectTokenDecimals || 6;
   const safeCf = poolSafeCf(reserveSol);
   // Single-pass V1 underwriting: borrow ≤ margin × CF (Dusk open_leverage does this atomically).
   const maxBorrow = marginSol * Math.min(safeCf, 0.84) * 0.9;
   const wantBorrow = lev <= 1.05 ? 0 : marginSol * (lev - 1);
   const borrowSol = Math.min(wantBorrow, maxBorrow);
   const spendSol = marginSol + borrowSol;
-  const positionTokenUi = spot > 0 ? spendSol / spot : 0;
+  // Sequential CPMM legs (margin buy then borrow buy) — matches open tx + Phantom fill.
+  const marginTok = quoteBuyTokenOutUi(rSol, rProj, marginSol, dec);
+  const rSolAfter = rSol + BigInt(Math.floor(marginSol * 1e9));
+  const rProjAfter =
+    rProj -
+    BigInt(Math.max(0, Math.floor(marginTok * 10 ** dec)));
+  const borrowTok =
+    borrowSol > 0
+      ? quoteBuyTokenOutUi(
+          rSolAfter > BigInt(0) ? rSolAfter : rSol,
+          rProjAfter > BigInt(0) ? rProjAfter : rProj,
+          borrowSol,
+          dec
+        )
+      : 0;
+  const positionTokenUi = marginTok + borrowTok;
+  const execSpotSol =
+    positionTokenUi > 0 ? spendSol / positionTokenUi : spot > 0 ? spot : 0;
   return {
     marginSol,
     positionTokenUi,
     borrowSol,
     spendSol,
     netWalletDebitSol: marginSol,
+    execSpotSol,
   };
 }
 

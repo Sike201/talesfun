@@ -481,6 +481,27 @@ export async function sendOmnipairBorrowAgainstProjectTx(params: {
  * Matches dusk-sdk: "Opening leverage funded in the debt asset; margin plus borrowing
  * buys collateral." Close settles residual back in the debt token.
  */
+/**
+ * Size AddCollateral after a same-tx swap so Phantom nets to deposit-only
+ * (tokens +/− cancel). Tight on early attempts; falls back to swap minOut.
+ */
+function collateralRawFromSwapQuote(
+  expected: bigint,
+  minOut: bigint,
+  attempt: number
+): bigint {
+  if (minOut <= BigInt(0) && expected <= BigInt(0)) return BigInt(0);
+  if (attempt <= 0 && expected > minOut) {
+    const hair = (expected * BigInt(985)) / BigInt(1000);
+    return hair > minOut ? hair : minOut;
+  }
+  if (attempt === 1 && expected > minOut) {
+    const hair = (expected * BigInt(970)) / BigInt(1000);
+    return hair > minOut ? hair : minOut;
+  }
+  return minOut > BigInt(0) ? minOut : BigInt(1);
+}
+
 export async function sendOmnipairLeverageStepTx(params: {
   connection: Connection;
   wallet: AnchorWallet;
@@ -520,29 +541,22 @@ export async function sendOmnipairLeverageStepTx(params: {
     );
   };
 
+  const isRetryableOpenErr = (e: unknown) => {
+    const msg = e instanceof Error ? e.message : String(e);
+    return (
+      isBorrowPowerErr(e) ||
+      /0x1781|6017|SlippageExceeded|Insufficient|custom program error/i.test(
+        msg
+      )
+    );
+  };
+
   if (direction === "long") {
     /**
-     * Quote-margin long — multi-tx so we post the *actual* swap fill as collateral.
-     * Bundling AddCollateral(minAmountOut) left leftover tokens in the wallet; market
-     * close then sold those leftovers and the Phantom signature looked nonsensical.
-     *
-     *   Tx1 — swap margin SOL → TOKEN
-     *   Tx2 — addCollateral(actual fill) [+ borrow SOL → buy → add actual fill]
+     * Single signature — same Phantom UX as Dusk (deposit SOL only).
+     * Margin SOL → buy TOKEN → addCollateral → [borrow SOL → buy → addCollateral].
+     * Collateral sized from CPMM expected fill so +TOKEN/−TOKEN net out in one tx.
      */
-    const readTok = async () => {
-      const ata = getAssociatedTokenAddressSync(
-        snapshot.projectMint,
-        wallet.publicKey,
-        false,
-        await mintTokenProgram(connection, snapshot.projectMint)
-      );
-      try {
-        return BigInt((await connection.getTokenAccountBalance(ata)).value.amount);
-      } catch {
-        return BigInt(0);
-      }
-    };
-
     let lastErr: unknown;
     for (let attempt = 0; attempt < 6; attempt++) {
       const maxBorrow = marginUi * Math.min(safeCf, 0.84) * 0.9;
@@ -550,10 +564,11 @@ export async function sendOmnipairLeverageStepTx(params: {
       const borrowSol =
         Math.min(wantBorrow, maxBorrow) * Math.pow(0.55, attempt);
       const longSlip = Math.max(slippagePercent, 8) + attempt * 4;
-      const sigs: string[] = [];
 
       try {
-        const tokBeforeMargin = await readTok();
+        const ixs: TransactionInstruction[] = [];
+        const extraSigners: Keypair[] = [];
+
         const marginSwap = await buildOmnipairSwapIxs({
           connection,
           wallet,
@@ -565,30 +580,21 @@ export async function sendOmnipairLeverageStepTx(params: {
         if (marginSwap.minAmountOut <= BigInt(0)) {
           throw new Error("Margin swap floor is zero — try a larger deposit");
         }
-        sigs.push(
-          await sendTx(
-            connection,
-            wallet,
-            marginSwap.ixs,
-            "leverage_long_margin_swap",
-            { extraSigners: marginSwap.signers, computeUnits: 1_200_000 }
-          )
-        );
-        const tokAfterMargin = await readTok();
-        const marginFill = tokAfterMargin - tokBeforeMargin;
-        if (marginFill <= BigInt(0)) {
-          throw new Error("Margin swap produced no tokens");
-        }
+        ixs.push(...marginSwap.ixs);
+        extraSigners.push(...marginSwap.signers);
 
-        const ixs: TransactionInstruction[] = [];
-        const extraSigners: Keypair[] = [];
+        const marginColl = collateralRawFromSwapQuote(
+          marginSwap.expectedAmountOut,
+          marginSwap.minAmountOut,
+          attempt
+        );
         ixs.push(
           ...(await buildAddCollateralIxs({
             connection,
             wallet,
             snapshot,
             collateralMint: snapshot.projectMint,
-            amountRaw: marginFill,
+            amountRaw: marginColl,
           }))
         );
 
@@ -604,9 +610,6 @@ export async function sendOmnipairLeverageStepTx(params: {
               keepWsolAta: true,
             }))
           );
-          const tokBeforeBorrow = await readTok(); // still marginFill in wallet? No — added above in same tx
-          // Same-tx borrow buy: we can't read fill mid-tx, so post minAmountOut then
-          // sweep leftovers in Tx3.
           const borrowSwap = await buildOmnipairSwapIxs({
             connection,
             wallet,
@@ -618,73 +621,40 @@ export async function sendOmnipairLeverageStepTx(params: {
           });
           ixs.push(...borrowSwap.ixs);
           extraSigners.push(...borrowSwap.signers);
-          if (borrowSwap.minAmountOut > BigInt(0)) {
+          const borrowColl = collateralRawFromSwapQuote(
+            borrowSwap.expectedAmountOut,
+            borrowSwap.minAmountOut,
+            attempt
+          );
+          if (borrowColl > BigInt(0)) {
             ixs.push(
               ...(await buildAddCollateralIxs({
                 connection,
                 wallet,
                 snapshot,
                 collateralMint: snapshot.projectMint,
-                amountRaw: borrowSwap.minAmountOut,
+                amountRaw: borrowColl,
               }))
             );
           }
-          void tokBeforeBorrow;
         }
 
-        sigs.push(
-          await sendTx(
-            connection,
-            wallet,
-            ixs,
-            borrowSol > 0.000_001
-              ? "leverage_long_collateral_borrow"
-              : "leverage_long_collateral",
-            { extraSigners, computeUnits: 1_400_000 }
-          )
+        const sig = await sendTx(
+          connection,
+          wallet,
+          ixs,
+          borrowSol > 0.000_001
+            ? "leverage_long_open"
+            : "leverage_long_open_1x",
+          { extraSigners, computeUnits: 1_400_000 }
         );
-
-        // Sweep any leftover project tokens from the borrow-leg minOut underfill.
-        const leftover = await readTok();
-        if (leftover > BigInt(1000)) {
-          try {
-            const sweep = await buildAddCollateralIxs({
-              connection,
-              wallet,
-              snapshot,
-              collateralMint: snapshot.projectMint,
-              amountRaw: leftover,
-            });
-            sigs.push(
-              await sendTx(
-                connection,
-                wallet,
-                sweep,
-                "leverage_long_sweep_leftover",
-                { computeUnits: 800_000 }
-              )
-            );
-          } catch (sweepErr) {
-            console.warn(
-              "[omnipair:leverage] leftover sweep skipped",
-              sweepErr instanceof Error ? sweepErr.message.slice(0, 120) : sweepErr
-            );
-          }
-        }
-
-        return { sigs };
+        return { sigs: [sig] };
       } catch (e) {
         lastErr = e;
-        const msg = e instanceof Error ? e.message : String(e);
-        if (
-          !isBorrowPowerErr(e) &&
-          !/0x1781|6017|SlippageExceeded|Insufficient/i.test(msg)
-        ) {
-          throw e;
-        }
-        if (lev <= 1.05) throw e;
+        if (!isRetryableOpenErr(e)) throw e;
+        if (lev <= 1.05 && attempt >= 2) throw e;
         console.warn(
-          `[omnipair:leverage] long quote-margin backoff @ attempt ${attempt + 1}`
+          `[omnipair:leverage] long single-sig backoff @ attempt ${attempt + 1}`
         );
       }
     }
@@ -693,8 +663,7 @@ export async function sendOmnipairLeverageStepTx(params: {
       : new Error("Long leverage failed after backoff");
   }
 
-  // Short: TOKEN margin → borrow TOKEN → sell into SOL collateral (settle in TOKEN on close).
-  // Multi-tx so we post the *actual* SOL fill (not minAmountOut leftovers).
+  // Short: single signature — deposit TOKEN only in Phantom (sell → SOL coll → borrow…).
   const shortCf = Math.min(safeCf, 0.14);
   let lastErr: unknown;
   for (let attempt = 0; attempt < 6; attempt++) {
@@ -703,13 +672,11 @@ export async function sendOmnipairLeverageStepTx(params: {
     const borrowTok =
       Math.min(wantBorrow, maxBorrowTok) * Math.pow(0.55, attempt);
     const shortSlip = Math.max(slippagePercent, 12) + attempt * 5;
-    const sigs: string[] = [];
 
     try {
-      const solBefore = await connection.getBalance(
-        wallet.publicKey,
-        "confirmed"
-      );
+      const ixs: TransactionInstruction[] = [];
+      const extraSigners: Keypair[] = [];
+
       const marginSwap = await buildOmnipairSwapIxs({
         connection,
         wallet,
@@ -721,30 +688,23 @@ export async function sendOmnipairLeverageStepTx(params: {
       if (marginSwap.minAmountOut <= BigInt(0)) {
         throw new Error("Margin sell floor is zero — try a larger deposit");
       }
-      sigs.push(
-        await sendTx(
-          connection,
-          wallet,
-          marginSwap.ixs,
-          "leverage_short_margin_swap",
-          { extraSigners: marginSwap.signers, computeUnits: 1_200_000 }
-        )
+      ixs.push(...marginSwap.ixs);
+      extraSigners.push(...marginSwap.signers);
+
+      // Leave a tiny fee buffer so the tx can still pay rent after posting SOL coll.
+      const feeBuffer = BigInt(2_000_000);
+      const marginSolRaw = collateralRawFromSwapQuote(
+        marginSwap.expectedAmountOut > feeBuffer
+          ? marginSwap.expectedAmountOut - feeBuffer
+          : marginSwap.expectedAmountOut,
+        marginSwap.minAmountOut > feeBuffer
+          ? marginSwap.minAmountOut - feeBuffer
+          : marginSwap.minAmountOut,
+        attempt
       );
-      const solAfterSell = await connection.getBalance(
-        wallet.publicKey,
-        "confirmed"
-      );
-      // Sell unwraps to native SOL; keep a fee buffer so the next tx can pay rent.
-      const feeBuffer = BigInt(6_000_000);
-      const gained = BigInt(Math.max(0, solAfterSell - solBefore));
-      const marginSolRaw =
-        gained > feeBuffer ? gained - feeBuffer : marginSwap.minAmountOut;
       if (marginSolRaw <= BigInt(0)) {
         throw new Error("Margin sell produced no SOL");
       }
-
-      const ixs: TransactionInstruction[] = [];
-      const extraSigners: Keypair[] = [];
       ixs.push(
         ...(await buildAddCollateralIxs({
           connection,
@@ -778,44 +738,39 @@ export async function sendOmnipairLeverageStepTx(params: {
           });
           ixs.push(...borrowSwap.ixs);
           extraSigners.push(...borrowSwap.signers);
-          if (borrowSwap.minAmountOut > BigInt(0)) {
+          const borrowSolColl = collateralRawFromSwapQuote(
+            borrowSwap.expectedAmountOut,
+            borrowSwap.minAmountOut,
+            attempt
+          );
+          if (borrowSolColl > BigInt(0)) {
             ixs.push(
               ...(await buildAddCollateralIxs({
                 connection,
                 wallet,
                 snapshot,
                 collateralMint: NATIVE_MINT,
-                amountRaw: borrowSwap.minAmountOut,
+                amountRaw: borrowSolColl,
               }))
             );
           }
         }
       }
 
-      sigs.push(
-        await sendTx(
-          connection,
-          wallet,
-          ixs,
-          borrowTok > 0
-            ? "leverage_short_collateral_borrow"
-            : "leverage_short_collateral",
-          { extraSigners, computeUnits: 1_400_000 }
-        )
+      const sig = await sendTx(
+        connection,
+        wallet,
+        ixs,
+        borrowTok > 0 ? "leverage_short_open" : "leverage_short_open_1x",
+        { extraSigners, computeUnits: 1_400_000 }
       );
-      return { sigs };
+      return { sigs: [sig] };
     } catch (e) {
       lastErr = e;
-      const msg = e instanceof Error ? e.message : String(e);
-      if (
-        !isBorrowPowerErr(e) &&
-        !/0x1781|6017|SlippageExceeded|Insufficient/i.test(msg)
-      ) {
-        throw e;
-      }
-      if (lev <= 1.05) throw e;
+      if (!isRetryableOpenErr(e)) throw e;
+      if (lev <= 1.05 && attempt >= 2) throw e;
       console.warn(
-        `[omnipair:leverage] short base-margin backoff @ attempt ${attempt + 1}`
+        `[omnipair:leverage] short single-sig backoff @ attempt ${attempt + 1}`
       );
     }
   }
