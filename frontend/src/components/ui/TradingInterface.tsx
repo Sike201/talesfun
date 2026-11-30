@@ -13,7 +13,7 @@ import type { OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import {
   sendOmnipairSwapTx,
   omnipairMaxBuySolUi,
-  quoteOmnipairSellMinSolUi,
+  quoteOmnipairSwapUi,
 } from "@/lib/omnipairSwap";
 import { sendOmnipairAddLiquidityTx } from "@/lib/omnipairLiquidity";
 import {
@@ -733,9 +733,25 @@ function SwapPanel({
 
   const num = parseFloat(amount) || 0;
 
+  const slipNum = Number.isFinite(parseFloat(slippage))
+    ? Math.max(0, parseFloat(slippage))
+    : 8;
+  const omnipairQuote =
+    omnipairPoolSnapshot && num > 0
+      ? quoteOmnipairSwapUi({
+          snapshot: omnipairPoolSnapshot,
+          side,
+          amountUi: num,
+          slippagePercent: slipNum,
+        })
+      : null;
+
   let estimatedTokens = 0;
   let estimatedSol = 0;
-  if (bondingQuoteReady && num > 0) {
+  if (omnipairQuote) {
+    if (side === "buy") estimatedTokens = omnipairQuote.expectedOutUi;
+    else estimatedSol = omnipairQuote.expectedOutUi;
+  } else if (bondingQuoteReady && num > 0) {
     if (side === "buy") {
       const q = quoteBondingBuy(
         num,
@@ -929,16 +945,14 @@ function SwapPanel({
     num > 0
       ? side === "buy"
         ? `~${estimatedTokens.toLocaleString(undefined, { maximumFractionDigits: 2 })}`
-        : `~${estimatedSol.toFixed(4)}`
+        : `~${estimatedSol.toFixed(6)}`
       : "0";
-  const sellMinReceiveSolUi =
-    omnipairPoolSnapshot && side === "sell" && num > 0
-      ? quoteOmnipairSellMinSolUi({
-          snapshot: omnipairPoolSnapshot,
-          amountUi: num,
-          slippagePercent: parseFloat(slippage) || 0,
-        })
-      : 0;
+  const minReceivedLabel =
+    omnipairQuote && omnipairQuote.minOutUi > 0
+      ? side === "sell"
+        ? `${omnipairQuote.minOutUi.toFixed(6)} SOL`
+        : `${omnipairQuote.minOutUi.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${displayTicker}`
+      : "—";
   const rateLabel =
     priceSol > 0
       ? side === "buy"
@@ -1035,15 +1049,24 @@ function SwapPanel({
             </span>
             <SwapTokenChip symbol={receiveToken} iconUrl={receiveIcon} />
           </div>
-          {omnipairPoolSnapshot && side === "sell" ? (
-            <p className="mt-1 text-[10px] tabular-nums text-white/40">
-              Min received:{" "}
-              <span className="text-white/70">
-                {sellMinReceiveSolUi > 0
-                  ? `${sellMinReceiveSolUi.toFixed(6)} SOL`
-                  : "—"}
+          {omnipairPoolSnapshot && num > 0 ? (
+            <div className="mt-1 flex items-center justify-between gap-2 text-[10px] tabular-nums text-white/40">
+              <span>
+                Min received:{" "}
+                <span className="text-white/75">{minReceivedLabel}</span>
               </span>
-            </p>
+              {omnipairQuote && omnipairQuote.priceImpactPct > 0.05 ? (
+                <span
+                  className={
+                    omnipairQuote.priceImpactPct >= 10
+                      ? "text-amber-300"
+                      : "text-white/45"
+                  }
+                >
+                  Impact {omnipairQuote.priceImpactPct.toFixed(2)}%
+                </span>
+              ) : null}
+            </div>
           ) : null}
         </div>
       </div>
@@ -1159,9 +1182,25 @@ function LeveragePanel({
   } = useWalletBalances(connected ? token.mint : undefined);
 
   const reserveSol = omnipairPoolSnapshot
-    ? Number(omnipairPoolSnapshot.reserveSolRaw) / 1e9
+    ? Number(
+        omnipairPoolSnapshot.virtualReserveSolRaw ??
+          omnipairPoolSnapshot.reserveSolRaw
+      ) / 1e9
     : 0;
-  const maxLev = poolMaxLeverage(reserveSol);
+  const cashReserveSol = omnipairPoolSnapshot
+    ? Number(
+        omnipairPoolSnapshot.cashReserveSolRaw ??
+          omnipairPoolSnapshot.reserveSolRaw
+      ) / 1e9
+    : 0;
+  const borrowedSideUtil =
+    direction === "long"
+      ? (omnipairPoolSnapshot?.utilizationSol ?? 0)
+      : (omnipairPoolSnapshot?.utilizationProject ?? 0);
+  const maxLev = poolMaxLeverage(reserveSol, {
+    utilization: borrowedSideUtil,
+    fixedCfBps: omnipairPoolSnapshot?.fixedCfBps,
+  });
   const [leverage, setLeverage] = useState(() =>
     clampLeverage(Math.min(2, maxLev), maxLev)
   );
@@ -1232,7 +1271,17 @@ function LeveragePanel({
   const walletTokens =
     Number(tokenBalanceRaw || "0") / 10 ** Math.max(0, tokenDecimals || 6);
   const reserveProjectUi = omnipairPoolSnapshot
-    ? Number(omnipairPoolSnapshot.reserveProjectRaw) /
+    ? Number(
+        omnipairPoolSnapshot.virtualReserveProjectRaw ??
+          omnipairPoolSnapshot.reserveProjectRaw
+      ) /
+      10 ** Math.max(0, omnipairPoolSnapshot.projectTokenDecimals || 6)
+    : 0;
+  const cashReserveProjectUi = omnipairPoolSnapshot
+    ? Number(
+        omnipairPoolSnapshot.cashReserveProjectRaw ??
+          omnipairPoolSnapshot.reserveProjectRaw
+      ) /
       10 ** Math.max(0, omnipairPoolSnapshot.projectTokenDecimals || 6)
     : 0;
 
@@ -1244,6 +1293,10 @@ function LeveragePanel({
     spotSol: spot,
     reserveSol,
     reserveProjectUi,
+    cashReserveSol,
+    cashReserveProjectUi,
+    utilization: borrowedSideUtil,
+    fixedCfBps: omnipairPoolSnapshot?.fixedCfBps,
     walletTokens,
     walletSol,
   });
@@ -2175,15 +2228,30 @@ function BorrowPanel({
       : token.currentPrice;
   const usd = solUsd ?? 140;
   const reserveSol = omnipairPoolSnapshot
-    ? Number(omnipairPoolSnapshot.reserveSolRaw) / 1e9
+    ? Number(
+        omnipairPoolSnapshot.virtualReserveSolRaw ??
+          omnipairPoolSnapshot.reserveSolRaw
+      ) / 1e9
+    : 0;
+  const cashReserveSol = omnipairPoolSnapshot
+    ? Number(
+        omnipairPoolSnapshot.cashReserveSolRaw ??
+          omnipairPoolSnapshot.reserveSolRaw
+      ) / 1e9
     : 0;
   const reserveProjectUi = omnipairPoolSnapshot
-    ? Number(omnipairPoolSnapshot.reserveProjectRaw) /
+    ? Number(
+        omnipairPoolSnapshot.virtualReserveProjectRaw ??
+          omnipairPoolSnapshot.reserveProjectRaw
+      ) /
       10 ** Math.max(0, omnipairPoolSnapshot.projectTokenDecimals || 6)
     : 0;
-  // Docs: Borrow CF = Liq CF × 0.95; thin pools use impact-aware CF ≪ 85%.
-  const maxBorrowCf = poolSafeCf(reserveSol);
-  const maxBorrowPct = Math.round(maxBorrowCf * 1000) / 10; // e.g. 22
+  // Docs: Borrow CF = Liq CF × 0.95; scales with pool depth and contracts with utilization.
+  const maxBorrowCf = poolSafeCf(reserveSol, {
+    utilization: omnipairPoolSnapshot?.utilizationSol ?? 0,
+    fixedCfBps: omnipairPoolSnapshot?.fixedCfBps,
+  });
+  const maxBorrowPct = Math.round(maxBorrowCf * 1000) / 10;
   const liqPct = Math.min(85, Math.round((maxBorrowCf / 0.95) * 1000) / 10);
 
   useEffect(() => {
@@ -2193,7 +2261,7 @@ function BorrowPanel({
   const walletTokens =
     Number(tokenBalanceRaw || "0") / 10 ** Math.max(0, tokenDecimals || 6);
   const impactCap =
-    reserveProjectUi > 0 ? reserveProjectUi * 0.12 : walletTokens;
+    reserveProjectUi > 0 ? reserveProjectUi * 0.15 : walletTokens;
   const maxCollateral = Math.min(
     walletTokens > 0 ? walletTokens * 0.98 : 0,
     impactCap
@@ -2202,8 +2270,8 @@ function BorrowPanel({
   const collValueSol = collNum * spot;
   const collValueUsd = collValueSol * usd;
   const ltv = Math.min(ltvPct, maxBorrowPct) / 100;
-  // Also don't request more SOL than thin-pool cash band.
-  const poolBorrowCapSol = Math.max(0, reserveSol * 0.12);
+  // Don't request more SOL than available cash band.
+  const poolBorrowCapSol = Math.max(0, cashReserveSol * 0.25);
   const borrowSolRaw = collValueSol * ltv;
   const borrowSol = Math.min(borrowSolRaw, poolBorrowCapSol);
   const priceUSD = spot * usd;

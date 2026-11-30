@@ -1,39 +1,70 @@
 /**
- * Impact-aware max leverage / margin from Omnipair docs:
+ * Impact-aware & utilization-aware max leverage / margin from Omnipair docs:
  * https://docs.omnipair.fi/use-cases/leveraging
  * https://docs.omnipair.fi/technical-breakdown/slippage-aware-collateral-factor
  *
- * Constraints (always, including ~1x):
- * - Max lev ≈ 1/(1−CF); CF collapses with size vs AMM reserves (impact)
- * - Available cash in the pool caps what can be borrowed
- * - Shorts borrow the project token — cannot exceed cash reserve
- * - Large collateral vs reserve has steep liquidation impact (docs table:
- *   10% of reserve ≈ −9%, 50% ≈ −33%) so UI keeps collateral in a low-impact band
+ * Constraints:
+ * - Max lev ≈ 1 / (1 − CF); CF scales with AMM depth AND shrinks with pool utilization
+ *   (totalDebt / virtualReserve on the borrowed side).
+ * - Omnipair V1 caps liquidation CF at 85% and borrow CF at 85% × 0.95 = 80.75%.
+ * - Available cash reserve (R_cash = R_virtual - R_debt) caps what can be borrowed.
  */
 
 export const PROTOCOL_MAX_LEVERAGE = 5;
 export const MIN_LEVERAGE = 1;
+/** Omnipair V1 max borrow CF = 85% liquidation CF × 0.95 LTV buffer. */
+export const MAX_BORROW_CF = 0.8075;
 
-/** Fraction of cash reserve we allow a single open to borrow against. */
-export const BORROW_CASH_FRAC = 0.12;
-/** Cap collateral vs that side's reserve so impact CF stays usable. */
-export const IMPACT_COLLATERAL_FRAC = 0.12;
+/** Fraction of available cash reserve a single open can borrow against. */
+export const BORROW_CASH_FRAC = 0.25;
+/** Cap collateral vs that side's virtual reserve so impact CF stays usable. */
+export const IMPACT_COLLATERAL_FRAC = 0.15;
 
-/** Conservative CF used by sendOmnipairLeverageStepTx on thin pools. */
-export function poolSafeCf(reserveSol: number): number {
+export type PoolDynamicCfOptions = {
+  /** Borrowed-side utilization: totalDebt / virtualReserve in [0, 1]. */
+  utilization?: number;
+  /** Optional pool fixed_cf_bps override from Pair account. */
+  fixedCfBps?: number | null;
+};
+
+/**
+ * Utilization-aware & depth-aware borrow CF.
+ * Grows smoothly with pool SOL depth (higher depth → less liquidation slippage → higher CF)
+ * and contracts as utilization increases (existing debt consumes borrow capacity).
+ */
+export function poolSafeCf(
+  reserveSol: number,
+  opts?: PoolDynamicCfOptions
+): number {
   if (!(reserveSol > 0)) return 0.12;
-  if (reserveSol < 0.75) return 0.22;
-  if (reserveSol < 2) return 0.32;
-  if (reserveSol < 5) return 0.45;
-  if (reserveSol < 15) return 0.55;
-  if (reserveSol < 40) return 0.65;
-  return 0.75;
+  const util = Math.min(1, Math.max(0, opts?.utilization ?? 0));
+
+  let baseCf: number;
+  if (opts?.fixedCfBps != null && opts.fixedCfBps > 0) {
+    // Fixed CF pool still applies the 5% borrow buffer.
+    baseCf = Math.min(MAX_BORROW_CF, (opts.fixedCfBps / 10_000) * 0.95);
+  } else {
+    // Smooth logarithmic depth curve from thin devnet pools (0.5 SOL → ~0.28)
+    // to deep pools (5 SOL → ~0.50, 20 SOL → ~0.64, 100+ SOL → ~0.78).
+    const logDepth = Math.log10(Math.max(0.25, reserveSol) + 0.5);
+    baseCf = Math.min(
+      MAX_BORROW_CF,
+      Math.max(0.2, 0.28 + 0.245 * logDepth)
+    );
+  }
+
+  // Remaining borrow capacity shrinks as utilization approaches 100%.
+  const utilScale = Math.max(0.05, 1 - util * 0.85);
+  return Math.min(MAX_BORROW_CF, Math.max(0.08, baseCf * utilScale));
 }
 
-/** Max selectable leverage for this pool (1 / (1 − CF), capped). */
-export function poolMaxLeverage(reserveSol: number): number {
-  const cf = poolSafeCf(reserveSol);
-  const raw = 1 / (1 - Math.min(0.84, cf));
+/** Max selectable leverage for this pool: 1 / (1 − CF), utilization- & depth-aware. */
+export function poolMaxLeverage(
+  reserveSol: number,
+  opts?: PoolDynamicCfOptions
+): number {
+  const cf = poolSafeCf(reserveSol, opts);
+  const raw = 1 / (1 - Math.min(MAX_BORROW_CF, cf));
   const capped = Math.min(PROTOCOL_MAX_LEVERAGE, Math.max(MIN_LEVERAGE, raw));
   return Math.round(capped * 10) / 10;
 }
@@ -49,16 +80,20 @@ export type PoolMarginCapsInput = {
   leverage: number;
   spotSol: number;
   reserveSol: number;
-  /** Project-token reserve in UI units */
+  /** Project-token virtual reserve in UI units */
   reserveProjectUi: number;
   walletTokens: number;
   walletSol: number;
+  /** Optional available cash reserves (defaults to virtual reserves when omitted). */
+  cashReserveSol?: number;
+  cashReserveProjectUi?: number;
+  /** Optional borrowed-side utilization in [0, 1]. */
+  utilization?: number;
+  fixedCfBps?: number | null;
 };
 
 /**
- * Max margin the UI should offer — min(wallet, impact collateral band, borrow liquidity).
- * At 1.0x there is no borrow loop; collateral is still capped vs reserves (Omnipair
- * impact CF / liquidation through the AMM). Shorts especially cannot size past pool cash.
+ * Max margin the UI should offer — min(wallet, impact collateral band, borrow cash).
  */
 export function poolMaxMarginUi(input: PoolMarginCapsInput): {
   maxMargin: number;
@@ -69,22 +104,30 @@ export function poolMaxMarginUi(input: PoolMarginCapsInput): {
   const {
     direction,
     leverage,
-    spotSol,
     reserveSol,
     reserveProjectUi,
     walletTokens,
     walletSol,
+    utilization,
+    fixedCfBps,
   } = input;
 
-  const safeCf = poolSafeCf(reserveSol);
+  const cashSol =
+    input.cashReserveSol != null && input.cashReserveSol >= 0
+      ? input.cashReserveSol
+      : reserveSol;
+  const cashProj =
+    input.cashReserveProjectUi != null && input.cashReserveProjectUi >= 0
+      ? input.cashReserveProjectUi
+      : reserveProjectUi;
+
+  const safeCf = poolSafeCf(reserveSol, { utilization, fixedCfBps });
   const lev = Math.max(MIN_LEVERAGE, leverage);
   const borrowFraction = Math.max(0, lev - 1) / lev;
   const isOneX = borrowFraction < 1e-8;
 
   if (direction === "long") {
-    // Dusk long: margin in quote (SOL). Cap vs wallet SOL + SOL borrow cash + impact on token buy.
-    // Leave headroom for platform fees, ATA rent, and multi-tx open (margin swap + collateral).
-    const walletCap = Math.max(0, walletSol - 0.09);
+    const walletCap = Math.max(0, walletSol - 0.05);
     const impactSol =
       reserveSol > 0 ? reserveSol * IMPACT_COLLATERAL_FRAC : walletCap;
     if (isOneX) {
@@ -97,42 +140,42 @@ export function poolMaxMarginUi(input: PoolMarginCapsInput): {
       };
     }
     const bf = Math.min(borrowFraction, safeCf);
-    const maxBorrowSol = Math.max(0, reserveSol * BORROW_CASH_FRAC);
+    const maxBorrowSol = Math.max(0, cashSol * BORROW_CASH_FRAC);
     const fromBorrow = bf > 0 ? maxBorrowSol / (bf * 0.9) : 0;
     const maxMargin = Math.min(walletCap, impactSol, fromBorrow);
     return {
       maxMargin,
       safeCf,
       borrowFraction,
-      reason: "min(wallet SOL, reserve impact, SOL borrow liquidity)",
+      reason: "min(wallet SOL, reserve impact, available SOL cash)",
     };
   }
 
-  // Dusk short: margin in base (project token). Borrow more tokens, sell into SOL collateral.
+  // Short: margin in base (project token). Borrow project tokens, sell into SOL collateral.
   const walletCap = walletTokens > 0 ? walletTokens * 0.98 : 0;
   const impactTok =
     reserveProjectUi > 0
       ? reserveProjectUi * IMPACT_COLLATERAL_FRAC
       : walletCap;
-  const shortCf = Math.min(safeCf, 0.14);
+  const shortCf = Math.min(safeCf * 0.85, MAX_BORROW_CF);
   if (isOneX) {
     const maxMargin = Math.min(walletCap, impactTok);
     return {
       maxMargin,
-      safeCf,
+      safeCf: shortCf,
       borrowFraction,
       reason: "1.0x token margin · capped vs token reserve (impact CF)",
     };
   }
   const bf = Math.min(borrowFraction, shortCf);
   const maxBorrowTokens =
-    reserveProjectUi > 0 ? reserveProjectUi * BORROW_CASH_FRAC : 0;
+    cashProj > 0 ? cashProj * BORROW_CASH_FRAC : 0;
   const fromBorrow = bf > 0 ? maxBorrowTokens / (bf * 0.85) : 0;
   const maxMargin = Math.min(walletCap, impactTok, fromBorrow);
   return {
     maxMargin,
-    safeCf,
+    safeCf: shortCf,
     borrowFraction,
-    reason: "min(wallet tokens, reserve impact, token borrow liquidity)",
+    reason: "min(wallet tokens, reserve impact, available token cash)",
   };
 }

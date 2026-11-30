@@ -34,10 +34,30 @@ export type OmnipairPoolSnapshot = {
   lpMintSupplyRaw: string;
   lpDecimals: number;
   walletLpBalanceRaw: string;
-  /** Mid price in SOL per whole project token (vault ratio). */
+  /** Mid price in SOL per whole project token (GAMM virtual-reserve ratio). */
   spotPriceSol: number;
   token0Decimals: number;
   token1Decimals: number;
+  /** GAMM virtual reserve (cash + debt), project side (smallest units). */
+  virtualReserveProjectRaw?: string;
+  /** GAMM virtual reserve (cash + debt), SOL side (smallest units). */
+  virtualReserveSolRaw?: string;
+  /** GAMM available cash reserve, project side (smallest units). */
+  cashReserveProjectRaw?: string;
+  /** GAMM available cash reserve, SOL side (smallest units). */
+  cashReserveSolRaw?: string;
+  /** Total borrowed debt, project side (smallest units). */
+  totalDebtProjectRaw?: string;
+  /** Total borrowed debt, SOL side (smallest units). */
+  totalDebtSolRaw?: string;
+  /** On-chain AMM swap fee in bps (typically 30 = 0.30%). */
+  swapFeeBps?: number;
+  /** Fixed CF override in bps if configured, else null (dynamic CF). */
+  fixedCfBps?: number | null;
+  /** SOL side utilization: totalDebtSol / virtualReserveSol in [0, 1]. */
+  utilizationSol?: number;
+  /** Project side utilization: totalDebtProject / virtualReserveProject in [0, 1]. */
+  utilizationProject?: number;
 };
 
 export type FetchOmnipairPoolSnapshotResult =
@@ -150,6 +170,36 @@ async function fetchOmnipairV1PoolSnapshot(
 
     const r0 = bnToBigInt(pair.reserve0);
     const r1 = bnToBigInt(pair.reserve1);
+    const c0 = pair.cashReserve0 != null ? bnToBigInt(pair.cashReserve0) : r0;
+    const c1 = pair.cashReserve1 != null ? bnToBigInt(pair.cashReserve1) : r1;
+    const debt0 = pair.totalDebt0 != null ? bnToBigInt(pair.totalDebt0) : BigInt(0);
+    const debt1 = pair.totalDebt1 != null ? bnToBigInt(pair.totalDebt1) : BigInt(0);
+    const swapFeeBps =
+      typeof pair.swapFeeBps === "number" && Number.isFinite(pair.swapFeeBps)
+        ? pair.swapFeeBps
+        : 30;
+    const fixedCfBps =
+      typeof pair.fixedCfBps === "number" && Number.isFinite(pair.fixedCfBps)
+        ? pair.fixedCfBps
+        : null;
+
+    const virtualReserveProjectRaw = (projectSide === 0 ? r0 : r1).toString();
+    const virtualReserveSolRaw = (solSide === 0 ? r0 : r1).toString();
+    const cashReserveProjectRaw = (projectSide === 0 ? c0 : c1).toString();
+    const cashReserveSolRaw = (solSide === 0 ? c0 : c1).toString();
+    const totalDebtProjectRaw = (projectSide === 0 ? debt0 : debt1).toString();
+    const totalDebtSolRaw = (solSide === 0 ? debt0 : debt1).toString();
+
+    const vSolNum = Number(virtualReserveSolRaw);
+    const vProjNum = Number(virtualReserveProjectRaw);
+    const utilizationSol =
+      vSolNum > 0
+        ? Math.min(1, Math.max(0, Number(totalDebtSolRaw) / vSolNum))
+        : 0;
+    const utilizationProject =
+      vProjNum > 0
+        ? Math.min(1, Math.max(0, Number(totalDebtProjectRaw) / vProjNum))
+        : 0;
 
     let lpSupply = "0";
     let lpDecimals = 6;
@@ -180,8 +230,17 @@ async function fetchOmnipairV1PoolSnapshot(
 
     const projectTokenDecimals = projectSide === 0 ? d0 : d1;
     const solDecimals = solSide === 0 ? d0 : d1;
-    const projUi = Number(reserveProjectRaw) / 10 ** projectTokenDecimals;
-    const solUi = Number(reserveSolRaw) / 10 ** solDecimals;
+    // Use GAMM virtual reserves for mid price when positive (matches xy=k invariant even under debt).
+    const midProjRaw =
+      BigInt(virtualReserveProjectRaw) > BigInt(0)
+        ? virtualReserveProjectRaw
+        : reserveProjectRaw;
+    const midSolRaw =
+      BigInt(virtualReserveSolRaw) > BigInt(0)
+        ? virtualReserveSolRaw
+        : reserveSolRaw;
+    const projUi = Number(midProjRaw) / 10 ** projectTokenDecimals;
+    const solUi = Number(midSolRaw) / 10 ** solDecimals;
     const spotPriceSol =
       projUi > 0 && Number.isFinite(solUi / projUi) ? solUi / projUi : 0;
 
@@ -208,6 +267,16 @@ async function fetchOmnipairV1PoolSnapshot(
         spotPriceSol,
         token0Decimals: d0,
         token1Decimals: d1,
+        virtualReserveProjectRaw,
+        virtualReserveSolRaw,
+        cashReserveProjectRaw,
+        cashReserveSolRaw,
+        totalDebtProjectRaw,
+        totalDebtSolRaw,
+        swapFeeBps,
+        fixedCfBps,
+        utilizationSol,
+        utilizationProject,
       },
     };
   } catch (e) {

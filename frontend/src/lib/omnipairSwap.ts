@@ -151,34 +151,117 @@ function applySlippageFloor(raw: bigint, slipBps: number): bigint {
   return (raw * BigInt(10_000 - slipBps)) / BigInt(10_000);
 }
 
+export type OmnipairSwapQuoteUi = {
+  /** Expected output in UI units (tokens on buy, SOL on sell) after GAMM + platform fees. */
+  expectedOutUi: number;
+  /** Guaranteed minimum output in UI units after slippage tolerance. */
+  minOutUi: number;
+  /** Expected output in raw smallest units (before slippage). */
+  expectedOutRaw: bigint;
+  /** Guaranteed minimum output in raw smallest units (after slippage). */
+  minOutRaw: bigint;
+  /** Price impact % vs mid spot (0–100). */
+  priceImpactPct: number;
+  /** True when expectedOut exceeds available GAMM cash reserve on the output side. */
+  exceedsCashReserve: boolean;
+};
+
 /**
- * UI helper: approximate minimum SOL a sell can receive after Omnipair utilization
- * haircut + platform fee model + user slippage setting.
+ * Exact Omnipair V1 GAMM swap quote using virtual reserves (`R_virtual = R_cash + R_debt`),
+ * on-chain `swapFeeBps` (default 30 bps), platform fee (30 bps), and user slippage.
+ * Works for both buy (SOL → token) and sell (token → SOL).
  */
+export function quoteOmnipairSwapUi(params: {
+  snapshot: OmnipairPoolSnapshot;
+  side: OmnipairSwapSide;
+  amountUi: number;
+  slippagePercent: number;
+}): OmnipairSwapQuoteUi {
+  const empty: OmnipairSwapQuoteUi = {
+    expectedOutUi: 0,
+    minOutUi: 0,
+    expectedOutRaw: BigInt(0),
+    minOutRaw: BigInt(0),
+    priceImpactPct: 0,
+    exceedsCashReserve: false,
+  };
+  const { snapshot, side, amountUi, slippagePercent } = params;
+  if (!(amountUi > 0) || !Number.isFinite(amountUi)) return empty;
+
+  const dec = snapshot.projectTokenDecimals || 6;
+  const rSol = BigInt(snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw);
+  const rProj = BigInt(
+    snapshot.virtualReserveProjectRaw ?? snapshot.reserveProjectRaw
+  );
+  const cashSol = BigInt(snapshot.cashReserveSolRaw ?? snapshot.reserveSolRaw);
+  const cashProj = BigInt(
+    snapshot.cashReserveProjectRaw ?? snapshot.reserveProjectRaw
+  );
+  if (rSol <= BigInt(0) || rProj <= BigInt(0)) return empty;
+
+  const swapFeeBps = BigInt(
+    Math.min(5000, Math.max(0, Math.round(snapshot.swapFeeBps ?? 30)))
+  );
+  const platBps = BigInt(PLATFORM_FEE_BPS);
+  const slipBps = slipBpsFromPercent(slippagePercent);
+
+  if (side === "buy") {
+    const grossIn = BigInt(Math.floor(amountUi * 1e9));
+    if (grossIn <= BigInt(0)) return empty;
+    const afterPlat = (grossIn * (BigInt(10_000) - platBps)) / BigInt(10_000);
+    const dxAfterFee =
+      (afterPlat * (BigInt(10_000) - swapFeeBps)) / BigInt(10_000);
+    const expectedOutRaw = quoteBuyTokenOutCpmm(rSol, rProj, dxAfterFee);
+    if (expectedOutRaw <= BigInt(0)) return empty;
+    const minOutRaw = applySlippageFloor(expectedOutRaw, slipBps);
+    const expectedOutUi = Number(expectedOutRaw) / 10 ** dec;
+    const minOutUi = Number(minOutRaw) / 10 ** dec;
+    const midOut =
+      snapshot.spotPriceSol > 0 ? amountUi / snapshot.spotPriceSol : expectedOutUi;
+    const priceImpactPct =
+      midOut > 0 ? Math.max(0, ((midOut - expectedOutUi) / midOut) * 100) : 0;
+    return {
+      expectedOutUi,
+      minOutUi,
+      expectedOutRaw,
+      minOutRaw,
+      priceImpactPct,
+      exceedsCashReserve: expectedOutRaw >= cashProj,
+    };
+  }
+
+  // Sell: token → SOL
+  const amountIn = BigInt(Math.floor(amountUi * 10 ** dec));
+  if (amountIn <= BigInt(0)) return empty;
+  const dxAfterFee =
+    (amountIn * (BigInt(10_000) - swapFeeBps)) / BigInt(10_000);
+  const grossSolOut = quoteSellSolOutCpmm(rProj, rSol, dxAfterFee);
+  if (grossSolOut <= BigInt(0)) return empty;
+  const expectedOutRaw =
+    (grossSolOut * (BigInt(10_000) - platBps)) / BigInt(10_000);
+  const minOutRaw = applySlippageFloor(expectedOutRaw, slipBps);
+  const expectedOutUi = Number(expectedOutRaw) / 1e9;
+  const minOutUi = Number(minOutRaw) / 1e9;
+  const midOut = amountUi * snapshot.spotPriceSol;
+  const priceImpactPct =
+    midOut > 0 ? Math.max(0, ((midOut - expectedOutUi) / midOut) * 100) : 0;
+  return {
+    expectedOutUi,
+    minOutUi,
+    expectedOutRaw,
+    minOutRaw,
+    priceImpactPct,
+    exceedsCashReserve: grossSolOut >= cashSol,
+  };
+}
+
+/** UI helper: minimum SOL a sell receives after GAMM swap fee + platform fee + slippage. */
 export function quoteOmnipairSellMinSolUi(params: {
   snapshot: OmnipairPoolSnapshot;
   amountUi: number;
   slippagePercent: number;
 }): number {
-  const { snapshot, amountUi, slippagePercent } = params;
-  if (!(amountUi > 0) || !Number.isFinite(amountUi)) return 0;
-  const amountIn = BigInt(
-    Math.floor(amountUi * 10 ** snapshot.projectTokenDecimals)
-  );
-  if (amountIn <= BigInt(0)) return 0;
-  const rProj = BigInt(snapshot.reserveProjectRaw);
-  const rSol = BigInt(snapshot.reserveSolRaw);
-  if (rProj <= BigInt(0) || rSol <= BigInt(0)) return 0;
-  const expectedOut = quoteSellSolOutCpmm(rProj, rSol, amountIn);
-  if (expectedOut <= BigInt(0)) return 0;
-  const afterUtil = (expectedOut * BigInt(18)) / BigInt(100);
-  const afterFee = (afterUtil * BigInt(9700)) / BigInt(10_000);
-  const minAmountOut = applySlippageFloor(
-    afterFee,
-    slipBpsFromPercent(slippagePercent)
-  );
-  if (minAmountOut <= BigInt(0)) return 0;
-  return Number(minAmountOut) / 1e9;
+  return quoteOmnipairSwapUi({ ...params, side: "sell" }).minOutUi;
 }
 
 /**
@@ -596,19 +679,20 @@ export async function buildOmnipairSwapIxs(
     const rSolBuy =
       overrideReserves && overrideReserves.reserveSolRaw > BigInt(0)
         ? overrideReserves.reserveSolRaw
-        : BigInt(qBuy.reserveSolRaw);
+        : BigInt(qBuy.virtualReserveSolRaw ?? qBuy.reserveSolRaw);
     const rProjBuy =
       overrideReserves && overrideReserves.reserveProjectRaw > BigInt(0)
         ? overrideReserves.reserveProjectRaw
-        : BigInt(qBuy.reserveProjectRaw);
-    const expectedOut = quoteBuyTokenOutCpmm(rSolBuy, rProjBuy, amountIn);
+        : BigInt(qBuy.virtualReserveProjectRaw ?? qBuy.reserveProjectRaw);
+    const swapFeeBps = BigInt(Math.min(5000, Math.max(0, qBuy.swapFeeBps ?? 30)));
+    const dxAfterFee =
+      (amountIn * (BigInt(10_000) - swapFeeBps)) / BigInt(10_000);
+    const expectedOut = quoteBuyTokenOutCpmm(rSolBuy, rProjBuy, dxAfterFee);
     if (expectedOut <= BigInt(0)) {
       throw new Error("Expected token output too small (pool quote)");
     }
-    // Omnipair takes swap fees beyond plain CPMM — haircut before user slippage floor.
-    const afterFee = (expectedOut * BigInt(9700)) / BigInt(10_000);
-    expectedAmountOut = afterFee;
-    minAmountOut = applySlippageFloor(afterFee, slipBps);
+    expectedAmountOut = expectedOut;
+    minAmountOut = applySlippageFloor(expectedOut, slipBps);
     if (minAmountOut <= BigInt(0)) throw new Error("Min output after slippage is zero");
     const linearTokens = BigInt(
       Math.floor((amountUi / Math.max(spot, 1e-18)) * 10 ** snapshot.projectTokenDecimals)
@@ -645,24 +729,20 @@ export async function buildOmnipairSwapIxs(
     const rProj =
       overrideReserves && overrideReserves.reserveProjectRaw > BigInt(0)
         ? overrideReserves.reserveProjectRaw
-        : BigInt(q.reserveProjectRaw);
+        : BigInt(q.virtualReserveProjectRaw ?? q.reserveProjectRaw);
     const rSol =
       overrideReserves && overrideReserves.reserveSolRaw > BigInt(0)
         ? overrideReserves.reserveSolRaw
-        : BigInt(q.reserveSolRaw);
-
-    const expectedOut = quoteSellSolOutCpmm(rProj, rSol, amountIn);
+        : BigInt(q.virtualReserveSolRaw ?? q.reserveSolRaw);
+    const swapFeeBps = BigInt(Math.min(5000, Math.max(0, q.swapFeeBps ?? 30)));
+    const dxAfterFee =
+      (amountIn * (BigInt(10_000) - swapFeeBps)) / BigInt(10_000);
+    const expectedOut = quoteSellSolOutCpmm(rProj, rSol, dxAfterFee);
     if (expectedOut <= BigInt(0)) {
       throw new Error("Expected SOL output too small (pool quote)");
     }
-    // Fee-only expected for same-tx collateral sizing (Phantom nets clean).
-    expectedAmountOut = (expectedOut * BigInt(9700)) / BigInt(10_000);
-    // Thin / high-utilization Omnipair pools often pay ~15–25% of naive CPMM mid on
-    // sells (observed ~5× worse than spot on graduated launch pools). Haircut hard
-    // before user slippage so minOut stays achievable.
-    const afterUtil = (expectedOut * BigInt(18)) / BigInt(100);
-    const afterFee = (afterUtil * BigInt(9700)) / BigInt(10_000);
-    minAmountOut = applySlippageFloor(afterFee, slipBps);
+    expectedAmountOut = expectedOut;
+    minAmountOut = applySlippageFloor(expectedOut, slipBps);
     if (minAmountOut <= BigInt(0)) minAmountOut = BigInt(1);
 
     const linearLamports = BigInt(Math.floor(amountUi * spot * 1e9));

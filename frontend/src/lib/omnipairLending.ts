@@ -682,11 +682,18 @@ export async function sendOmnipairLeverageStepTx(params: {
     slippagePercent = 3,
   } = params;
   if (!(marginUi > 0)) throw new Error("Enter margin");
-  const reserveSol = Number(snapshot.reserveSolRaw) / 1e9;
+  const reserveSol =
+    Number(snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
   const lev = clampLeverage(leverage, 5);
   const spot = snapshot.spotPriceSol;
   if (!(spot > 0)) throw new Error("Pool spot unavailable");
-  const safeCf = poolSafeCf(reserveSol);
+  const safeCf = poolSafeCf(reserveSol, {
+    utilization:
+      direction === "long"
+        ? snapshot.utilizationSol
+        : snapshot.utilizationProject,
+    fixedCfBps: snapshot.fixedCfBps,
+  });
   const dec = snapshot.projectTokenDecimals;
 
   const isBorrowPowerErr = (e: unknown) => {
@@ -883,7 +890,8 @@ export async function sendOmnipairLeverageStepTx(params: {
   }
 
   // Short: single signature — Phantom shows −TOKEN only (sell leaves WSOL → post as coll).
-  const shortCf = Math.min(safeCf, 0.14);
+  // Utilization- & depth-aware CF (no hardcoded 0.14 cap) so deeper pools allow higher short lev.
+  const shortCf = Math.min(safeCf * 0.85, 0.8075);
   const shortOwner = wallet.publicKey;
   if (!shortOwner) throw new Error("Wallet not connected");
   const wsolAta = getAssociatedTokenAddressSync(

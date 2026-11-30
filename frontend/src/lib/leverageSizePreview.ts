@@ -66,13 +66,21 @@ export function estimateLongOpenFlows(params: {
   const marginSol = Math.max(0, params.marginSol);
   const lev = Math.max(1, params.leverage);
   const spot = params.snapshot.spotPriceSol;
-  const reserveSol = Number(params.snapshot.reserveSolRaw) / 1e9;
-  const rSol = BigInt(params.snapshot.reserveSolRaw);
-  const rProj = BigInt(params.snapshot.reserveProjectRaw);
+  const rSol = BigInt(
+    params.snapshot.virtualReserveSolRaw ?? params.snapshot.reserveSolRaw
+  );
+  const rProj = BigInt(
+    params.snapshot.virtualReserveProjectRaw ??
+      params.snapshot.reserveProjectRaw
+  );
+  const reserveSol = Number(rSol) / 1e9;
   const dec = params.snapshot.projectTokenDecimals || 6;
-  const safeCf = poolSafeCf(reserveSol);
-  // Single-pass V1 underwriting: borrow ≤ margin × CF (Dusk open_leverage does this atomically).
-  const maxBorrow = marginSol * Math.min(safeCf, 0.84) * 0.9;
+  const safeCf = poolSafeCf(reserveSol, {
+    utilization: params.snapshot.utilizationSol,
+    fixedCfBps: params.snapshot.fixedCfBps,
+  });
+  const cf = Math.min(safeCf, 0.8075);
+  const maxBorrow = marginSol * cf * 0.92;
   const wantBorrow = lev <= 1.05 ? 0 : marginSol * (lev - 1);
   const borrowSol = Math.min(wantBorrow, maxBorrow);
   const spendSol = marginSol + borrowSol;

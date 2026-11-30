@@ -49,13 +49,11 @@ function mergeWeakerIntoStronger(stronger: Token, weaker: Token): Token {
 }
 
 /**
- * Build the landing directory list.
+ * Build the landing directory list as the union of chain + Supabase tokens.
  *
- * When `chain` is non-empty it is the mint source of truth — Supabase only
- * supplies metadata. That prevents ancient DB stubs (test4, tarikcoin, …)
- * from flashing / lingering beside live program accounts.
- *
- * When chain GPA fails (empty), fall back to Supabase (+ optional previous).
+ * Shows all tokens (including older curves/deployments in Supabase) rather than
+ * hiding non-current-program mints. When a mint exists on-chain, chain wins
+ * market fields and Supabase enriches metadata.
  */
 export function unionDirectoryTokens(params: {
   chain: Token[];
@@ -65,46 +63,45 @@ export function unionDirectoryTokens(params: {
   solUsd?: number | null;
 }): Token[] {
   const { chain, supabase, previous, byMintSb, solUsd } = params;
-
-  if (chain.length > 0) {
-    const sbTokByMint = new Map(supabase.map(t => [t.mint, t]));
-    const out = chain.map(t => {
-      const withMeta = mergeTokenMetadataFromSupabaseRow(t, byMintSb.get(t.mint));
-      const sbTok = sbTokByMint.get(t.mint);
-      const merged = sbTok
-        ? {
-            ...withMeta,
-            name: preferLabel(withMeta.name, sbTok.name, ["Token"]),
-            ticker: preferLabel(withMeta.ticker, sbTok.ticker, ["???", "TKN"]),
-            imageUrl: withMeta.imageUrl?.trim() || sbTok.imageUrl || "",
-            description: withMeta.description?.trim() || sbTok.description || "",
-            about: withMeta.about?.trim() || sbTok.about || withMeta.about,
-            metadataUri: withMeta.metadataUri?.trim() || sbTok.metadataUri,
-            twitter: withMeta.twitter || sbTok.twitter,
-            telegram: withMeta.telegram || sbTok.telegram,
-            website: withMeta.website || sbTok.website,
-          }
-        : withMeta;
-      return applyTokenMarketCapUsd(merged, solUsd);
-    });
-    out.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-    return out;
-  }
-
-  // Chain unavailable — keep prior paint if any, else Supabase stubs.
   const map = new Map<string, Token>();
+
   for (const t of previous ?? []) {
     if (!t?.mint) continue;
     map.set(t.mint, t);
   }
+
   for (const t of supabase) {
     if (!t?.mint) continue;
     const existing = map.get(t.mint);
     map.set(t.mint, existing ? mergeWeakerIntoStronger(existing, t) : t);
   }
-  const out = Array.from(map.values()).map(t =>
-    applyTokenMarketCapUsd(t, solUsd)
-  );
+
+  for (const t of chain) {
+    if (!t?.mint) continue;
+    const withMeta = mergeTokenMetadataFromSupabaseRow(t, byMintSb.get(t.mint));
+    const existing = map.get(t.mint);
+    const merged = existing
+      ? {
+          ...withMeta,
+          name: preferLabel(withMeta.name, existing.name, ["Token"]),
+          ticker: preferLabel(withMeta.ticker, existing.ticker, ["???", "TKN"]),
+          imageUrl: withMeta.imageUrl?.trim() || existing.imageUrl || "",
+          description: withMeta.description?.trim() || existing.description || "",
+          about: withMeta.about?.trim() || existing.about || withMeta.about,
+          metadataUri: withMeta.metadataUri?.trim() || existing.metadataUri,
+          twitter: withMeta.twitter || existing.twitter,
+          telegram: withMeta.telegram || existing.telegram,
+          website: withMeta.website || existing.website,
+        }
+      : withMeta;
+    map.set(t.mint, applyTokenMarketCapUsd(merged, solUsd));
+  }
+
+  for (const [mint, t] of map) {
+    map.set(mint, applyTokenMarketCapUsd(t, solUsd));
+  }
+
+  const out = Array.from(map.values());
   out.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   return out;
 }
@@ -113,11 +110,13 @@ const SPOT_CONCURRENCY = 5;
 const DIRECTORY_SPOT_TTL_MS = 30_000;
 
 /**
- * Bonding-curve virtuals freeze at graduation and diverge from Omnipair mid.
- * Zero them so the grid never shows a fake FDV while we wait for live spot.
+ * Only strip bonding-curve pricing for graduated tokens that actually have a
+ * live Omnipair pool we can price from — older tokens without a pool keep
+ * their stored Supabase mcap instead of showing "$—".
  */
 export function stripGraduatedCurvePricing(token: Token): Token {
   if (token.phase !== "graduated") return token;
+  if (!hasRealOmnipairPoolOnChain(token)) return token;
   return { ...token, currentPrice: 0, marketCap: 0 };
 }
 
@@ -133,7 +132,9 @@ export function applySpotMapToTokens(
   return tokens.map(t => {
     const spot = get(t.mint);
     if (spot == null || !(spot > 0)) {
-      return t.phase === "graduated" ? stripGraduatedCurvePricing(t) : t;
+      return t.phase === "graduated" && hasRealOmnipairPoolOnChain(t)
+        ? stripGraduatedCurvePricing(t)
+        : t;
     }
     return applyTokenMarketCapUsd({ ...t, currentPrice: spot }, solUsd);
   });
