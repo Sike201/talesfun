@@ -108,25 +108,6 @@ export default function TokenGraduatedFeed({
         >
           Activity
         </button>
-        {!hidePositions ? (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={section === "positions"}
-            onClick={() => setSection("positions")}
-            className={cn(
-              "token-feed-tab",
-              section === "positions" && "token-feed-tab-active"
-            )}
-          >
-            Positions
-            {walletKey ? (
-              <span className="ml-2 text-sm font-normal text-white/40">
-                {formatNumber(myPositionCount)}
-              </span>
-            ) : null}
-          </button>
-        ) : null}
         <button
           type="button"
           role="tab"
@@ -153,19 +134,6 @@ export default function TokenGraduatedFeed({
             trades={trades}
             solUsd={solUsd}
             loading={tradesLoading}
-          />
-        ) : section === "positions" && !hidePositions ? (
-          <TokenPositionsList
-            mint={token.mint}
-            ticker={token.ticker}
-            imageUrl={token.imageUrl}
-            totalSupply={token.totalSupply}
-            trades={trades}
-            spotSol={spotSol}
-            solUsd={solUsd}
-            connectedWallet={walletKey}
-            omnipairPoolSnapshot={omnipairPoolSnapshot}
-            onCountChange={setMyPositionCount}
           />
         ) : (
           <TokenHoldersList

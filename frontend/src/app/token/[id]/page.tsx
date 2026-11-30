@@ -40,6 +40,8 @@ import TokenCandlestickChart from "@/components/ui/TokenCandlestickChart";
 import TradingInterface from "@/components/ui/TradingInterface";
 import TokenGraduatedFeed from "@/components/token/TokenGraduatedFeed";
 import TokenGraduatedInfo from "@/components/token/TokenGraduatedInfo";
+import TokenPositionsList from "@/components/token/TokenPositionsList";
+import { listOpenPositions } from "@/lib/openPositions";
 import { Token, Trade } from "@/types";
 import { Copy, CheckCircle2 } from "lucide-react";
 import toast from "react-hot-toast";
@@ -202,9 +204,11 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
   const feedInitialSection =
     feedSectionParam === "holders" || feedSectionParam === "liquidity"
       ? ("holders" as const)
-      : feedSectionParam === "positions"
-        ? ("positions" as const)
-        : undefined;
+      : undefined;
+  const [railView, setRailView] = useState<"trade" | "positions">(
+    feedSectionParam === "positions" ? "positions" : "trade"
+  );
+  const [openPositionsCount, setOpenPositionsCount] = useState(0);
   const tradingInitialMode =
     leverageParam === "long" || leverageParam === "short" ? ("leverage" as const) : undefined;
   const tradingLeverageDir =
@@ -220,6 +224,31 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
   const walletLogRef = useRef<string | null>(null);
   walletLogRef.current = connectedWallet?.toBase58() ?? null;
   const [token, setToken] = useState<Token | null>(null);
+
+  useEffect(() => {
+    const mintKey = token?.mint;
+    const walletKey = connectedWallet?.toBase58();
+    if (!mintKey || !walletKey) {
+      setOpenPositionsCount(0);
+      return;
+    }
+    const sync = () => {
+      const mine = listOpenPositions(mintKey).filter(
+        p => p.wallet === walletKey
+      );
+      setOpenPositionsCount(mine.length);
+    };
+    sync();
+    const onUpdate = () => sync();
+    window.addEventListener("storage", onUpdate);
+    window.addEventListener("tales:positions-updated", onUpdate);
+    const id = window.setInterval(sync, 2500);
+    return () => {
+      window.removeEventListener("storage", onUpdate);
+      window.removeEventListener("tales:positions-updated", onUpdate);
+      window.clearInterval(id);
+    };
+  }, [token?.mint, connectedWallet]);
   const [trades, setTrades] = useState<Trade[]>([]);
   /** True until first trades API response lands (avoids false "no activity" while volume was slow). */
   const [tradesLoading, setTradesLoading] = useState(true);
@@ -962,22 +991,88 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             />
           </div>
 
-          <div className="token-layout-rail flex flex-col gap-4">
-            <TradingInterface
-              token={token}
-              spotPriceSol={
-                omnipairPoolLive &&
-                omnipairSnapshot &&
-                omnipairSnapshot.spotPriceSol > 0
-                  ? omnipairSnapshot.spotPriceSol
-                  : null
-              }
-              omnipairPoolSnapshot={
-                omnipairPoolLive ? omnipairSnapshot ?? null : null
-              }
-              initialMode={tradingInitialMode}
-              initialLeverageDirection={tradingLeverageDir}
-            />
+          <div className="token-layout-rail flex flex-col gap-3">
+            {/* Subtle Trade / Positions tab bar sitting right on top of the trading panel */}
+            <div
+              className="flex items-center justify-between px-1"
+              role="tablist"
+              aria-label="Trading panel view"
+            >
+              <div className="inline-flex items-center gap-1 rounded-lg bg-white/[0.03] p-0.5 border border-white/[0.06]">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={railView === "trade"}
+                  onClick={() => setRailView("trade")}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    railView === "trade"
+                      ? "bg-white/[0.1] text-white"
+                      : "text-white/45 hover:text-white/75"
+                  }`}
+                >
+                  Trade
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={railView === "positions"}
+                  onClick={() => setRailView("positions")}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    railView === "positions"
+                      ? "bg-white/[0.1] text-white"
+                      : "text-white/45 hover:text-white/75"
+                  }`}
+                >
+                  Positions
+                  {openPositionsCount > 0 ? (
+                    <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-emerald-400/15 px-1 text-[10px] font-semibold tabular-nums text-emerald-300">
+                      {openPositionsCount}
+                    </span>
+                  ) : null}
+                </button>
+              </div>
+            </div>
+
+            {railView === "trade" ? (
+              <TradingInterface
+                token={token}
+                spotPriceSol={
+                  omnipairPoolLive &&
+                  omnipairSnapshot &&
+                  omnipairSnapshot.spotPriceSol > 0
+                    ? omnipairSnapshot.spotPriceSol
+                    : null
+                }
+                omnipairPoolSnapshot={
+                  omnipairPoolLive ? omnipairSnapshot ?? null : null
+                }
+                initialMode={tradingInitialMode}
+                initialLeverageDirection={tradingLeverageDir}
+              />
+            ) : (
+              <div className="rounded-2xl border border-white/[0.08] bg-[#111111] p-3.5">
+                <TokenPositionsList
+                  mint={token.mint}
+                  ticker={token.ticker}
+                  imageUrl={token.imageUrl}
+                  totalSupply={displaySupplyUi}
+                  trades={trades}
+                  spotSol={
+                    omnipairPoolLive &&
+                    omnipairSnapshot &&
+                    omnipairSnapshot.spotPriceSol > 0
+                      ? omnipairSnapshot.spotPriceSol
+                      : displayPriceSol
+                  }
+                  solUsd={solUsd}
+                  connectedWallet={connectedWallet?.toBase58() ?? null}
+                  omnipairPoolSnapshot={
+                    omnipairPoolLive ? omnipairSnapshot ?? null : null
+                  }
+                  onCountChange={setOpenPositionsCount}
+                />
+              </div>
+            )}
 
             {/* Wallet balance strip removed — balances are shown inline inside Swap/Borrow/Leverage */}
 

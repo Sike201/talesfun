@@ -1389,41 +1389,26 @@ function LeveragePanel({
         });
         if (cancelled) return;
         setOnChainPos(pos);
-        if (!pos || local) return;
+        if (!pos || local || activeLoan) return;
         const projectIs0 = pos.token0.equals(omnipairPoolSnapshot.projectMint);
-        const collProject = projectIs0 ? pos.collateral0 : pos.collateral1;
-        const debtSol = NATIVE_MINT.equals(pos.token0)
-          ? pos.debt0Raw
-          : pos.debt1Raw;
         const debtProject = projectIs0 ? pos.debt0Raw : pos.debt1Raw;
         const collSol = NATIVE_MINT.equals(pos.token0)
           ? pos.collateral0
           : pos.collateral1;
-        const hasLongish =
-          collProject > BigInt(0) &&
-          (debtSol > BigInt(0) || debtProject === BigInt(0));
-        const hasShort =
-          collSol > BigInt(0) &&
-          (debtProject > BigInt(0) || collProject === BigInt(0));
-        if (!hasLongish && !hasShort) return;
+        // NEVER synthesize a leverage "long" from on-chain token-collateral + SOL-debt,
+        // because Borrow loans share that exact on-chain shape and must stay in Borrow only.
+        const hasShort = collSol > BigInt(0) && debtProject > BigInt(0);
+        if (!hasShort) return;
         const dec = Math.max(0, omnipairPoolSnapshot.projectTokenDecimals || 6);
-        const collTok = Number(collProject) / 10 ** dec;
         const collSolUi = Number(collSol) / 1e9;
-        const debtSolUi = Number(debtSol) / 1e9;
         const debtTok = Number(debtProject) / 10 ** dec;
-        // Equity in the debt/funding asset (Dusk settlement unit).
-        const marginUi = hasShort
-          ? Math.max(0, collSolUi / Math.max(spot, 1e-18) - debtTok)
-          : Math.max(0, collTok * spot - debtSolUi);
-        const sizeTokenUi = hasShort
-          ? Math.max(debtTok, collSolUi / Math.max(spot, 1e-18))
-          : collTok;
-        const dir = hasShort ? "short" : "long";
+        const marginUi = Math.max(0, collSolUi / Math.max(spot, 1e-18) - debtTok);
+        const sizeTokenUi = Math.max(debtTok, collSolUi / Math.max(spot, 1e-18));
         const row = upsertOpenPosition({
           mint: token.mint,
           wallet: walletAdapter.publicKey.toBase58(),
           kind: "trade",
-          direction: dir,
+          direction: "short",
           leverage: 1,
           marginUi,
           entrySpotSol: spot,
@@ -1433,15 +1418,14 @@ function LeveragePanel({
         if (cancelled) return;
         setOpenPos({
           id: row.id,
-          direction: dir,
+          direction: "short",
           leverage: 1,
           marginUi,
           sizeTokenUi,
           entrySpotSol: spot,
           entrySolUsd: usd,
         });
-        setDirection(dir);
-        setOrderAction("close");
+        setDirection("short");
       } catch {
         /* ignore hydrate errors */
       }
@@ -1794,73 +1778,22 @@ function LeveragePanel({
         }}
       />
 
-      {hasOpen ? (
-        <TalesSegmentToggle
-          options={[
-            { id: "open" as const, label: "Open" },
-            { id: "close" as const, label: "Close" },
-          ]}
-          value={orderAction}
-          onChange={setOrderAction}
-        />
-      ) : null}
-
       {openPos ? (
-        <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5 py-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <SwapTokenChip symbol={displayTicker} iconUrl={projectIcon} />
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1.5 text-[12px] font-semibold",
-                  openPos.direction === "long"
-                    ? "text-emerald-400"
-                    : "text-red-400"
-                )}
-              >
-                <OmnipairSideCoin direction={openPos.direction} />
-                {openPos.leverage.toFixed(1)}x{" "}
-                {openPos.direction === "long" ? "Long" : "Short"}
-              </span>
-            </div>
-            <button
-              type="button"
-              disabled={loading || !omnipairPoolSnapshot}
-              onClick={() => void handleClose()}
-              className="rounded-lg bg-white/[0.08] px-2.5 py-1 text-[11px] font-semibold text-white/80 transition-colors hover:bg-white/[0.14] hover:text-white disabled:opacity-40"
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2.5">
+          <span className="flex min-w-0 items-center gap-1.5 text-[12px] text-white/75">
+            <OmnipairSideCoin direction={openPos.direction} />
+            <span
+              className={cn(
+                "font-semibold",
+                openPos.direction === "long" ? "text-emerald-400" : "text-red-400"
+              )}
             >
-              {loading && orderAction === "close" ? "Closing…" : "Market close"}
-            </button>
-          </div>
-          <div className="mt-3 grid grid-cols-3 gap-2">
-            <div>
-              <p className="text-[10px] text-white/35">Value</p>
-              <p className="text-[13px] font-semibold tabular-nums text-white">
-                {formatUSD(openMark.markUsd)}
-              </p>
-            </div>
-            <div>
-              <p className="text-[10px] text-white/35">Margin</p>
-              <p className="text-[13px] font-semibold tabular-nums text-white/80">
-                {formatNumberCompact(openPos.marginUi)}{" "}
-                <span className="text-[10px] font-medium text-white/40">
-                  {openPos.direction === "long" ? "SOL" : displayTicker}
-                </span>
-              </p>
-            </div>
-            <div className="text-right">
-              <p className="text-[10px] text-white/35">PnL</p>
-              <p
-                className={cn(
-                  "text-[13px] font-semibold tabular-nums",
-                  openPnl >= 0 ? "text-emerald-400" : "text-red-400"
-                )}
-              >
-                {openPnl >= 0 ? "+" : ""}
-                {formatUSD(openPnl)}
-              </p>
-            </div>
-          </div>
+              Active {openPos.direction === "long" ? "Long" : "Short"}
+            </span>
+          </span>
+          <span className="text-[11px] text-white/45">
+            Manage in Positions
+          </span>
         </div>
       ) : null}
 
@@ -2081,26 +2014,10 @@ function LeveragePanel({
           </div>
         </>
       ) : (
-        <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5 py-4 text-center">
-          <p className="text-[13px] font-medium text-white/80">
-            Market close {openPos?.direction === "long" ? "long" : "short"}
+        <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5 py-3 text-center">
+          <p className="text-[12px] text-white/60">
+            Manage or close your active position in the <span className="font-semibold text-white">Positions</span> tab above.
           </p>
-          <p className="mt-1.5 text-[11px] leading-relaxed text-white/40">
-            {openPos?.direction === "long"
-              ? "Sells token collateral, repays SOL debt, and returns leftover SOL to your wallet."
-              : `Buys back the short, repays ${displayTicker} debt, and returns leftover ${displayTicker}.`}
-          </p>
-          {openPos ? (
-            <p
-              className={cn(
-                "mt-3 text-[15px] font-semibold tabular-nums",
-                openPnl >= 0 ? "text-emerald-400" : "text-red-400"
-              )}
-            >
-              {openPnl >= 0 ? "+" : ""}
-              {formatUSD(openPnl)} PnL
-            </p>
-          ) : null}
         </div>
       )}
 

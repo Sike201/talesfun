@@ -127,9 +127,18 @@ async function confirmTransactionPollingOnly(
       continue;
     }
     if (st.err) {
-      throw new Error(
-        `Transaction failed on-chain: ${JSON.stringify(st.err)}`
-      );
+      const errJson = JSON.stringify(st.err);
+      if (/"Custom":\s*6017\b/.test(errJson)) {
+        throw new Error(
+          "Price moved beyond your slippage tolerance while confirming. Retry or increase slippage."
+        );
+      }
+      if (/"Custom":\s*6023\b/.test(errJson)) {
+        throw new Error(
+          "Insufficient token balance for collateral — refresh balances and retry."
+        );
+      }
+      throw new Error(`Transaction failed on-chain: ${errJson}`);
     }
     const c = st.confirmationStatus;
     if (c === "confirmed" || c === "finalized") {

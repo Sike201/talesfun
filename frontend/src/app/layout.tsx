@@ -10,9 +10,14 @@ import { cn } from "@/lib/utils";
 import { geist, fraunces } from "@/lib/fonts";
 
 export const metadata: Metadata = {
-  title: "Tales — Launch markets powered by Omnipair",
+  title: "tales.fun: Launch tokens with leverage",
   description:
     "Bonding curve launches that graduate into Omnipair. Long or short any graduated token.",
+  icons: {
+    icon: "/tales-mark.png",
+    shortcut: "/tales-mark.png",
+    apple: "/tales-mark.png",
+  },
 };
 
 export default function RootLayout({

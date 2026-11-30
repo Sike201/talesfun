@@ -644,48 +644,63 @@ export default function TokenPositionsList({
       p.leverage > 0 ? `${p.leverage.toFixed(1)}x ` : "";
 
     return (
-      <div key={p.id} className="rounded-xl bg-white/[0.025]">
-        <button
-          type="button"
-          className="grid w-full grid-cols-[1fr_auto] items-center gap-2 px-3 py-3 text-left sm:grid-cols-[minmax(0,1.5fr)_88px_72px_72px_20px]"
-          onClick={() => setExpandedId(expanded ? null : p.id)}
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <TokenAvatar src={projectIcon} fallback={ticker} />
-            <OmnipairSideCoin direction={p.direction} />
-            <span
-              className={cn(
-                "truncate text-[13px] font-medium",
-                p.direction === "long" ? "text-emerald-400" : "text-red-400"
-              )}
-            >
-              {lev}
-              {sideLabel} {ticker}
-            </span>
-          </span>
-          <span className="hidden sm:inline-flex">
-            <ToLiqRing pct={toLiq} />
-          </span>
-          <span
-            className={cn(
-              "hidden text-right text-[12px] font-semibold tabular-nums sm:block",
-              pnlUsd >= 0 ? "text-emerald-400" : "text-red-400"
-            )}
+      <div
+        key={p.id}
+        className="rounded-xl border border-white/[0.06] bg-white/[0.025]"
+      >
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+          <button
+            type="button"
+            className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+            onClick={() => setExpandedId(expanded ? null : p.id)}
           >
-            {pnlUsd >= 0 ? "+" : ""}
-            {formatUSD(pnlUsd)}
-          </span>
-          <span className="text-right text-[12px] tabular-nums text-white/70">
-            {markUsd > 0 ? formatUSD(markUsd) : "—"}
-          </span>
-          <ChevronDown
-            size={14}
-            className={cn(
-              "justify-self-end text-white/30 transition-transform",
-              expanded && "rotate-180"
-            )}
-          />
-        </button>
+            <span className="flex min-w-0 items-center gap-2">
+              <TokenAvatar src={projectIcon} fallback={ticker} />
+              <OmnipairSideCoin direction={p.direction} />
+              <span className="min-w-0">
+                <span
+                  className={cn(
+                    "block truncate text-[13px] font-semibold",
+                    p.direction === "long" ? "text-emerald-400" : "text-red-400"
+                  )}
+                >
+                  {lev}
+                  {sideLabel} {ticker}
+                </span>
+                <span className="flex items-center gap-2 text-[11px] tabular-nums">
+                  <span className="text-white/65">
+                    {markUsd > 0 ? formatUSD(markUsd) : "—"}
+                  </span>
+                  <span
+                    className={cn(
+                      "font-semibold",
+                      pnlUsd >= 0 ? "text-emerald-400" : "text-red-400"
+                    )}
+                  >
+                    {pnlUsd >= 0 ? "+" : ""}
+                    {formatUSD(pnlUsd)}
+                  </span>
+                  <span className="text-white/35">· {Math.round(toLiq)}% safe</span>
+                </span>
+              </span>
+            </span>
+            <ChevronDown
+              size={14}
+              className={cn(
+                "shrink-0 text-white/30 transition-transform",
+                expanded && "rotate-180"
+              )}
+            />
+          </button>
+          <button
+            type="button"
+            disabled={busy || !omnipairPoolSnapshot}
+            onClick={() => setCloseTarget(p)}
+            className="shrink-0 rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-semibold text-black transition-[filter] hover:brightness-95 disabled:opacity-40"
+          >
+            {busy ? "Closing…" : "Close"}
+          </button>
+        </div>
         {expanded ? (
           <div className="space-y-3 px-3 pb-3">
             {(() => {
@@ -848,35 +863,46 @@ export default function TokenPositionsList({
     const borrowedSol = p.borrowSolUi ?? (risk ? risk.debtUsd / usd : 0);
 
     return (
-      <div key={p.id} className="rounded-xl bg-white/[0.025]">
-        <button
-          type="button"
-          className="grid w-full grid-cols-[1fr_auto] items-center gap-2 px-3 py-3 text-left sm:grid-cols-[minmax(0,1.4fr)_88px_72px_72px_20px]"
-          onClick={() => setExpandedId(expanded ? null : p.id)}
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <TokenAvatar src={SOL_ICON} fallback="SOL" />
-            <span className="truncate text-[13px] font-medium text-white/90">
-              Borrow {borrowedSol > 0 ? borrowedSol.toFixed(3) : "—"} SOL
+      <div
+        key={p.id}
+        className="rounded-xl border border-white/[0.06] bg-white/[0.025]"
+      >
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+          <button
+            type="button"
+            className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+            onClick={() => setExpandedId(expanded ? null : p.id)}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <TokenAvatar src={SOL_ICON} fallback="SOL" />
+              <span className="min-w-0">
+                <span className="block truncate text-[13px] font-semibold text-white/90">
+                  Borrow {borrowedSol > 0 ? borrowedSol.toFixed(3) : "—"} SOL
+                </span>
+                <span className="flex items-center gap-2 text-[11px] tabular-nums">
+                  <span className="text-white/55">Owes {formatUSD(owes)}</span>
+                  <span className="text-white/35">· {formatUSD(value)} coll.</span>
+                  <span className="text-white/35">· {Math.round(toLiq)}% safe</span>
+                </span>
+              </span>
             </span>
-          </span>
-          <span className="hidden sm:inline-flex">
-            <ToLiqRing pct={toLiq} />
-          </span>
-          <span className="text-right text-[12px] tabular-nums text-white/55">
-            Owes {formatUSD(owes)}
-          </span>
-          <span className="hidden text-right text-[12px] tabular-nums text-white/70 sm:block">
-            {formatUSD(value)}
-          </span>
-          <ChevronDown
-            size={14}
-            className={cn(
-              "justify-self-end text-white/30 transition-transform",
-              expanded && "rotate-180"
-            )}
-          />
-        </button>
+            <ChevronDown
+              size={14}
+              className={cn(
+                "shrink-0 text-white/30 transition-transform",
+                expanded && "rotate-180"
+              )}
+            />
+          </button>
+          <button
+            type="button"
+            disabled={busy || !omnipairPoolSnapshot}
+            onClick={() => setCloseTarget(p)}
+            className="shrink-0 rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-semibold text-black transition-[filter] hover:brightness-95 disabled:opacity-40"
+          >
+            {busy ? "Closing…" : "Close"}
+          </button>
+        </div>
         {expanded ? (
           <div className="space-y-3 px-3 pb-3">
             {(() => {
