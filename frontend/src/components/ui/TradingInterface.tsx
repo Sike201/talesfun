@@ -17,10 +17,12 @@ import {
 } from "@/lib/omnipairSwap";
 import { sendOmnipairAddLiquidityTx } from "@/lib/omnipairLiquidity";
 import {
+  fetchOmnipairUserPosition,
   sendOmnipairBorrowAgainstProjectTx,
   sendOmnipairClosePositionTx,
   sendOmnipairLeverageStepTx,
 } from "@/lib/omnipairLending";
+import { NATIVE_MINT } from "@solana/spl-token";
 import { useWalletBalances } from "@/hooks/useWalletBalances";
 import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
 import { sendBondingSwapTx } from "@/lib/bondingSwap";
@@ -1153,7 +1155,7 @@ function LeveragePanel({
   const currentPriceUSD = spot * usd;
   const lockedLev = clampLeverage(leverage, maxLev);
   /**
-   * Long: size = tokens deposited (Phantom debit). Position = deposit × leverage.
+   * Long: size = tokens deposited as margin. Position ≈ deposit × leverage via borrow+buy.
    * Short: size = USD notional; margin SOL = notional ÷ leverage.
    */
   const marginRequiredToken = direction === "long" && sizeNum > 0 ? sizeNum : 0;
@@ -1246,6 +1248,94 @@ function LeveragePanel({
       setOrderAction("open");
     }
   };
+
+  /** Hydrate Close UI from on-chain position when localStorage is empty (reload / new device). */
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      if (
+        !walletAdapter.publicKey ||
+        !walletAdapter.signTransaction ||
+        !omnipairPoolSnapshot
+      ) {
+        return;
+      }
+      const local = listOpenPositions(token.mint).find(
+        p =>
+          p.wallet === walletAdapter.publicKey!.toBase58() &&
+          (p.kind ?? "trade") === "trade"
+      );
+      if (local) return;
+      try {
+        const wallet = {
+          publicKey: walletAdapter.publicKey,
+          signTransaction: walletAdapter.signTransaction.bind(walletAdapter),
+          signAllTransactions: walletAdapter.signAllTransactions!.bind(
+            walletAdapter
+          ),
+        } as AnchorWallet;
+        const pos = await fetchOmnipairUserPosition({
+          connection,
+          wallet,
+          snapshot: omnipairPoolSnapshot,
+        });
+        if (cancelled || !pos) return;
+        const projectIs0 = pos.token0.equals(omnipairPoolSnapshot.projectMint);
+        const collProject = projectIs0 ? pos.collateral0 : pos.collateral1;
+        const debtSol = NATIVE_MINT.equals(pos.token0)
+          ? pos.debt0Raw
+          : pos.debt1Raw;
+        const debtProject = projectIs0 ? pos.debt0Raw : pos.debt1Raw;
+        const collSol = NATIVE_MINT.equals(pos.token0)
+          ? pos.collateral0
+          : pos.collateral1;
+        const hasLongish =
+          collProject > BigInt(0) &&
+          (debtSol > BigInt(0) || debtProject === BigInt(0));
+        const hasShort =
+          collSol > BigInt(0) && debtProject > BigInt(0);
+        if (!hasLongish && !hasShort) return;
+        const dec = Math.max(0, omnipairPoolSnapshot.projectTokenDecimals || 6);
+        const marginUi = hasShort
+          ? Number(collSol) / 1e9
+          : Number(collProject) / 10 ** dec;
+        const dir = hasShort ? "short" : "long";
+        const row = upsertOpenPosition({
+          mint: token.mint,
+          wallet: walletAdapter.publicKey.toBase58(),
+          kind: "trade",
+          direction: dir,
+          leverage: 1,
+          marginUi,
+          entrySpotSol: spot,
+          entrySolUsd: usd,
+          signature: "onchain-hydrate",
+        });
+        if (cancelled) return;
+        setOpenPos({
+          id: row.id,
+          direction: dir,
+          leverage: 1,
+          marginUi,
+          entrySpotSol: spot,
+          entrySolUsd: usd,
+        });
+        setDirection(dir);
+        setOrderAction("close");
+      } catch {
+        /* ignore hydrate errors */
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- hydrate when wallet/pool ready
+  }, [
+    token.mint,
+    walletAdapter.publicKey,
+    omnipairPoolSnapshot?.pair?.toBase58?.(),
+  ]);
 
   // Keep selection inside pool max when depth / CF changes.
   useEffect(() => {
@@ -1549,7 +1639,7 @@ function LeveragePanel({
                 <FieldHint
                   text={
                     direction === "long"
-                      ? `How many ${displayTicker} to deposit. That exact amount leaves your wallet; leverage borrows SOL against it.`
+                      ? `How many ${displayTicker} to deposit as margin. At >1x, the app borrows SOL and buys more ${displayTicker} so exposure ≈ deposit × leverage.`
                       : "USD notional size. Margin posted in SOL: notional ÷ leverage."
                   }
                 />
@@ -1638,7 +1728,7 @@ function LeveragePanel({
                 <TalesTradeDetailsRow
                   label={
                     <LabelWithHint
-                      hint={`${displayTicker} deposited from your wallet — same amount Phantom debits.`}
+                      hint={`${displayTicker} margin deposited from your wallet. At >1x, borrowed SOL buys more ${displayTicker} that is re-posted as collateral.`}
                     >
                       You deposit
                     </LabelWithHint>
@@ -1712,8 +1802,11 @@ function LeveragePanel({
             Market close {openPos?.direction === "long" ? "long" : "short"}
           </p>
           <p className="mt-1.5 text-[11px] leading-relaxed text-white/40">
-            Repays debt, unwinds the swap, and returns collateral in one flow —
-            same as closing on Hyperliquid / Phoenix.
+            Repays debt
+            {openPos?.direction === "short"
+              ? ", covers the short if needed,"
+              : ""}{" "}
+            and returns remaining collateral in one flow.
           </p>
           {openPos ? (
             <p
@@ -1922,17 +2015,32 @@ function BorrowPanel({
         signTransaction: walletAdapter.signTransaction!.bind(walletAdapter),
         signAllTransactions: walletAdapter.signAllTransactions!.bind(walletAdapter),
       } as AnchorWallet;
-      const { collateralSig, borrowSig } = await sendOmnipairBorrowAgainstProjectTx({
+      const {
+        collateralSig,
+        borrowSig,
+        addedCollateralRaw,
+        borrowedSolUi,
+      } = await sendOmnipairBorrowAgainstProjectTx({
         connection,
         wallet,
         snapshot: omnipairPoolSnapshot,
         collateralTokenUi: coll,
         borrowSolUi: borrowSol,
       });
+      const dec = omnipairPoolSnapshot.projectTokenDecimals ?? 6;
+      const addedUi = Number(addedCollateralRaw) / 10 ** dec;
       toast.success(
-        `Borrowed ${borrowSol.toFixed(4)} SOL @ ${ltvPct.toFixed(1)}% LTV`
+        addedUi > 0
+          ? `Deposited ${formatNumberCompact(addedUi)} ${displayTicker}, borrowed ${borrowedSolUi.toFixed(4)} SOL`
+          : `Borrowed ${borrowedSolUi.toFixed(4)} SOL against existing collateral (no new deposit)`
       );
-      console.info("[borrow]", { collateralSig, borrowSig, ltvPct, borrowSol });
+      console.info("[borrow]", {
+        collateralSig,
+        borrowSig,
+        ltvPct,
+        borrowSol: borrowedSolUi,
+        addedCollateralRaw: addedCollateralRaw.toString(),
+      });
       if (walletAdapter.publicKey) {
         upsertOpenPosition({
           mint: token.mint,
@@ -1940,24 +2048,18 @@ function BorrowPanel({
           kind: "loan",
           direction: "long",
           leverage: 0,
-          marginUi: coll,
+          marginUi: Math.max(coll, addedUi),
           entrySpotSol: spot,
           entrySolUsd: usd,
           signature: borrowSig,
-          borrowSolUi: borrowSol,
+          borrowSolUi: borrowedSolUi,
         });
         void persistLaunchpadTrade({
           mint: token.mint,
           signature: borrowSig,
           side: "borrow",
-          sol_amount_raw: BigInt(Math.floor(borrowSol * 1e9)).toString(),
-          token_amount_raw: BigInt(
-            Math.floor(
-              coll *
-                10 **
-                  (omnipairPoolSnapshot?.projectTokenDecimals ?? 6)
-            )
-          ).toString(),
+          sol_amount_raw: BigInt(Math.floor(borrowedSolUi * 1e9)).toString(),
+          token_amount_raw: addedCollateralRaw.toString(),
           timestamp: new Date().toISOString(),
           wallet: walletAdapter.publicKey.toBase58(),
           price_sol: spot,

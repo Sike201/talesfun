@@ -464,6 +464,8 @@ export type BuildOmnipairSwapIxsResult = {
   ixs: TransactionInstruction[];
   signers: Keypair[];
   amountIn: bigint;
+  /** Slippage-floor minimum out (raw). Useful for bundling AddCollateral after buy. */
+  minAmountOut: bigint;
   side: OmnipairSwapSide;
   projectMint: PublicKey;
   owner: PublicKey;
@@ -860,6 +862,7 @@ export async function buildOmnipairSwapIxs(
     ixs: withoutCu,
     signers: extraSigners,
     amountIn,
+    minAmountOut,
     side,
     projectMint,
     owner,

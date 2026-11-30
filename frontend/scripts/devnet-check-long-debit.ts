@@ -1,5 +1,5 @@
 /**
- * Live check: long deposit preview equals Phantom-style debit (no buyback).
+ * Live check: long deposit preview — wallet debit ≈ deposit; buyback > 0 at >1x.
  *   npx tsx --env-file=.env.local scripts/devnet-check-long-debit.ts
  */
 import fs from "node:fs";
@@ -12,7 +12,7 @@ const ROOT = path.resolve(__dirname, "..");
 const meta = JSON.parse(
   fs.readFileSync(path.join(ROOT, ".e2e-tmp/talesfun-test-mint.json"), "utf8")
 );
-const MARGIN_UI = Number(process.env.MARGIN_UI || "21077561");
+const MARGIN_UI = Number(process.env.MARGIN_UI || "80000");
 const LEV = Number(process.env.LEV || "1.8");
 
 async function main() {
@@ -35,7 +35,8 @@ async function main() {
   });
 
   const ok =
-    flows.buybackUi === 0 &&
+    flows.buybackUi > 0 &&
+    flows.borrowSol > 0 &&
     flows.netWalletDebitUi === MARGIN_UI &&
     Math.abs(flows.positionUi - MARGIN_UI * LEV) < 1e-3;
 
@@ -46,10 +47,11 @@ async function main() {
         deposit: MARGIN_UI,
         phantomDebit: flows.netWalletDebitUi,
         buyback: flows.buybackUi,
+        borrowSol: flows.borrowSol,
         position: flows.positionUi,
         diagnosis: ok
-          ? "PASS: deposit === Phantom debit (simple long, no buyback)."
-          : "FAIL: preview still implies buyback or mismatched position.",
+          ? "PASS: deposit === wallet debit; borrow+buyback estimated for leveraged long."
+          : "FAIL: expected buyback/borrow at >1x with debit === deposit.",
       },
       null,
       2
