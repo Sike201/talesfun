@@ -25,6 +25,7 @@ import {
 import { NATIVE_MINT } from "@solana/spl-token";
 import { useWalletBalances } from "@/hooks/useWalletBalances";
 import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
+import { formatCompactMcap } from "@/components/token/ClosePositionModal";
 import { sendBondingSwapTx } from "@/lib/bondingSwap";
 import { useProgram } from "@/hooks/useProgram";
 import {
@@ -2476,10 +2477,13 @@ function BorrowPanel({
       )}
 
       {collNum > 0 && liqPriceUsd > 0 ? (
-        <p className="px-0.5 pb-0.5 text-center text-[11px] leading-snug text-white/45">
+        <p
+          className="px-0.5 pb-0.5 text-center text-[11px] leading-snug text-white/45"
+          title={`Liq price: ${formatTokenPriceUsd(liqPriceUsd)}`}
+        >
           Liquidates at{" "}
           <span className="font-semibold tabular-nums text-red-400/90">
-            {formatTokenPriceUsd(liqPriceUsd)}
+            {formatCompactMcap(liqPriceUsd * (token.totalSupply || 1_000_000_000))} MC
           </span>
         </p>
       ) : null}

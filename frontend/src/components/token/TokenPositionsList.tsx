@@ -23,6 +23,7 @@ import {
 import type { OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import {
   fetchOmnipairUserPosition,
+  quoteOmnipairClosePosition,
   sendOmnipairAdjustPositionTx,
   sendOmnipairClosePositionTx,
   type OmnipairUserPositionView,
@@ -34,11 +35,15 @@ import {
 } from "@/lib/positionMetrics";
 import { FieldHint, LabelWithHint } from "@/components/ui/FieldHint";
 import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
+import ClosePositionModal, {
+  formatCompactMcap,
+} from "@/components/token/ClosePositionModal";
 
 type Props = {
   mint: string;
   ticker?: string;
   imageUrl?: string | null;
+  totalSupply?: number;
   trades?: Trade[];
   spotSol: number;
   solUsd: number | null;
@@ -110,14 +115,82 @@ function TokenAvatar({
   );
 }
 
-function MetaCell({ label, hint, value }: { label: string; hint?: string; value: ReactNode }) {
+function MetaCell({
+  label,
+  hint,
+  value,
+  title,
+}: {
+  label: string;
+  hint?: string;
+  value: ReactNode;
+  title?: string;
+}) {
   return (
-    <div className="min-w-0">
+    <div className="min-w-0" title={title}>
       <p className="mb-0.5 inline-flex items-center gap-1 text-[10px] text-white/30">
         {label}
         {hint ? <FieldHint text={hint} /> : null}
       </p>
-      <p className="truncate text-[12px] tabular-nums text-white/70">{value}</p>
+      <p className="truncate text-[12px] tabular-nums text-white/80">{value}</p>
+    </div>
+  );
+}
+
+/**
+ * Compact perp-style liquidation cushion bar showing Liq MC vs Entry MC vs Mark MC.
+ */
+function LiquidationBar({
+  toLiqPct,
+  liqMcapUsd,
+  markMcapUsd,
+  direction,
+}: {
+  toLiqPct: number;
+  liqMcapUsd: number | null;
+  markMcapUsd: number;
+  direction: "long" | "short" | "borrow";
+}) {
+  const clamped = Math.max(0, Math.min(100, toLiqPct));
+  const fillClass =
+    clamped < 15
+      ? "bg-red-400"
+      : clamped < 40
+        ? "bg-amber-400"
+        : "bg-emerald-400";
+  const pctDropToLiq =
+    liqMcapUsd != null && markMcapUsd > 0
+      ? ((liqMcapUsd - markMcapUsd) / markMcapUsd) * 100
+      : null;
+
+  return (
+    <div className="rounded-lg bg-white/[0.02] px-2.5 py-2">
+      <div className="flex items-center justify-between gap-2 text-[11px]">
+        <span className="text-white/45">
+          Liq MC{" "}
+          <span className="font-semibold tabular-nums text-red-400">
+            {formatCompactMcap(liqMcapUsd)}
+          </span>
+          {pctDropToLiq != null ? (
+            <span className="ml-1 text-[10px] tabular-nums text-white/35">
+              ({pctDropToLiq >= 0 ? "+" : ""}
+              {pctDropToLiq.toFixed(0)}% from mark)
+            </span>
+          ) : null}
+        </span>
+        <span className="tabular-nums text-white/55">
+          {direction === "short" ? "Safe below" : "Safe above"} ·{" "}
+          <span className="font-medium text-white/80">
+            {clamped.toFixed(0)}% buffer
+          </span>
+        </span>
+      </div>
+      <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]">
+        <div
+          className={cn("h-full rounded-full transition-all", fillClass)}
+          style={{ width: `${Math.max(4, clamped)}%` }}
+        />
+      </div>
     </div>
   );
 }
@@ -126,6 +199,7 @@ export default function TokenPositionsList({
   mint,
   ticker = "TOKEN",
   imageUrl = null,
+  totalSupply = 1_000_000_000,
   trades = [],
   spotSol,
   solUsd,
@@ -141,8 +215,14 @@ export default function TokenPositionsList({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [loadingChain, setLoadingChain] = useState(false);
+  const [walletSolUi, setWalletSolUi] = useState(0);
+  const [closeTarget, setCloseTarget] = useState<OpenLeveragePosition | null>(
+    null
+  );
+  const [closeSlippage, setCloseSlippage] = useState(8);
 
   const usd = solUsd ?? 140;
+  const supply = totalSupply > 0 ? totalSupply : 1_000_000_000;
   const projectIcon = imageUrl?.trim() || null;
 
   const refresh = useCallback(async () => {
@@ -177,12 +257,16 @@ export default function TokenPositionsList({
               return out;
             }),
         };
-        const pos = await fetchOmnipairUserPosition({
-          connection,
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          wallet: wallet as any,
-          snapshot: omnipairPoolSnapshot,
-        });
+        const [pos, lamports] = await Promise.all([
+          fetchOmnipairUserPosition({
+            connection,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            wallet: wallet as any,
+            snapshot: omnipairPoolSnapshot,
+          }),
+          connection.getBalance(walletAdapter.publicKey, "confirmed").catch(() => 0),
+        ]);
+        setWalletSolUi(lamports / 1e9);
         const live =
           pos &&
           (pos.collateral0 > BigInt(0) ||
@@ -378,7 +462,7 @@ export default function TokenPositionsList({
     };
   };
 
-  const onClose = async (p: OpenLeveragePosition) => {
+  const onClose = async (p: OpenLeveragePosition, slippagePercent = 8) => {
     if (!omnipairPoolSnapshot) {
       toast.error("Pool not ready");
       return;
@@ -396,10 +480,12 @@ export default function TokenPositionsList({
         wallet: wallet as any,
         snapshot: omnipairPoolSnapshot,
         direction: p.kind === "loan" ? "borrow" : p.direction,
+        slippagePercent,
       });
       if (result.alreadyClosed && result.sigs.length === 0) {
         // Stale local/UI row — nothing to sign on-chain.
         dismissOpenPosition(p.id);
+        setCloseTarget(null);
         toast("Already closed on-chain — cleared from list");
         await refresh();
         return;
@@ -408,6 +494,7 @@ export default function TokenPositionsList({
         throw new Error("Close produced no transaction — nothing was signed");
       }
       dismissOpenPosition(p.id);
+      setCloseTarget(null);
       const primarySig = result.sigs[result.sigs.length - 1] || result.sigs[0]!;
       const spot = omnipairPoolSnapshot.spotPriceSol;
       const dec = omnipairPoolSnapshot.projectTokenDecimals || 6;
@@ -587,76 +674,150 @@ export default function TokenPositionsList({
         </button>
         {expanded ? (
           <div className="space-y-3 px-3 pb-3">
-            <div className="flex flex-wrap items-center gap-2 text-[12px]">
-              <span
-                className={cn(
-                  "font-medium",
-                  risk?.riskLabel === "High risk"
-                    ? "text-red-400"
-                    : risk?.riskLabel === "Medium risk"
-                      ? "text-amber-300"
-                      : "text-emerald-400"
-                )}
-              >
-                {risk?.riskLabel ?? "—"}
-              </span>
-              {risk?.liquidationSpotSol != null ? (
-                <span className="text-white/40">
-                  Liquidates at $
-                  {(risk.liquidationSpotSol * usd).toPrecision(3)} per {ticker}
-                </span>
-              ) : null}
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={busy || !omnipairPoolSnapshot}
-                className="rounded-lg bg-white px-3.5 py-1.5 text-[11px] font-semibold text-black hover:brightness-95 disabled:opacity-40"
-                onClick={() => void onClose(p)}
-              >
-                {busy ? "Closing…" : "Market close"}
-              </button>
-              <button
-                type="button"
-                disabled={busy || !omnipairPoolSnapshot}
-                className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-white/45 hover:bg-white/[0.06] hover:text-white/75 disabled:opacity-40"
-                onClick={() => void onRepay(p)}
-              >
-                Repay only
-              </button>
-              <button
-                type="button"
-                disabled={busy || !omnipairPoolSnapshot}
-                className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-white/45 hover:bg-white/[0.06] hover:text-white/75 disabled:opacity-40"
-                onClick={() => void onWithdraw(p)}
-              >
-                Withdraw only
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <MetaCell
-                label="Entry"
-                value={
-                  p.entrySpotSol > 0
-                    ? `$${(p.entrySpotSol * p.entrySolUsd).toPrecision(4)}`
-                    : "—"
-                }
-              />
-              <MetaCell
-                label="Mark"
-                value={spotSol > 0 ? `$${(spotSol * usd).toPrecision(4)}` : "—"}
-              />
-              <MetaCell
-                label="LTV"
-                hint="Loan-to-value: debt divided by collateral. Rising LTV means less room before liquidation."
-                value={risk ? `${(risk.ltv * 100).toFixed(1)}%` : "—"}
-              />
-              <MetaCell
-                label="To liq"
-                hint="Headroom left before liquidation. Near 0% means the position is at high risk."
-                value={risk ? `${risk.toLiquidationPct.toFixed(1)}%` : "—"}
-              />
-            </div>
+            {(() => {
+              const entryPriceUsd =
+                p.entrySpotSol > 0 ? p.entrySpotSol * p.entrySolUsd : 0;
+              const entryMcapUsd = entryPriceUsd * supply;
+              const markPriceUsd = spotSol > 0 ? spotSol * usd : 0;
+              const markMcapUsd = markPriceUsd * supply;
+              const liqPriceUsd =
+                risk?.liquidationSpotSol != null
+                  ? risk.liquidationSpotSol * usd
+                  : null;
+              const liqMcapUsd =
+                liqPriceUsd != null ? liqPriceUsd * supply : null;
+              const mcapDeltaPct =
+                entryMcapUsd > 0 && markMcapUsd > 0
+                  ? ((markMcapUsd - entryMcapUsd) / entryMcapUsd) * 100
+                  : null;
+              return (
+                <>
+                  <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                    <span
+                      className={cn(
+                        "font-medium",
+                        risk?.riskLabel === "High risk"
+                          ? "text-red-400"
+                          : risk?.riskLabel === "Medium risk"
+                            ? "text-amber-300"
+                            : "text-emerald-400"
+                      )}
+                    >
+                      {risk?.riskLabel ?? "—"}
+                    </span>
+                    {liqMcapUsd != null ? (
+                      <span
+                        className="text-white/45"
+                        title={
+                          liqPriceUsd != null
+                            ? `$${liqPriceUsd.toPrecision(3)} per ${ticker}`
+                            : undefined
+                        }
+                      >
+                        Liquidates at{" "}
+                        <span className="font-semibold tabular-nums text-red-400/90">
+                          {formatCompactMcap(liqMcapUsd)} MC
+                        </span>
+                      </span>
+                    ) : null}
+                  </div>
+                  {risk ? (
+                    <LiquidationBar
+                      toLiqPct={risk.toLiquidationPct}
+                      liqMcapUsd={liqMcapUsd}
+                      markMcapUsd={markMcapUsd}
+                      direction={p.direction}
+                    />
+                  ) : null}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy || !omnipairPoolSnapshot}
+                      className="rounded-lg bg-white px-3.5 py-1.5 text-[11px] font-semibold text-black hover:brightness-95 disabled:opacity-40"
+                      onClick={() => setCloseTarget(p)}
+                    >
+                      {busy ? "Closing…" : "Market close"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !omnipairPoolSnapshot}
+                      className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-white/45 hover:bg-white/[0.06] hover:text-white/75 disabled:opacity-40"
+                      onClick={() => void onRepay(p)}
+                    >
+                      Repay only
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !omnipairPoolSnapshot}
+                      className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-white/45 hover:bg-white/[0.06] hover:text-white/75 disabled:opacity-40"
+                      onClick={() => void onWithdraw(p)}
+                    >
+                      Withdraw only
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <MetaCell
+                      label="Entry MC"
+                      title={
+                        entryPriceUsd > 0
+                          ? `Entry price: $${entryPriceUsd.toPrecision(4)}`
+                          : undefined
+                      }
+                      value={formatCompactMcap(entryMcapUsd)}
+                    />
+                    <MetaCell
+                      label="Mark MC"
+                      title={
+                        markPriceUsd > 0
+                          ? `Mark price: $${markPriceUsd.toPrecision(4)}`
+                          : undefined
+                      }
+                      value={
+                        <span className="inline-flex items-baseline gap-1">
+                          <span>{formatCompactMcap(markMcapUsd)}</span>
+                          {mcapDeltaPct != null ? (
+                            <span
+                              className={cn(
+                                "text-[10px]",
+                                mcapDeltaPct >= 0
+                                  ? "text-emerald-400/90"
+                                  : "text-red-400/90"
+                              )}
+                            >
+                              {mcapDeltaPct >= 0 ? "+" : ""}
+                              {mcapDeltaPct.toFixed(1)}%
+                            </span>
+                          ) : null}
+                        </span>
+                      }
+                    />
+                    <MetaCell
+                      label="Liq MC"
+                      hint="Market cap where this position becomes eligible for liquidation."
+                      title={
+                        liqPriceUsd != null
+                          ? `Liq price: $${liqPriceUsd.toPrecision(4)}`
+                          : undefined
+                      }
+                      value={
+                        <span className="text-red-400/90">
+                          {formatCompactMcap(liqMcapUsd)}
+                        </span>
+                      }
+                    />
+                    <MetaCell
+                      label="LTV"
+                      hint="Loan-to-value: debt divided by collateral. Rising LTV means less room before liquidation."
+                      value={
+                        risk
+                          ? `${(risk.ltv * 100).toFixed(1)}% / ${(risk.liquidationLtv * 100).toFixed(0)}%`
+                          : "—"
+                      }
+                    />
+                  </div>
+                </>
+              );
+            })()}
           </div>
         ) : null}
       </div>
@@ -704,72 +865,109 @@ export default function TokenPositionsList({
         </button>
         {expanded ? (
           <div className="space-y-3 px-3 pb-3">
-            <div className="flex flex-wrap items-center gap-2 text-[12px]">
-              <span
-                className={cn(
-                  "font-medium",
-                  risk?.riskLabel === "High risk"
-                    ? "text-red-400"
-                    : risk?.riskLabel === "Medium risk"
-                      ? "text-amber-300"
-                      : "text-emerald-400"
-                )}
-              >
-                {risk?.riskLabel ?? "Low risk"}
-              </span>
-              {risk?.liquidationSpotSol != null ? (
-                <span className="text-white/40">
-                  Liquidates at $
-                  {(risk.liquidationSpotSol * usd).toPrecision(3)} per {ticker}
-                </span>
-              ) : null}
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={busy || !omnipairPoolSnapshot}
-                className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
-                onClick={() => void onRepay(p)}
-              >
-                Repay
-              </button>
-              <button
-                type="button"
-                disabled={busy || !omnipairPoolSnapshot}
-                className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
-                onClick={() => void onWithdraw(p)}
-              >
-                Withdraw collateral
-              </button>
-              <button
-                type="button"
-                disabled={busy || !omnipairPoolSnapshot}
-                className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
-                onClick={() => void onClose(p)}
-              >
-                {busy ? "Closing…" : "Close loan"}
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <MetaCell
-                label="Collateral"
-                value={`${formatNumber(p.marginUi)} ${ticker}`}
-              />
-              <MetaCell
-                label="Debt"
-                value={`${borrowedSol.toFixed(4)} SOL`}
-              />
-              <MetaCell
-                label="LTV"
-                hint="Debt ÷ collateral. Stay below the pool liquidation threshold."
-                value={
-                  risk
-                    ? `${(risk.ltv * 100).toFixed(1)}% · ${(risk.liquidationLtv * 100).toFixed(0)}% max`
-                    : "—"
-                }
-              />
-              <MetaCell label="Collateral $" value={formatUSD(value)} />
-            </div>
+            {(() => {
+              const markMcapUsd = spotSol > 0 ? spotSol * usd * supply : 0;
+              const liqPriceUsd =
+                risk?.liquidationSpotSol != null
+                  ? risk.liquidationSpotSol * usd
+                  : null;
+              const liqMcapUsd =
+                liqPriceUsd != null ? liqPriceUsd * supply : null;
+              return (
+                <>
+                  <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                    <span
+                      className={cn(
+                        "font-medium",
+                        risk?.riskLabel === "High risk"
+                          ? "text-red-400"
+                          : risk?.riskLabel === "Medium risk"
+                            ? "text-amber-300"
+                            : "text-emerald-400"
+                      )}
+                    >
+                      {risk?.riskLabel ?? "Low risk"}
+                    </span>
+                    {liqMcapUsd != null ? (
+                      <span
+                        className="text-white/45"
+                        title={
+                          liqPriceUsd != null
+                            ? `$${liqPriceUsd.toPrecision(3)} per ${ticker}`
+                            : undefined
+                        }
+                      >
+                        Liquidates at{" "}
+                        <span className="font-semibold tabular-nums text-red-400/90">
+                          {formatCompactMcap(liqMcapUsd)} MC
+                        </span>
+                      </span>
+                    ) : null}
+                  </div>
+                  {risk ? (
+                    <LiquidationBar
+                      toLiqPct={risk.toLiquidationPct}
+                      liqMcapUsd={liqMcapUsd}
+                      markMcapUsd={markMcapUsd}
+                      direction="borrow"
+                    />
+                  ) : null}
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={busy || !omnipairPoolSnapshot}
+                      className="rounded-lg bg-white px-3.5 py-1.5 text-[11px] font-semibold text-black hover:brightness-95 disabled:opacity-40"
+                      onClick={() => setCloseTarget(p)}
+                    >
+                      {busy ? "Closing…" : "Close loan"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !omnipairPoolSnapshot}
+                      className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
+                      onClick={() => void onRepay(p)}
+                    >
+                      Repay
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !omnipairPoolSnapshot}
+                      className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
+                      onClick={() => void onWithdraw(p)}
+                    >
+                      Withdraw collateral
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <MetaCell
+                      label="Collateral"
+                      value={`${formatNumber(p.marginUi)} ${ticker}`}
+                    />
+                    <MetaCell
+                      label="Debt"
+                      value={`${borrowedSol.toFixed(4)} SOL`}
+                    />
+                    <MetaCell
+                      label="Liq MC"
+                      value={
+                        <span className="text-red-400/90">
+                          {formatCompactMcap(liqMcapUsd)}
+                        </span>
+                      }
+                    />
+                    <MetaCell
+                      label="LTV"
+                      hint="Debt ÷ collateral. Stay below the pool liquidation threshold."
+                      value={
+                        risk
+                          ? `${(risk.ltv * 100).toFixed(1)}% / ${(risk.liquidationLtv * 100).toFixed(0)}%`
+                          : "—"
+                      }
+                    />
+                  </div>
+                </>
+              );
+            })()}
           </div>
         ) : null}
       </div>
@@ -930,6 +1128,68 @@ export default function TokenPositionsList({
           </div>
         )}
       </div>
+
+      {closeTarget ? (
+        <ClosePositionModal
+          open={Boolean(closeTarget)}
+          onClose={() => {
+            if (!busyId) setCloseTarget(null);
+          }}
+          onConfirm={async slip => {
+            await onClose(closeTarget, slip);
+          }}
+          ticker={ticker}
+          imageUrl={projectIcon}
+          direction={
+            closeTarget.kind === "loan" ? "borrow" : closeTarget.direction
+          }
+          leverage={closeTarget.leverage}
+          sizeUi={
+            closeTarget.kind === "loan"
+              ? closeTarget.marginUi
+              : onChain && omnipairPoolSnapshot
+                ? Number(
+                    onChain.token0.equals(omnipairPoolSnapshot.projectMint)
+                      ? closeTarget.direction === "short"
+                        ? onChain.debt0Raw
+                        : onChain.collateral0
+                      : closeTarget.direction === "short"
+                        ? onChain.debt1Raw
+                        : onChain.collateral1
+                  ) /
+                  10 ** (omnipairPoolSnapshot.projectTokenDecimals || 6)
+                : closeTarget.direction === "long" &&
+                    closeTarget.entrySpotSol > 0
+                  ? (closeTarget.marginUi * Math.max(closeTarget.leverage, 1)) /
+                    closeTarget.entrySpotSol
+                  : closeTarget.marginUi * Math.max(closeTarget.leverage, 1)
+          }
+          realizedPnlUsd={
+            closeTarget.kind === "loan"
+              ? 0
+              : tradePnlUsd(closeTarget, spotSol).pnlUsd
+          }
+          quote={
+            onChain && omnipairPoolSnapshot
+              ? quoteOmnipairClosePosition({
+                  pos: onChain,
+                  snapshot: omnipairPoolSnapshot,
+                  direction:
+                    closeTarget.kind === "loan"
+                      ? "borrow"
+                      : closeTarget.direction,
+                  slippagePercent: closeSlippage,
+                  solUsd: usd,
+                  totalSupply: supply,
+                  walletSolUi,
+                })
+              : null
+          }
+          slippagePercent={closeSlippage}
+          onSlippageChange={setCloseSlippage}
+          submitting={busyId === closeTarget.id}
+        />
+      ) : null}
     </div>
   );
 }

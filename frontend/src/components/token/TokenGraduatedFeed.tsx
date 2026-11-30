@@ -159,6 +159,7 @@ export default function TokenGraduatedFeed({
             mint={token.mint}
             ticker={token.ticker}
             imageUrl={token.imageUrl}
+            totalSupply={token.totalSupply}
             trades={trades}
             spotSol={spotSol}
             solUsd={solUsd}
