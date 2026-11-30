@@ -521,7 +521,28 @@ export async function sendOmnipairLeverageStepTx(params: {
   };
 
   if (direction === "long") {
-    // Quote-margin long: SOL in → TOKEN coll + SOL debt.
+    /**
+     * Quote-margin long — multi-tx so we post the *actual* swap fill as collateral.
+     * Bundling AddCollateral(minAmountOut) left leftover tokens in the wallet; market
+     * close then sold those leftovers and the Phantom signature looked nonsensical.
+     *
+     *   Tx1 — swap margin SOL → TOKEN
+     *   Tx2 — addCollateral(actual fill) [+ borrow SOL → buy → add actual fill]
+     */
+    const readTok = async () => {
+      const ata = getAssociatedTokenAddressSync(
+        snapshot.projectMint,
+        wallet.publicKey,
+        false,
+        await mintTokenProgram(connection, snapshot.projectMint)
+      );
+      try {
+        return BigInt((await connection.getTokenAccountBalance(ata)).value.amount);
+      } catch {
+        return BigInt(0);
+      }
+    };
+
     let lastErr: unknown;
     for (let attempt = 0; attempt < 6; attempt++) {
       const maxBorrow = marginUi * Math.min(safeCf, 0.84) * 0.9;
@@ -529,12 +550,10 @@ export async function sendOmnipairLeverageStepTx(params: {
       const borrowSol =
         Math.min(wantBorrow, maxBorrow) * Math.pow(0.55, attempt);
       const longSlip = Math.max(slippagePercent, 8) + attempt * 4;
+      const sigs: string[] = [];
 
       try {
-        const ixs: TransactionInstruction[] = [];
-        const extraSigners: Keypair[] = [];
-
-        // 1) Spend margin SOL → TOKEN, post as collateral (bootstraps V1 borrow power).
+        const tokBeforeMargin = await readTok();
         const marginSwap = await buildOmnipairSwapIxs({
           connection,
           wallet,
@@ -543,22 +562,36 @@ export async function sendOmnipairLeverageStepTx(params: {
           amountUi: marginUi,
           slippagePercent: longSlip,
         });
-        ixs.push(...marginSwap.ixs);
-        extraSigners.push(...marginSwap.signers);
         if (marginSwap.minAmountOut <= BigInt(0)) {
           throw new Error("Margin swap floor is zero — try a larger deposit");
         }
+        sigs.push(
+          await sendTx(
+            connection,
+            wallet,
+            marginSwap.ixs,
+            "leverage_long_margin_swap",
+            { extraSigners: marginSwap.signers, computeUnits: 1_200_000 }
+          )
+        );
+        const tokAfterMargin = await readTok();
+        const marginFill = tokAfterMargin - tokBeforeMargin;
+        if (marginFill <= BigInt(0)) {
+          throw new Error("Margin swap produced no tokens");
+        }
+
+        const ixs: TransactionInstruction[] = [];
+        const extraSigners: Keypair[] = [];
         ixs.push(
           ...(await buildAddCollateralIxs({
             connection,
             wallet,
             snapshot,
             collateralMint: snapshot.projectMint,
-            amountRaw: marginSwap.minAmountOut,
+            amountRaw: marginFill,
           }))
         );
 
-        // 2) Borrow more SOL against TOKEN coll → buy more TOKEN → re-post.
         if (borrowSol > 0.000_001) {
           const borrowRaw = BigInt(Math.floor(borrowSol * 1e9));
           ixs.push(
@@ -571,6 +604,9 @@ export async function sendOmnipairLeverageStepTx(params: {
               keepWsolAta: true,
             }))
           );
+          const tokBeforeBorrow = await readTok(); // still marginFill in wallet? No — added above in same tx
+          // Same-tx borrow buy: we can't read fill mid-tx, so post minAmountOut then
+          // sweep leftovers in Tx3.
           const borrowSwap = await buildOmnipairSwapIxs({
             connection,
             wallet,
@@ -593,25 +629,56 @@ export async function sendOmnipairLeverageStepTx(params: {
               }))
             );
           }
+          void tokBeforeBorrow;
         }
 
-        const sig = await sendTx(
-          connection,
-          wallet,
-          ixs,
-          borrowSol > 0.000_001 ? "leverage_long_1sig" : "leverage_long_1x",
-          {
-            extraSigners,
-            computeUnits: 1_400_000,
-          }
+        sigs.push(
+          await sendTx(
+            connection,
+            wallet,
+            ixs,
+            borrowSol > 0.000_001
+              ? "leverage_long_collateral_borrow"
+              : "leverage_long_collateral",
+            { extraSigners, computeUnits: 1_400_000 }
+          )
         );
-        return { sigs: [sig] };
+
+        // Sweep any leftover project tokens from the borrow-leg minOut underfill.
+        const leftover = await readTok();
+        if (leftover > BigInt(1000)) {
+          try {
+            const sweep = await buildAddCollateralIxs({
+              connection,
+              wallet,
+              snapshot,
+              collateralMint: snapshot.projectMint,
+              amountRaw: leftover,
+            });
+            sigs.push(
+              await sendTx(
+                connection,
+                wallet,
+                sweep,
+                "leverage_long_sweep_leftover",
+                { computeUnits: 800_000 }
+              )
+            );
+          } catch (sweepErr) {
+            console.warn(
+              "[omnipair:leverage] leftover sweep skipped",
+              sweepErr instanceof Error ? sweepErr.message.slice(0, 120) : sweepErr
+            );
+          }
+        }
+
+        return { sigs };
       } catch (e) {
         lastErr = e;
         const msg = e instanceof Error ? e.message : String(e);
         if (
           !isBorrowPowerErr(e) &&
-          !/0x1781|6017|SlippageExceeded/i.test(msg)
+          !/0x1781|6017|SlippageExceeded|Insufficient/i.test(msg)
         ) {
           throw e;
         }
@@ -627,6 +694,7 @@ export async function sendOmnipairLeverageStepTx(params: {
   }
 
   // Short: TOKEN margin → borrow TOKEN → sell into SOL collateral (settle in TOKEN on close).
+  // Multi-tx so we post the *actual* SOL fill (not minAmountOut leftovers).
   const shortCf = Math.min(safeCf, 0.14);
   let lastErr: unknown;
   for (let attempt = 0; attempt < 6; attempt++) {
@@ -635,12 +703,13 @@ export async function sendOmnipairLeverageStepTx(params: {
     const borrowTok =
       Math.min(wantBorrow, maxBorrowTok) * Math.pow(0.55, attempt);
     const shortSlip = Math.max(slippagePercent, 12) + attempt * 5;
+    const sigs: string[] = [];
 
     try {
-      const ixs: TransactionInstruction[] = [];
-      const extraSigners: Keypair[] = [];
-
-      // 1) Sell margin TOKEN → SOL, post SOL as collateral.
+      const solBefore = await connection.getBalance(
+        wallet.publicKey,
+        "confirmed"
+      );
       const marginSwap = await buildOmnipairSwapIxs({
         connection,
         wallet,
@@ -649,23 +718,43 @@ export async function sendOmnipairLeverageStepTx(params: {
         amountUi: marginUi,
         slippagePercent: shortSlip,
       });
-      ixs.push(...marginSwap.ixs);
-      extraSigners.push(...marginSwap.signers);
       if (marginSwap.minAmountOut <= BigInt(0)) {
         throw new Error("Margin sell floor is zero — try a larger deposit");
       }
-      // Swap unwraps WSOL → native; addCollateral re-wraps from native.
+      sigs.push(
+        await sendTx(
+          connection,
+          wallet,
+          marginSwap.ixs,
+          "leverage_short_margin_swap",
+          { extraSigners: marginSwap.signers, computeUnits: 1_200_000 }
+        )
+      );
+      const solAfterSell = await connection.getBalance(
+        wallet.publicKey,
+        "confirmed"
+      );
+      // Sell unwraps to native SOL; keep a fee buffer so the next tx can pay rent.
+      const feeBuffer = BigInt(6_000_000);
+      const gained = BigInt(Math.max(0, solAfterSell - solBefore));
+      const marginSolRaw =
+        gained > feeBuffer ? gained - feeBuffer : marginSwap.minAmountOut;
+      if (marginSolRaw <= BigInt(0)) {
+        throw new Error("Margin sell produced no SOL");
+      }
+
+      const ixs: TransactionInstruction[] = [];
+      const extraSigners: Keypair[] = [];
       ixs.push(
         ...(await buildAddCollateralIxs({
           connection,
           wallet,
           snapshot,
           collateralMint: NATIVE_MINT,
-          amountRaw: marginSwap.minAmountOut,
+          amountRaw: marginSolRaw,
         }))
       );
 
-      // 2) Borrow more TOKEN → sell → post more SOL collateral.
       if (borrowTok > 0) {
         const borrowRaw = BigInt(Math.floor(borrowTok * 10 ** dec));
         if (borrowRaw > BigInt(0)) {
@@ -703,20 +792,24 @@ export async function sendOmnipairLeverageStepTx(params: {
         }
       }
 
-      const sig = await sendTx(
-        connection,
-        wallet,
-        ixs,
-        borrowTok > 0 ? "leverage_short_1sig" : "leverage_short_1x",
-        { extraSigners, computeUnits: 1_400_000 }
+      sigs.push(
+        await sendTx(
+          connection,
+          wallet,
+          ixs,
+          borrowTok > 0
+            ? "leverage_short_collateral_borrow"
+            : "leverage_short_collateral",
+          { extraSigners, computeUnits: 1_400_000 }
+        )
       );
-      return { sigs: [sig] };
+      return { sigs };
     } catch (e) {
       lastErr = e;
       const msg = e instanceof Error ? e.message : String(e);
       if (
         !isBorrowPowerErr(e) &&
-        !/0x1781|6017|SlippageExceeded/i.test(msg)
+        !/0x1781|6017|SlippageExceeded|Insufficient/i.test(msg)
       ) {
         throw e;
       }
@@ -1100,6 +1193,7 @@ export async function sendOmnipairClosePositionTx(params: {
   const spot = snapshot.spotPriceSol;
   const reserveSol = Number(snapshot.reserveSolRaw) / 1e9;
   const sigs: string[] = [];
+  const solBeforeClose = await connection.getBalance(owner, "confirmed");
 
   const projectTokProg = await mintTokenProgram(connection, snapshot.projectMint);
   const projectAta = getAssociatedTokenAddressSync(
@@ -1116,6 +1210,7 @@ export async function sendOmnipairClosePositionTx(params: {
       return BigInt(0);
     }
   };
+  const tokBeforeClose = await readWalletTok();
   const readWalletWsol = async () => {
     const ata = getAssociatedTokenAddressSync(
       NATIVE_MINT,
@@ -1182,16 +1277,23 @@ export async function sendOmnipairClosePositionTx(params: {
             }))
           );
         }
-        // Prefer withdrawn WSOL; also wrap leftover native SOL so we can repay
-        // even when almost no free collateral is withdrawable.
-        const nativeLamports = BigInt(
-          await connection.getBalance(owner, "confirmed")
-        );
-        const feeBuffer = BigInt(4_000_000);
-        const wrapLamports =
-          nativeLamports > feeBuffer ? nativeLamports - feeBuffer : BigInt(0);
-        const wsolHave = (await readWalletWsol()) + freeSolRaw + wrapLamports;
-        const buyUi = (Number(wsolHave) / 1e9) * 0.92;
+        // Prefer WSOL from removeCollateral in this same tx. Do NOT size the buy
+        // off native wrapLamports — that double-counts and hits System 0x1 when
+        // the SOL is still sitting in the WSOL ATA after remove.
+        const existingWsol = await readWalletWsol();
+        const buyFromWsol = existingWsol + freeSolRaw;
+        let buyUi = (Number(buyFromWsol) / 1e9) * 0.92;
+        let skipWrap = freeSolRaw > BigInt(50_000) || existingWsol > BigInt(50_000);
+        if (buyUi < 0.000_001) {
+          const nativeLamports = BigInt(
+            await connection.getBalance(owner, "confirmed")
+          );
+          const feeBuffer = BigInt(5_000_000);
+          const wrapLamports =
+            nativeLamports > feeBuffer ? nativeLamports - feeBuffer : BigInt(0);
+          buyUi = (Number(wrapLamports) / 1e9) * 0.9;
+          skipWrap = false;
+        }
         if (buyUi > 0.000_001) {
           const swap = await buildOmnipairSwapIxs({
             connection,
@@ -1200,8 +1302,7 @@ export async function sendOmnipairClosePositionTx(params: {
             side: "buy",
             amountUi: buyUi,
             slippagePercent: Math.max(slip, 16),
-            // allow wrap of native SOL when keepWsol / free coll is thin
-            skipNativeWrap: freeSolRaw > BigInt(50_000) && wrapLamports === BigInt(0),
+            skipNativeWrap: skipWrap,
           });
           attemptIxs.push(...swap.ixs);
           attemptSigners.push(...swap.signers);
@@ -1241,13 +1342,14 @@ export async function sendOmnipairClosePositionTx(params: {
       ixs.length = 0;
       extraSigners.length = 0;
     } else {
+      // Long / borrow: only sell collateral we withdraw — never sweep unrelated
+      // wallet token inventory (that made Phantom close sigs look insane).
       const debtSolUi = Number(debtSol) / 1e9;
       const collTokUi = Number(collProject) / scale;
       const lockedTokUi =
         spot > 0 && debtSolUi > 0 ? debtSolUi / safeCf / spot : 0;
-      const freeTokUi = Math.max(0, collTokUi - lockedTokUi * 1.05);
+      const freeTokUi = Math.max(0, collTokUi - lockedTokUi * 1.25);
       const freeTokRaw = BigInt(Math.floor(freeTokUi * scale));
-      const walletTokRaw = await readWalletTok();
 
       if (freeTokRaw > BigInt(1000)) {
         ixs.push(
@@ -1259,21 +1361,19 @@ export async function sendOmnipairClosePositionTx(params: {
             amountRaw: freeTokRaw,
           }))
         );
-      }
-      const sellRaw =
-        ((freeTokRaw + walletTokRaw) * BigInt(96)) / BigInt(100);
-      const sellUi = Number(sellRaw) / scale;
-      if (sellUi > 0) {
-        const swap = await buildOmnipairSwapIxs({
-          connection,
-          wallet,
-          snapshot,
-          side: "sell",
-          amountUi: sellUi,
-          slippagePercent: Math.max(slip, 20),
-        });
-        ixs.push(...swap.ixs);
-        extraSigners.push(...swap.signers);
+        const sellUi = (Number(freeTokRaw) / scale) * 0.98;
+        if (sellUi > 0) {
+          const swap = await buildOmnipairSwapIxs({
+            connection,
+            wallet,
+            snapshot,
+            side: "sell",
+            amountUi: sellUi,
+            slippagePercent: Math.max(slip, 20),
+          });
+          ixs.push(...swap.ixs);
+          extraSigners.push(...swap.signers);
+        }
       }
       if (debtSol > BigInt(0)) {
         ixs.push(
@@ -1322,6 +1422,7 @@ export async function sendOmnipairClosePositionTx(params: {
 
       if (direction === "short") {
         // Only removeAll once debt is gone — otherwise withdraw a conservative free slice.
+        let removedSolRaw = BigInt(0);
         if (midCollSol > BigInt(0) && midDebtProj === BigInt(0)) {
           ixs.push(
             ...(await buildRemoveCollateralIxs({
@@ -1333,6 +1434,7 @@ export async function sendOmnipairClosePositionTx(params: {
               keepWsolAta: true,
             }))
           );
+          removedSolRaw = midCollSol;
         } else if (midCollSol > BigInt(0) && midDebtProj > BigInt(0)) {
           const midDebtTokUi = Number(midDebtProj) / scale;
           const midCollSolUi = Number(midCollSol) / 1e9;
@@ -1356,10 +1458,12 @@ export async function sendOmnipairClosePositionTx(params: {
                 keepWsolAta: true,
               }))
             );
+            removedSolRaw = midFreeRaw;
           }
         }
         const wsolHave = await readWalletWsol();
-        const buyUi = (Number(wsolHave + midCollSol) / 1e9) * 0.95;
+        // Removed SOL coll lands in WSOL ATA in this same tx.
+        const buyUi = (Number(wsolHave + removedSolRaw) / 1e9) * 0.95;
         if (buyUi > 0.000_001 && midDebtProj > BigInt(0)) {
           const swap = await buildOmnipairSwapIxs({
             connection,
@@ -1368,7 +1472,7 @@ export async function sendOmnipairClosePositionTx(params: {
             side: "buy",
             amountUi: buyUi,
             slippagePercent: Math.max(slip, 18),
-            skipNativeWrap: wsolHave + midCollSol > BigInt(50_000),
+            skipNativeWrap: true,
           });
           ixs.push(...swap.ixs);
           extraSigners.push(...swap.signers);
@@ -1412,7 +1516,9 @@ export async function sendOmnipairClosePositionTx(params: {
           )
         );
       } else {
-        if (midCollProj > BigInt(0)) {
+        // Long drain: removeAll only when debt is cleared; otherwise free slice only.
+        // Never sell unrelated wallet inventory.
+        if (midCollProj > BigInt(0) && midDebtSol === BigInt(0)) {
           ixs.push(
             ...(await buildRemoveCollateralIxs({
               connection,
@@ -1422,22 +1528,55 @@ export async function sendOmnipairClosePositionTx(params: {
               removeAll: true,
             }))
           );
-        }
-        const walletTok = await readWalletTok();
-        const sellRaw =
-          ((midCollProj + walletTok) * BigInt(95)) / BigInt(100);
-        const sellUi = Number(sellRaw) / scale;
-        if (sellUi > 0) {
-          const swap = await buildOmnipairSwapIxs({
-            connection,
-            wallet,
-            snapshot,
-            side: "sell",
-            amountUi: sellUi,
-            slippagePercent: Math.max(slip, 22),
-          });
-          ixs.push(...swap.ixs);
-          extraSigners.push(...swap.signers);
+          const sellUi = (Number(midCollProj) / scale) * 0.98;
+          if (sellUi > 0) {
+            const swap = await buildOmnipairSwapIxs({
+              connection,
+              wallet,
+              snapshot,
+              side: "sell",
+              amountUi: sellUi,
+              slippagePercent: Math.max(slip, 22),
+            });
+            ixs.push(...swap.ixs);
+            extraSigners.push(...swap.signers);
+          }
+        } else if (midCollProj > BigInt(0) && midDebtSol > BigInt(0)) {
+          const midDebtSolUi = Number(midDebtSol) / 1e9;
+          const midCollTokUi = Number(midCollProj) / scale;
+          const midLockedTok =
+            spot > 0 && midDebtSolUi > 0
+              ? midDebtSolUi / safeCf / spot
+              : 0;
+          const midFreeTokUi = Math.min(
+            Math.max(0, midCollTokUi - midLockedTok * 1.25),
+            midCollTokUi * 0.4
+          );
+          const midFreeRaw = BigInt(Math.floor(midFreeTokUi * scale));
+          if (midFreeRaw > BigInt(1000)) {
+            ixs.push(
+              ...(await buildRemoveCollateralIxs({
+                connection,
+                wallet,
+                snapshot,
+                collateralMint: snapshot.projectMint,
+                amountRaw: midFreeRaw,
+              }))
+            );
+            const sellUi = (Number(midFreeRaw) / scale) * 0.98;
+            if (sellUi > 0) {
+              const swap = await buildOmnipairSwapIxs({
+                connection,
+                wallet,
+                snapshot,
+                side: "sell",
+                amountUi: sellUi,
+                slippagePercent: Math.max(slip, 22),
+              });
+              ixs.push(...swap.ixs);
+              extraSigners.push(...swap.signers);
+            }
+          }
         }
         if (midDebtSol > BigInt(0)) {
           ixs.push(
@@ -1451,7 +1590,7 @@ export async function sendOmnipairClosePositionTx(params: {
             }))
           );
         }
-        if (midCollSol > BigInt(0)) {
+        if (midCollSol > BigInt(0) && midDebtSol === BigInt(0)) {
           ixs.push(
             ...(await buildRemoveCollateralIxs({
               connection,
@@ -1487,6 +1626,11 @@ export async function sendOmnipairClosePositionTx(params: {
     throw new Error("Debt remains after close — repay may have failed");
   }
 
+  // Prefer live wallet deltas over stale equity estimates (esp. after a pump).
+  const solAfterClose = await connection.getBalance(owner, "confirmed");
+  const tokAfterClose = await readWalletTok();
+  const solDelta = (solAfterClose - solBeforeClose) / 1e9;
+  const tokDelta = Number(tokAfterClose - tokBeforeClose) / scale;
   const collValueSol =
     (Number(collProject) / scale) * snapshot.spotPriceSol +
     Number(collSol) / 1e9;
@@ -1494,17 +1638,22 @@ export async function sendOmnipairClosePositionTx(params: {
     Number(debtSol) / 1e9 +
     (Number(debtProject) / scale) * snapshot.spotPriceSol;
   const equitySol = Math.max(0, collValueSol - debtValueSol);
+  const receivedSymbol = direction === "short" ? "TOKEN" : "SOL";
   const receivedUi =
-    direction === "short"
-      ? snapshot.spotPriceSol > 0
-        ? equitySol / snapshot.spotPriceSol
-        : 0
-      : equitySol;
+    receivedSymbol === "SOL"
+      ? solDelta > 0
+        ? solDelta
+        : equitySol
+      : tokDelta > 0
+        ? tokDelta
+        : snapshot.spotPriceSol > 0
+          ? equitySol / snapshot.spotPriceSol
+          : 0;
 
   return {
     sigs,
     receivedUi,
-    receivedSymbol: direction === "short" ? "TOKEN" : "SOL",
+    receivedSymbol,
   };
 }
 

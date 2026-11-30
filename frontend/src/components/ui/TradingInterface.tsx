@@ -1136,7 +1136,8 @@ function LeveragePanel({
     receivedSymbol: string;
     realizedUsd: number;
     markSol: number;
-    signature?: string;
+    /** All close txs (Omnipair unwind is often 2 signatures). */
+    signatures: string[];
   } | null>(null);
   /** Last opened long/short — leverage stays fixed; mark moves position value only. */
   const [openPos, setOpenPos] = useState<{
@@ -1593,12 +1594,21 @@ function LeveragePanel({
           : "SOL";
       const walletDelta =
         receivedSymbol === "SOL"
-          ? Math.max(0, solAfter - solBefore)
-          : Math.max(0, tokAfter - tokBefore);
+          ? solAfter - solBefore
+          : tokAfter - tokBefore;
+      // Prefer measured wallet delta (can be slightly under equity estimate after fees).
       const receivedUi =
-        walletDelta > 0
+        walletDelta > 1e-9
           ? walletDelta
-          : (result.receivedUi ?? closing.marginUi);
+          : result.receivedUi != null && result.receivedUi > 0
+            ? result.receivedUi
+            : Math.max(0, closing.marginUi);
+      const realizedUsd =
+        receivedSymbol === "SOL"
+          ? (receivedUi - closing.marginUi) * usd
+          : closing.direction === "short"
+            ? (receivedUi - closing.marginUi) * spot * usd
+            : closingPnl;
       setCloseReceipt({
         direction: closing.direction,
         leverage: closing.leverage,
@@ -1611,15 +1621,19 @@ function LeveragePanel({
         ),
         receivedUi,
         receivedSymbol,
-        realizedUsd: closingPnl,
+        realizedUsd,
         markSol: spot,
-        signature: result.sigs[result.sigs.length - 1],
+        signatures: result.sigs,
       });
       dismissOpenPosition(closing.id);
       setOpenPos(null);
       setOrderAction("open");
       toast.success(
-        `Closed ${closing.direction === "long" ? "long" : "short"}`
+        `Closed ${closing.direction === "long" ? "long" : "short"} · +${
+          receivedSymbol === "SOL"
+            ? receivedUi.toFixed(4)
+            : formatNumberCompact(receivedUi)
+        } ${receivedSymbol}`
       );
       window.dispatchEvent(
         new CustomEvent("higher:trade-complete", {
@@ -1627,6 +1641,7 @@ function LeveragePanel({
             mint: token.mint,
             source: "omnipair-leverage-close",
             side: closing.direction,
+            signatures: result.sigs,
           },
         })
       );
@@ -1780,10 +1795,33 @@ function LeveragePanel({
               </span>
             </div>
           </div>
-          {closeReceipt.signature ? (
-            <p className="mt-3 text-[11px] text-emerald-400/90">
-              ✓ Closed at {closeReceipt.markSol.toPrecision(4)} SOL
-            </p>
+          {closeReceipt.signatures.length > 0 ? (
+            <div className="mt-3 space-y-1 border-t border-white/[0.06] pt-3">
+              <p className="text-[11px] text-emerald-400/90">
+                ✓ Closed at {closeReceipt.markSol.toPrecision(4)} SOL ·{" "}
+                {closeReceipt.signatures.length} tx
+                {closeReceipt.signatures.length === 1 ? "" : "s"}
+              </p>
+              {closeReceipt.signatures.map((sig, i) => (
+                <a
+                  key={sig}
+                  href={`https://solscan.io/tx/${sig}?cluster=devnet`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block truncate text-[10px] tabular-nums text-white/40 hover:text-white/70"
+                >
+                  {closeReceipt.signatures.length > 1 ? `${i + 1}. ` : ""}
+                  {sig.slice(0, 8)}…{sig.slice(-8)}
+                </a>
+              ))}
+              <p className="text-[10px] text-white/35">
+                Margin was{" "}
+                {closeReceipt.direction === "long"
+                  ? "SOL"
+                  : displayTicker}{" "}
+                · you receive the debt-asset residual after repay
+              </p>
+            </div>
           ) : null}
           <button
             type="button"

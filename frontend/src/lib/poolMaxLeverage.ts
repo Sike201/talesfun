@@ -83,7 +83,8 @@ export function poolMaxMarginUi(input: PoolMarginCapsInput): {
 
   if (direction === "long") {
     // Dusk long: margin in quote (SOL). Cap vs wallet SOL + SOL borrow cash + impact on token buy.
-    const walletCap = Math.max(0, walletSol - 0.05);
+    // Leave headroom for platform fees, ATA rent, and multi-tx open (margin swap + collateral).
+    const walletCap = Math.max(0, walletSol - 0.09);
     const impactSol =
       reserveSol > 0 ? reserveSol * IMPACT_COLLATERAL_FRAC : walletCap;
     if (isOneX) {
