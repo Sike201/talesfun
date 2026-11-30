@@ -49,9 +49,13 @@ function mergeWeakerIntoStronger(stronger: Token, weaker: Token): Token {
 }
 
 /**
- * Union of previous paint + Supabase stubs + chain states.
- * Never drops mints when GPA fails or returns empty — that was the intermittent
- * “only 3 tokens” landing bug (`chainList.length ? chainList : quick`).
+ * Build the landing directory list.
+ *
+ * When `chain` is non-empty it is the mint source of truth — Supabase only
+ * supplies metadata. That prevents ancient DB stubs (test4, tarikcoin, …)
+ * from flashing / lingering beside live program accounts.
+ *
+ * When chain GPA fails (empty), fall back to Supabase (+ optional previous).
  */
 export function unionDirectoryTokens(params: {
   chain: Token[];
@@ -61,50 +65,46 @@ export function unionDirectoryTokens(params: {
   solUsd?: number | null;
 }): Token[] {
   const { chain, supabase, previous, byMintSb, solUsd } = params;
-  const map = new Map<string, Token>();
 
+  if (chain.length > 0) {
+    const sbTokByMint = new Map(supabase.map(t => [t.mint, t]));
+    const out = chain.map(t => {
+      const withMeta = mergeTokenMetadataFromSupabaseRow(t, byMintSb.get(t.mint));
+      const sbTok = sbTokByMint.get(t.mint);
+      const merged = sbTok
+        ? {
+            ...withMeta,
+            name: preferLabel(withMeta.name, sbTok.name, ["Token"]),
+            ticker: preferLabel(withMeta.ticker, sbTok.ticker, ["???", "TKN"]),
+            imageUrl: withMeta.imageUrl?.trim() || sbTok.imageUrl || "",
+            description: withMeta.description?.trim() || sbTok.description || "",
+            about: withMeta.about?.trim() || sbTok.about || withMeta.about,
+            metadataUri: withMeta.metadataUri?.trim() || sbTok.metadataUri,
+            twitter: withMeta.twitter || sbTok.twitter,
+            telegram: withMeta.telegram || sbTok.telegram,
+            website: withMeta.website || sbTok.website,
+          }
+        : withMeta;
+      return applyTokenMarketCapUsd(merged, solUsd);
+    });
+    out.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    return out;
+  }
+
+  // Chain unavailable — keep prior paint if any, else Supabase stubs.
+  const map = new Map<string, Token>();
   for (const t of previous ?? []) {
     if (!t?.mint) continue;
     map.set(t.mint, t);
   }
-
   for (const t of supabase) {
     if (!t?.mint) continue;
     const existing = map.get(t.mint);
-    map.set(
-      t.mint,
-      existing ? mergeWeakerIntoStronger(existing, t) : t
-    );
+    map.set(t.mint, existing ? mergeWeakerIntoStronger(existing, t) : t);
   }
-
-  for (const t of chain) {
-    if (!t?.mint) continue;
-    const withMeta = mergeTokenMetadataFromSupabaseRow(t, byMintSb.get(t.mint));
-    const existing = map.get(t.mint);
-    // Chain wins market fields; graduated Omnipair spot is layered on afterward.
-    const merged = existing
-      ? {
-          ...withMeta,
-          name: preferLabel(withMeta.name, existing.name, ["Token"]),
-          ticker: preferLabel(withMeta.ticker, existing.ticker, ["???", "TKN"]),
-          imageUrl: withMeta.imageUrl?.trim() || existing.imageUrl || "",
-          description: withMeta.description?.trim() || existing.description || "",
-          about: withMeta.about?.trim() || existing.about || withMeta.about,
-          metadataUri: withMeta.metadataUri?.trim() || existing.metadataUri,
-          twitter: withMeta.twitter || existing.twitter,
-          telegram: withMeta.telegram || existing.telegram,
-          website: withMeta.website || existing.website,
-        }
-      : withMeta;
-    map.set(t.mint, applyTokenMarketCapUsd(merged, solUsd));
-  }
-
-  // Ensure every supabase-only mint still has FDV mcap with current solUsd.
-  for (const [mint, t] of map) {
-    map.set(mint, applyTokenMarketCapUsd(t, solUsd));
-  }
-
-  const out = Array.from(map.values());
+  const out = Array.from(map.values()).map(t =>
+    applyTokenMarketCapUsd(t, solUsd)
+  );
   out.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   return out;
 }

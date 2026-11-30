@@ -164,11 +164,27 @@ export function useTokensDirectory() {
 
     (async () => {
       try {
-        // Wave 1 — paint ASAP from sol price + Supabase (no getProgramAccounts / volume).
-        const [solUsdJson, sbJson] = await Promise.all([
-          fetch("/api/sol-usd").then(r => r.json()).catch(() => ({})),
-          fetch("/api/tokens?limit=200").then(r => r.json()).catch(() => []),
-        ]);
+        // One paint after chain + spots — never flash ancient Supabase stubs
+        // (test4 / tarikcoin / …) before live program accounts arrive.
+        const fetchChainWithSu = (su: number | undefined) =>
+          fetchAllTokenStatesAsTokens(connection, su).catch(() => [] as Token[]);
+
+        const [solUsdJson, sbJson, serverSpotsJson, recentJson, devRecentJson, chainFirst] =
+          await Promise.all([
+            fetch("/api/sol-usd").then(r => r.json()).catch(() => ({})),
+            fetch("/api/tokens?limit=200").then(r => r.json()).catch(() => []),
+            fetch("/api/directory/spots")
+              .then(r => r.json())
+              .catch(() => ({ byMint: {} })),
+            fetch("/api/trades/recent-activity")
+              .then(r => r.json())
+              .catch(() => ({ byMint: {} })),
+            fetch("/dev-recent-activity.json")
+              .then(r => (r.ok ? r.json() : {}))
+              .catch(() => ({})),
+            // Kick GPA immediately; retry below if empty once solUsd is known.
+            fetchChainWithSu(undefined),
+          ]);
         if (cancelled) return;
 
         let su: number | undefined;
@@ -183,41 +199,10 @@ export function useTokensDirectory() {
         );
         const byMint = supabaseTokensByMint(sbRows);
 
-        // Wave 1 — paint the union of cache + Supabase so a tiny cache can't
-        // hide the rest of the catalog until chain returns.
-        if (quick.length) {
-          setTokens(prev =>
-            unionDirectoryTokens({
-              chain: [],
-              supabase: quick,
-              previous: prev,
-              byMintSb: byMint,
-              solUsd: su,
-            }).map(t =>
-              t.phase === "graduated" ? stripGraduatedCurvePricing(t) : t
-            )
-          );
-        }
-
-        // Wave 2 — chain + server Omnipair spots + activity in parallel.
-        // Spots must NOT wait on metadata IPFS (that previously blocked mcap).
-        const fetchChain = () =>
-          fetchAllTokenStatesAsTokens(connection, su).catch(() => [] as Token[]);
-        const [chainRaw, serverSpotsJson, recentJson, devRecentJson] =
-          await Promise.all([
-            fetchChain().then(async list =>
-              list.length ? list : fetchChain()
-            ),
-            fetch("/api/directory/spots")
-              .then(r => r.json())
-              .catch(() => ({ byMint: {} })),
-            fetch("/api/trades/recent-activity")
-              .then(r => r.json())
-              .catch(() => ({ byMint: {} })),
-            fetch("/dev-recent-activity.json")
-              .then(r => (r.ok ? r.json() : {}))
-              .catch(() => ({})),
-          ]);
+        let chainRaw =
+          chainFirst.length > 0
+            ? chainFirst
+            : await fetchChainWithSu(su);
         if (cancelled) return;
 
         const apiRecent =
@@ -246,29 +231,28 @@ export function useTokensDirectory() {
         setLastTradeByMint(mergedRecent);
 
         const chainList = chainRaw.filter(t => !isDemoMarketMint(t.mint));
+        const chainBacked = chainList.length > 0;
         const serverSpotByMint: Record<string, number> =
           serverSpotsJson?.byMint && typeof serverSpotsJson.byMint === "object"
             ? (serverSpotsJson.byMint as Record<string, number>)
             : {};
 
-        let merged: Token[] = [];
-        setTokens(prev => {
-          const unioned = unionDirectoryTokens({
-            chain: chainList,
-            supabase: quick,
-            previous: prev,
-            byMintSb: byMint,
-            solUsd: su,
-          }).map(t =>
-            t.phase === "graduated" ? stripGraduatedCurvePricing(t) : t
-          );
-          merged = applySpotMapToTokens(unioned, serverSpotByMint, su);
-          return merged;
-        });
+        const unioned = unionDirectoryTokens({
+          chain: chainList,
+          supabase: quick,
+          previous: null,
+          byMintSb: byMint,
+          solUsd: su,
+        }).map(t =>
+          t.phase === "graduated" ? stripGraduatedCurvePricing(t) : t
+        );
+        let merged = applySpotMapToTokens(unioned, serverSpotByMint, su);
+        setTokens(merged);
         setExploreListCache({
           tokens: merged,
           vol24hLamportsByMint: {},
           solUsd: su ?? null,
+          chainBacked,
         });
 
         // Client-side spot fill for any graduated mint the server missed
@@ -292,6 +276,7 @@ export function useTokensDirectory() {
             tokens: merged,
             vol24hLamportsByMint: {},
             solUsd: su ?? null,
+            chainBacked,
           });
         })();
 
@@ -328,11 +313,12 @@ export function useTokensDirectory() {
               tokens: merged,
               vol24hLamportsByMint: {},
               solUsd: su ?? null,
+              chainBacked,
             });
           })
           .catch(() => {});
 
-        // Wave 3 — volumes never block the grid.
+        // Volumes never block the grid.
         void fetch("/api/trades/volume-24h")
           .then(r => r.json())
           .then(volJson => {
@@ -344,6 +330,7 @@ export function useTokensDirectory() {
               tokens: merged,
               vol24hLamportsByMint: by,
               solUsd: su ?? null,
+              chainBacked,
             });
           })
           .catch(() => {});
