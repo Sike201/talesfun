@@ -33,6 +33,7 @@ import {
   tradePnlUsd,
 } from "@/lib/positionMetrics";
 import { FieldHint, LabelWithHint } from "@/components/ui/FieldHint";
+import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
 
 type Props = {
   mint: string;
@@ -407,6 +408,40 @@ export default function TokenPositionsList({
         throw new Error("Close produced no transaction — nothing was signed");
       }
       dismissOpenPosition(p.id);
+      const primarySig = result.sigs[result.sigs.length - 1] || result.sigs[0]!;
+      const spot = omnipairPoolSnapshot.spotPriceSol;
+      const dec = omnipairPoolSnapshot.projectTokenDecimals || 6;
+      const receivedUi = Math.max(0, result.receivedUi ?? p.marginUi);
+      const isShort = p.kind !== "loan" && p.direction === "short";
+      const solRaw = BigInt(
+        Math.floor(
+          (result.receivedSymbol === "SOL" || !isShort
+            ? receivedUi
+            : receivedUi * Math.max(spot, 0)) *
+            1e9
+        )
+      ).toString();
+      const tokRaw = BigInt(
+        Math.floor(
+          (isShort && result.receivedSymbol === "TOKEN"
+            ? receivedUi
+            : p.marginUi * Math.max(p.leverage, 1)) *
+            10 ** dec
+        )
+      ).toString();
+      if (p.kind !== "loan") {
+        void persistLaunchpadTrade({
+          mint,
+          signature: primarySig,
+          side: isShort ? "close_short" : "close_long",
+          sol_amount_raw: solRaw,
+          token_amount_raw: tokRaw,
+          timestamp: new Date().toISOString(),
+          wallet: wallet.publicKey.toBase58(),
+          price_sol: spot,
+          source: "omnipair",
+        });
+      }
       toast.success(
         result.sigs.length === 1
           ? "Closed (1 signature)"
@@ -414,7 +449,12 @@ export default function TokenPositionsList({
       );
       window.dispatchEvent(
         new CustomEvent("higher:trade-complete", {
-          detail: { mint, source: "omnipair" },
+          detail: {
+            mint,
+            source: "omnipair-leverage-close",
+            side: isShort ? "close_short" : "close_long",
+            signature: primarySig,
+          },
         })
       );
       await refresh();

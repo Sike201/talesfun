@@ -1628,6 +1628,35 @@ function LeveragePanel({
       dismissOpenPosition(closing.id);
       setOpenPos(null);
       setOrderAction("open");
+      const primarySig = result.sigs[result.sigs.length - 1] || result.sigs[0]!;
+      const dec = omnipairPoolSnapshot.projectTokenDecimals || 6;
+      const sizeTok =
+        closing.sizeTokenUi ??
+        (closing.direction === "long"
+          ? (closing.marginUi * closing.leverage) /
+            Math.max(closing.entrySpotSol, 1e-18)
+          : closing.marginUi * closing.leverage);
+      const solRaw =
+        receivedSymbol === "SOL"
+          ? BigInt(Math.max(0, Math.floor(receivedUi * 1e9))).toString()
+          : BigInt(
+              Math.max(0, Math.floor(receivedUi * spot * 1e9))
+            ).toString();
+      const tokRaw =
+        receivedSymbol === "SOL"
+          ? BigInt(Math.max(0, Math.floor(sizeTok * 10 ** dec))).toString()
+          : BigInt(Math.max(0, Math.floor(receivedUi * 10 ** dec))).toString();
+      void persistLaunchpadTrade({
+        mint: token.mint,
+        signature: primarySig,
+        side: closing.direction === "long" ? "close_long" : "close_short",
+        sol_amount_raw: solRaw,
+        token_amount_raw: tokRaw,
+        timestamp: new Date().toISOString(),
+        wallet: wallet.publicKey.toBase58(),
+        price_sol: spot,
+        source: "omnipair",
+      });
       toast.success(
         `Closed ${closing.direction === "long" ? "long" : "short"} · +${
           receivedSymbol === "SOL"
@@ -1640,7 +1669,9 @@ function LeveragePanel({
           detail: {
             mint: token.mint,
             source: "omnipair-leverage-close",
-            side: closing.direction,
+            side:
+              closing.direction === "long" ? "close_long" : "close_short",
+            signature: primarySig,
             signatures: result.sigs,
           },
         })

@@ -1,7 +1,7 @@
 export type LaunchpadTradePayload = {
   mint: string;
   signature: string;
-  side: "buy" | "sell" | "long" | "short" | "borrow";
+  side: "buy" | "sell" | "long" | "short" | "borrow" | "close_long" | "close_short";
   sol_amount_raw: string;
   token_amount_raw: string;
   timestamp: string;

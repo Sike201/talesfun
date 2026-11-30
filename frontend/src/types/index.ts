@@ -47,7 +47,9 @@ export type TradeActivityType =
   | "sell"
   | "long"
   | "short"
-  | "borrow";
+  | "borrow"
+  | "close_long"
+  | "close_short";
 
 export interface Trade {
   id: string;

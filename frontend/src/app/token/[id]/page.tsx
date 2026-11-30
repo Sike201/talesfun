@@ -69,7 +69,14 @@ type TradeHistoryRow = {
 };
 
 function activityTypeFromSide(side: string | null | undefined): Trade["type"] {
-  if (side === "sell" || side === "long" || side === "short" || side === "borrow") {
+  if (
+    side === "sell" ||
+    side === "long" ||
+    side === "short" ||
+    side === "borrow" ||
+    side === "close_long" ||
+    side === "close_short"
+  ) {
     return side;
   }
   return "buy";

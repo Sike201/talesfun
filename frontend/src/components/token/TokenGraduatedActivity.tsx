@@ -14,6 +14,10 @@ function activityLabel(trade: Trade): string {
       return "Long";
     case "short":
       return "Short";
+    case "close_long":
+      return "Close long";
+    case "close_short":
+      return "Close short";
     case "borrow":
       return "Borrow";
     case "buy":
@@ -33,6 +37,10 @@ function activityTone(type: TradeActivityType): string {
     case "sell":
     case "short":
       return "bg-red-500/12 text-red-400";
+    case "close_long":
+      return "bg-emerald-500/10 text-emerald-300/90";
+    case "close_short":
+      return "bg-red-500/10 text-red-300/90";
     case "borrow":
       return "bg-sky-500/15 text-sky-300";
     default:

@@ -33,7 +33,9 @@ export async function POST(request: NextRequest) {
       sideRaw === "sell" ||
       sideRaw === "long" ||
       sideRaw === "short" ||
-      sideRaw === "borrow"
+      sideRaw === "borrow" ||
+      sideRaw === "close_long" ||
+      sideRaw === "close_short"
         ? sideRaw
         : "";
     const sol_amount_raw =
