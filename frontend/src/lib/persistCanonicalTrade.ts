@@ -7,7 +7,9 @@ export type CanonicalTradeSide =
   | "sell"
   | "long"
   | "short"
-  | "borrow";
+  | "borrow"
+  | "close_long"
+  | "close_short";
 
 export type CanonicalTradeRow = {
   mint: string;
