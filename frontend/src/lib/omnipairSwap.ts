@@ -453,6 +453,11 @@ export type SendOmnipairSwapTxParams = {
   /** Buy: SOL UI amount. Sell: project token UI amount. */
   amountUi: number;
   slippagePercent: number;
+  /**
+   * Buy only: WSOL is already credited in this same tx (e.g. Omnipair borrow).
+   * Skip wrapping more native SOL so Phantom does not show a second WSOL leg.
+   */
+  skipNativeWrap?: boolean;
 };
 
 export type BuildOmnipairSwapIxsResult = {
@@ -471,7 +476,15 @@ export type BuildOmnipairSwapIxsResult = {
 export async function buildOmnipairSwapIxs(
   params: SendOmnipairSwapTxParams
 ): Promise<BuildOmnipairSwapIxsResult> {
-  const { connection, wallet, snapshot, side, amountUi, slippagePercent } = params;
+  const {
+    connection,
+    wallet,
+    snapshot,
+    side,
+    amountUi,
+    slippagePercent,
+    skipNativeWrap = false,
+  } = params;
   const owner = wallet.publicKey;
   if (!owner) throw new Error("Wallet not connected");
 
@@ -535,7 +548,11 @@ export async function buildOmnipairSwapIxs(
   let minAmountOut: bigint;
 
   // Platform overlay (30 bps) — buy: skim SOL before wrap; sell: skim WSOL after swap.
-  const platformFeeBuy = side === "buy" ? buildPlatformFeeTransferIx({ from: owner, solUi: amountUi }) : null;
+  // Skip native SOL fee skim when WSOL is pre-funded in-tx (borrow→buy); fee already taken on borrow.
+  const platformFeeBuy =
+    side === "buy" && !skipNativeWrap
+      ? buildPlatformFeeTransferIx({ from: owner, solUi: amountUi })
+      : null;
   const buyFeeLamports = platformFeeBuy?.feeLamports ?? BigInt(0);
 
   if (side === "buy") {
@@ -711,7 +728,10 @@ export async function buildOmnipairSwapIxs(
     );
   }
 
-  if (side === "buy" && !tempWsolKp) {
+  // Wrap native SOL → WSOL only when this tx itself must fund the ATA.
+  // Bundled leverage long already borrows WSOL in a prior ix — do not wrap again
+  // (Phantom would show -SOL / +Unknown WSOL even though borrow covers the swap).
+  if (side === "buy" && !tempWsolKp && !skipNativeWrap) {
     let existing = BigInt(0);
     try {
       const b = await connection.getTokenAccountBalance(userWsolAccount, "confirmed");
@@ -805,9 +825,9 @@ export async function buildOmnipairSwapIxs(
     }
   }
 
-  // Always unwrap WSOL back to native SOL after sells.
-  // Buy flow keeps WSOL lifecycle internal to wrap/swap operations.
-  if (side === "sell" && !tempWsolKp) {
+  // Always unwrap leftover WSOL → native SOL so the user never holds wrapped SOL.
+  // (Native mint CloseAccount returns remaining lamports even when amount > 0.)
+  if (!tempWsolKp) {
     ixs.push(
       createCloseAccountInstruction(
         userWsolAccount,
@@ -849,8 +869,10 @@ export async function buildOmnipairSwapIxs(
 /**
  * Build and submit an Omnipair `swap` for this launchpad pool (WSOL ↔ project token).
  *
- * **Buy:** wraps SOL → WSOL ATA (`SystemProgram.transfer` + `syncNative`), swaps WSOL → token.
+ * **Buy:** wraps SOL → WSOL ATA (`SystemProgram.transfer` + `syncNative`), swaps WSOL → token,
+ * then closes the WSOL ATA so leftovers settle as native SOL.
  * **Sell:** swaps token → WSOL, then closes WSOL account so proceeds settle as native SOL.
+ * Pass `skipNativeWrap` when a prior same-tx ix already funded WSOL (e.g. leverage borrow).
  */
 export async function sendOmnipairSwapTx(
   params: SendOmnipairSwapTxParams

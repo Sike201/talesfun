@@ -560,7 +560,7 @@ export async function sendOmnipairLeverageStepTx(params: {
             keepWsolAta: true,
           }))
         );
-        // Spend borrowed WSOL → project in same tx (no unwrap).
+        // Spend borrowed WSOL → project in same tx (skip wrap; swap closes WSOL ATA).
         const swap = await buildOmnipairSwapIxs({
           connection,
           wallet,
@@ -568,6 +568,7 @@ export async function sendOmnipairLeverageStepTx(params: {
           side: "buy",
           amountUi: Number(borrowRaw) / 1e9,
           slippagePercent,
+          skipNativeWrap: true,
         });
         ixs.push(...swap.ixs);
         const sig = await sendTx(
