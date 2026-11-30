@@ -21,7 +21,9 @@ import {
   sendOmnipairBorrowAgainstProjectTx,
   sendOmnipairClosePositionTx,
   sendOmnipairLeverageStepTx,
+  type OmnipairUserPositionView,
 } from "@/lib/omnipairLending";
+import { executableTradePnlUsd } from "@/lib/positionMetrics";
 import { NATIVE_MINT } from "@solana/spl-token";
 import { useWalletBalances } from "@/hooks/useWalletBalances";
 import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
@@ -1150,6 +1152,9 @@ function LeveragePanel({
   /** When true, margin field tracks Max as leverage / pool caps change. */
   const maxPinnedRef = useRef(false);
   const [loading, setLoading] = useState(false);
+  const [onChainPos, setOnChainPos] = useState<OmnipairUserPositionView | null>(
+    null
+  );
   /** Open = size a new/add trade; Close = market-close the open position. */
   const [orderAction, setOrderAction] = useState<"open" | "close">("open");
   /** Close receipt (Omnipair-style "You receive"). */
@@ -1263,9 +1268,16 @@ function LeveragePanel({
       : currentPriceUSD * (1 + 1 / Math.max(lockedLev, 1.05) - 0.05);
 
   const openMark = openPos
-    ? markPositionValueUsd(openPos, spot)
-    : { entryUsd: 0, markUsd: 0 };
-  const openPnl = openMark.markUsd - openMark.entryUsd;
+    ? executableTradePnlUsd({
+        pos: openPos,
+        onChain: onChainPos,
+        snapshot: omnipairPoolSnapshot,
+        spotSol: spot,
+        solUsd: usd,
+        totalSupply: token.totalSupply || 1_000_000_000,
+      })
+    : { entryUsd: 0, markUsd: 0, pnlUsd: 0, pnlPct: 0, exitImpactPct: 0, receiveSol: 0, isExecutable: false };
+  const openPnl = openMark.pnlUsd;
 
   // Raw balances only — never parse locale strings ("194,659" → 194).
   const walletSol = solBalanceLamports / 1e9;
@@ -1362,7 +1374,6 @@ function LeveragePanel({
           p.wallet === walletAdapter.publicKey!.toBase58() &&
           (p.kind ?? "trade") === "trade"
       );
-      if (local) return;
       try {
         const wallet = {
           publicKey: walletAdapter.publicKey,
@@ -1376,7 +1387,9 @@ function LeveragePanel({
           wallet,
           snapshot: omnipairPoolSnapshot,
         });
-        if (cancelled || !pos) return;
+        if (cancelled) return;
+        setOnChainPos(pos);
+        if (!pos || local) return;
         const projectIs0 = pos.token0.equals(omnipairPoolSnapshot.projectMint);
         const collProject = projectIs0 ? pos.collateral0 : pos.collateral1;
         const debtSol = NATIVE_MINT.equals(pos.token0)

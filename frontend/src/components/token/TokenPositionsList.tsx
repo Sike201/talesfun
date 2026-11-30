@@ -29,9 +29,9 @@ import {
   type OmnipairUserPositionView,
 } from "@/lib/omnipairLending";
 import {
+  executableTradePnlUsd,
   riskFromOnChainPosition,
   tradeExposureUsd,
-  tradePnlUsd,
 } from "@/lib/positionMetrics";
 import { FieldHint, LabelWithHint } from "@/components/ui/FieldHint";
 import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
@@ -428,7 +428,14 @@ export default function TokenPositionsList({
     let pnl = 0;
     let exposure = 0;
     for (const p of displayTrades) {
-      const { markUsd, pnlUsd } = tradePnlUsd(p, spotSol);
+      const { markUsd, pnlUsd } = executableTradePnlUsd({
+        pos: p,
+        onChain,
+        snapshot: omnipairPoolSnapshot,
+        spotSol,
+        solUsd: usd,
+        totalSupply: supply,
+      });
       value += markUsd;
       pnl += pnlUsd;
       exposure += tradeExposureUsd(p);
@@ -443,7 +450,7 @@ export default function TokenPositionsList({
       value = Math.max(0, risk.collateralUsd - risk.debtUsd);
     }
     return { value, pnl, exposure };
-  }, [displayTrades, displayLoans, spotSol, risk, usd]);
+  }, [displayTrades, displayLoans, onChain, omnipairPoolSnapshot, spotSol, risk, usd, supply]);
 
   const anchorWallet = () => {
     if (!walletAdapter.publicKey || !walletAdapter.signTransaction) return null;
@@ -614,14 +621,21 @@ export default function TokenPositionsList({
   }
 
   const renderTradeRow = (p: OpenLeveragePosition) => {
-    const localMark = tradePnlUsd(p, spotSol);
+    const execMark = executableTradePnlUsd({
+      pos: p,
+      onChain,
+      snapshot: omnipairPoolSnapshot,
+      spotSol,
+      solUsd: usd,
+      totalSupply: supply,
+    });
     const markUsd =
-      localMark.markUsd > 0
-        ? localMark.markUsd
+      execMark.markUsd > 0
+        ? execMark.markUsd
         : risk
           ? Math.max(0, risk.collateralUsd - risk.debtUsd)
           : 0;
-    const pnlUsd = localMark.markUsd > 0 ? localMark.pnlUsd : 0;
+    const pnlUsd = execMark.markUsd > 0 || execMark.isExecutable ? execMark.pnlUsd : 0;
     const toLiq = risk?.toLiquidationPct ?? 100;
     const expanded = expandedId === p.id;
     const busy = busyId === p.id;
@@ -1010,12 +1024,13 @@ export default function TokenPositionsList({
               </span>
               <span
                 className={cn(
-                  "tabular-nums",
+                  "inline-flex items-center gap-1 tabular-nums",
                   tradesSummary.pnl >= 0 ? "text-emerald-400" : "text-red-400"
                 )}
               >
                 PnL {tradesSummary.pnl >= 0 ? "+" : ""}
                 {formatUSD(tradesSummary.pnl)}
+                <FieldHint text="Realizable PnL if market-closed now — includes live GAMM exit price impact, swap fees, and accrued borrow interest." />
               </span>
               <span className="inline-flex items-center gap-1 text-white/40">
                 Exposure {formatUSD(tradesSummary.exposure)}
@@ -1167,7 +1182,14 @@ export default function TokenPositionsList({
           realizedPnlUsd={
             closeTarget.kind === "loan"
               ? 0
-              : tradePnlUsd(closeTarget, spotSol).pnlUsd
+              : executableTradePnlUsd({
+                  pos: closeTarget,
+                  onChain,
+                  snapshot: omnipairPoolSnapshot,
+                  spotSol,
+                  solUsd: usd,
+                  totalSupply: supply,
+                }).pnlUsd
           }
           quote={
             onChain && omnipairPoolSnapshot

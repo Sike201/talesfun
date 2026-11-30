@@ -3,7 +3,11 @@
  */
 import type { PublicKey } from "@solana/web3.js";
 import { NATIVE_MINT } from "@solana/spl-token";
-import type { OmnipairUserPositionView } from "./omnipairLending";
+import {
+  quoteOmnipairClosePosition,
+  type OmnipairUserPositionView,
+} from "./omnipairLending";
+import type { OmnipairPoolSnapshot } from "./omnipairPoolState";
 import type { OpenLeveragePosition } from "./openPositions";
 import { markPositionValueUsd } from "./openPositions";
 
@@ -132,13 +136,82 @@ export function riskFromOnChainPosition(params: {
 }
 
 export function tradePnlUsd(
-  pos: OpenLeveragePosition,
+  pos: Pick<
+    OpenLeveragePosition,
+    "direction" | "leverage" | "marginUi" | "entrySpotSol" | "entrySolUsd"
+  >,
   spotSol: number
 ): { entryUsd: number; markUsd: number; pnlUsd: number; pnlPct: number } {
   const { entryUsd, markUsd } = markPositionValueUsd(pos, spotSol);
   const pnlUsd = markUsd - entryUsd;
   const pnlPct = entryUsd > 0 ? (pnlUsd / entryUsd) * 100 : 0;
   return { entryUsd, markUsd, pnlUsd, pnlPct };
+}
+
+/**
+ * Realizable (executable) position equity & PnL using live on-chain collateral,
+ * accrued debt, and Omnipair GAMM exit swap price impact + fees.
+ * Matches what the trader actually receives when clicking Market Close,
+ * preventing inflated linear-spot PnL on thin pools.
+ */
+export function executableTradePnlUsd(params: {
+  pos: Pick<
+    OpenLeveragePosition,
+    "direction" | "leverage" | "marginUi" | "entrySpotSol" | "entrySolUsd"
+  > & { kind?: OpenLeveragePosition["kind"] };
+  onChain: OmnipairUserPositionView | null;
+  snapshot: OmnipairPoolSnapshot | null;
+  spotSol: number;
+  solUsd: number;
+  totalSupply?: number;
+}): {
+  entryUsd: number;
+  markUsd: number;
+  pnlUsd: number;
+  pnlPct: number;
+  exitImpactPct: number;
+  receiveSol: number;
+  isExecutable: boolean;
+} {
+  const { pos, onChain, snapshot, spotSol, solUsd, totalSupply = 1_000_000_000 } = params;
+  if (onChain && snapshot && solUsd > 0) {
+    const q = quoteOmnipairClosePosition({
+      pos: onChain,
+      snapshot,
+      direction: pos.kind === "loan" ? "borrow" : pos.direction,
+      slippagePercent: 0,
+      solUsd,
+      totalSupply,
+    });
+    const equityUsd = q.receiveUi * solUsd;
+    const entrySolUsd = pos.entrySolUsd > 0 ? pos.entrySolUsd : solUsd;
+    const marginCostUsd =
+      pos.direction === "long"
+        ? pos.marginUi > 0
+          ? pos.marginUi * solUsd
+          : equityUsd
+        : pos.marginUi > 0 && pos.entrySpotSol > 0
+          ? pos.marginUi * pos.entrySpotSol * entrySolUsd
+          : equityUsd;
+    const pnlUsd = equityUsd - marginCostUsd;
+    const pnlPct = marginCostUsd > 0 ? (pnlUsd / marginCostUsd) * 100 : 0;
+    return {
+      entryUsd: marginCostUsd,
+      markUsd: equityUsd,
+      pnlUsd,
+      pnlPct,
+      exitImpactPct: q.priceImpactPct,
+      receiveSol: q.receiveUi,
+      isExecutable: true,
+    };
+  }
+  const fallback = tradePnlUsd(pos, spotSol);
+  return {
+    ...fallback,
+    exitImpactPct: 0,
+    receiveSol: solUsd > 0 ? fallback.markUsd / solUsd : 0,
+    isExecutable: false,
+  };
 }
 
 /** Exposure ≈ margin × leverage in USD (entry). Long margin=SOL, short margin=TOKEN. */
