@@ -29,6 +29,20 @@ function activityLabel(trade: Trade): string {
   }
 }
 
+function activityIconSrc(type: TradeActivityType): string {
+  switch (type) {
+    case "borrow":
+      return "/icons/omnipair/tab-borrow.svg";
+    case "long":
+    case "short":
+    case "close_long":
+    case "close_short":
+      return "/icons/omnipair/tab-leverage.svg";
+    default:
+      return "/icons/omnipair/tab-swap.svg";
+  }
+}
+
 function activityTone(type: TradeActivityType): string {
   switch (type) {
     case "buy":
@@ -86,10 +100,18 @@ export default function TokenGraduatedActivity({
                   <span>
                     <span
                       className={cn(
-                        "inline-flex rounded-md px-2 py-0.5 text-xs font-semibold",
+                        "inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-semibold",
                         activityTone(trade.type)
                       )}
                     >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={activityIconSrc(trade.type)}
+                        alt=""
+                        width={11}
+                        height={11}
+                        className="size-[11px] shrink-0 opacity-85"
+                      />
                       {activityLabel(trade)}
                     </span>
                   </span>

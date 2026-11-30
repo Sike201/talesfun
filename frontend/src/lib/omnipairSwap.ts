@@ -897,49 +897,6 @@ export async function buildOmnipairSwapIxs(
 
   ixs.push(swapIx);
 
-  // Sell overlay: skim 30 bps of SOL notional from WSOL proceeds → treasury.
-  if (side === "sell") {
-    const treasury = platformFeeRecipient();
-    const sellNotionalSol = amountUi * spot;
-    let feeLamports =
-      (BigInt(Math.floor(sellNotionalSol * 1e9)) * BigInt(PLATFORM_FEE_BPS)) /
-      BigInt(10_000);
-    // Cap fee so a failed/tiny fill can't drain the ATA.
-    const feeCap = minAmountOut / BigInt(2);
-    if (feeLamports > feeCap) feeLamports = feeCap;
-    if (treasury && feeLamports > BigInt(0) && !treasury.equals(owner)) {
-      // Fee wallet may be a PDA / off-curve treasury — allowOwnerOffCurve required.
-      const treasuryWsol = getAssociatedTokenAddressSync(
-        NATIVE_MINT,
-        treasury,
-        true,
-        TOKEN_PROGRAM_ID
-      );
-      ixs.push(
-        createAssociatedTokenAccountIdempotentInstruction(
-          owner,
-          treasuryWsol,
-          treasury,
-          NATIVE_MINT,
-          TOKEN_PROGRAM_ID,
-          ASSOCIATED_TOKEN_PROGRAM_ID
-        ),
-        createTransferInstruction(
-          userWsolAccount,
-          treasuryWsol,
-          owner,
-          feeLamports,
-          [],
-          TOKEN_PROGRAM_ID
-        )
-      );
-      console.info("[platform-fee] sell skim (WSOL)", {
-        bps: PLATFORM_FEE_BPS,
-        feeLamports: feeLamports.toString(),
-      });
-    }
-  }
-
   // Unwrap leftover WSOL → native SOL unless a later same-tx ix will spend it.
   if (!keepWsolAta && !tempWsolKp) {
     ixs.push(
@@ -964,6 +921,35 @@ export async function buildOmnipairSwapIxs(
         TOKEN_PROGRAM_ID
       )
     );
+  }
+
+  // Sell overlay: skim 30 bps of SOL proceeds → treasury as NATIVE SOL (never WSOL).
+  // Runs after WSOL unwrap so proceeds are already native lamports in owner's wallet.
+  if (side === "sell") {
+    const treasury = platformFeeRecipient();
+    const sellProceedsLamports =
+      expectedAmountOut > BigInt(0)
+        ? expectedAmountOut
+        : BigInt(Math.floor(amountUi * spot * 1e9));
+    let feeLamports =
+      (sellProceedsLamports * BigInt(PLATFORM_FEE_BPS)) / BigInt(10_000);
+    // Cap fee so a tiny fill can't exceed proceeds.
+    const feeCap = minAmountOut / BigInt(2);
+    if (feeLamports > feeCap) feeLamports = feeCap;
+    if (treasury && feeLamports > BigInt(0) && !treasury.equals(owner)) {
+      ixs.push(
+        SystemProgram.transfer({
+          fromPubkey: owner,
+          toPubkey: treasury,
+          lamports: Number(feeLamports),
+        })
+      );
+      console.info("[platform-fee] sell skim (native SOL)", {
+        bps: PLATFORM_FEE_BPS,
+        feeLamports: feeLamports.toString(),
+        treasury: treasury.toBase58(),
+      });
+    }
   }
 
   // Drop the compute-budget ix — bundlers / sendOmnipairSwapTx add their own.

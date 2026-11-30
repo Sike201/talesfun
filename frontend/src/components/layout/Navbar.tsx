@@ -132,9 +132,14 @@ export default function Navbar() {
             type="search"
             value={search}
             onChange={e => {
-              setSearch(e.target.value);
-              if (pathname === "/" || pathname === "/launches") {
-                pushSearch(e.target.value);
+              const v = e.target.value;
+              setSearch(v);
+              if (
+                pathname === "/" ||
+                pathname === "/launches" ||
+                isSolanaAddress(v.trim())
+              ) {
+                pushSearch(v);
               }
             }}
             onKeyDown={e => {

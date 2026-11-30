@@ -363,6 +363,8 @@ export async function sendOmnipairBorrowAgainstProjectTx(params: {
   collateralTokenUi: number;
   /** Optional override for SOL borrow UI; defaults to ~60% of collateral value */
   borrowSolUi?: number;
+  /** Set true only when explicitly adding collateral/debt to an existing loan. */
+  allowAddToExistingLoan?: boolean;
 }): Promise<{
   /** Prefer 1 bundled signature (add collateral + borrow). */
   sigs: string[];
@@ -409,35 +411,59 @@ export async function sendOmnipairBorrowAgainstProjectTx(params: {
   const projectIs0 = existing
     ? existing.token0.equals(snapshot.projectMint)
     : false;
+  const existingDebtProj = existing
+    ? projectIs0
+      ? existing.debt0Raw
+      : existing.debt1Raw
+    : BigInt(0);
+  const existingCollSol = existing
+    ? NATIVE_MINT.equals(existing.token0)
+      ? existing.collateral0
+      : existing.collateral1
+    : BigInt(0);
+  const existingDebtSol = existing
+    ? NATIVE_MINT.equals(existing.token0)
+      ? existing.debt0Raw
+      : existing.debt1Raw
+    : BigInt(0);
   const existingProjectColl = existing
     ? projectIs0
       ? existing.collateral0
       : existing.collateral1
     : BigInt(0);
+  // Strict isolation: never borrow against an active short or cross-margin an existing leverage position.
+  if (existingDebtProj > BigInt(0) || existingCollSol > BigInt(0)) {
+    throw new Error(
+      "Isolated margin: close your active Short position before borrowing on this market."
+    );
+  }
+  if (
+    !params.allowAddToExistingLoan &&
+    existingProjectColl > BigInt(0) &&
+    existingDebtSol > BigInt(0)
+  ) {
+    throw new Error(
+      "Isolated margin: an active position already exists on this market. Close it before opening a new Borrow loan."
+    );
+  }
 
-  let needAdd =
-    existingProjectColl < collRaw
-      ? existingProjectColl > BigInt(0)
-        ? collRaw - existingProjectColl
-        : collRaw
-      : BigInt(0);
+  // Always deposit the requested fresh collateral from wallet — never reuse existing leverage collateral.
+  let needAdd = collRaw;
 
   let lastErr: unknown;
   for (let attempt = 0; attempt < 8; attempt++) {
     if (borrowRaw <= BigInt(0)) break;
     try {
       const ixs: TransactionInstruction[] = [];
-      if (needAdd > BigInt(0)) {
-        ixs.push(
-          ...(await buildAddCollateralIxs({
-            connection,
-            wallet,
-            snapshot,
-            collateralMint: snapshot.projectMint,
-            amountRaw: needAdd,
-          }))
-        );
-      }
+      ixs.push(
+        ...(await buildAddCollateralIxs({
+          connection,
+          wallet,
+          snapshot,
+          collateralMint: snapshot.projectMint,
+          amountRaw: needAdd,
+        }))
+      );
       ixs.push(
         ...(await buildBorrowIxs({
           connection,
@@ -447,11 +473,26 @@ export async function sendOmnipairBorrowAgainstProjectTx(params: {
           amountRaw: borrowRaw,
         }))
       );
+      // Pre-simulate before prompting wallet so BorrowingPowerExceeded backs off silently.
+      const sim = await preSimulateCloseIxs({
+        connection,
+        payer: wallet.publicKey,
+        ixs,
+        computeUnits: CU,
+      });
+      if (!sim.ok) {
+        if (isBorrowPowerErr(sim.errorText)) {
+          lastErr = new Error(sim.errorText);
+          borrowRaw = (borrowRaw * BigInt(65)) / BigInt(100);
+          continue;
+        }
+        throw new Error(`Borrow simulation failed: ${sim.errorText.slice(0, 180)}`);
+      }
       const sig = await sendTx(
         connection,
         wallet,
         ixs,
-        needAdd > BigInt(0) ? "borrow_open_1sig" : "borrow_1sig"
+        "borrow_open_1sig"
       );
       return {
         sigs: [sig],

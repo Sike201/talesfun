@@ -452,17 +452,15 @@ function LeverageRangeControl({
       onChange={onChange}
       footerLeft={`${MIN_LEVERAGE.toFixed(1)}x`}
       footerCenter={
-        <>
+        <span className="inline-flex items-center gap-1">
           Pool max{" "}
           <span className="font-semibold text-white/80">{hi.toFixed(1)}x</span>
           {depthSol > 0 ? (
-            <span className="text-white/35">
-              {" "}
-              · {depthSol < 1 ? "thin" : depthSol < 5 ? "moderate" : "deep"}{" "}
-              {depthSol.toFixed(2)} SOL
-            </span>
+            <FieldHint
+              text={`Dynamic max leverage scales with pool depth (${depthSol.toFixed(2)} SOL) and live utilization.`}
+            />
           ) : null}
-        </>
+        </span>
       }
       footerRight={
         <button
@@ -1155,6 +1153,7 @@ function LeveragePanel({
   const [onChainPos, setOnChainPos] = useState<OmnipairUserPositionView | null>(
     null
   );
+  const [hasActiveLoan, setHasActiveLoan] = useState(false);
   /** Open = size a new/add trade; Close = market-close the open position. */
   const [orderAction, setOrderAction] = useState<"open" | "close">("open");
   /** Close receipt (Omnipair-style "You receive"). */
@@ -1369,11 +1368,12 @@ function LeveragePanel({
       ) {
         return;
       }
-      const local = listOpenPositions(token.mint).find(
-        p =>
-          p.wallet === walletAdapter.publicKey!.toBase58() &&
-          (p.kind ?? "trade") === "trade"
+      const mine = listOpenPositions(token.mint).filter(
+        p => p.wallet === walletAdapter.publicKey!.toBase58()
       );
+      const local = mine.find(p => (p.kind ?? "trade") === "trade");
+      const activeLoan = mine.some(p => p.kind === "loan");
+      setHasActiveLoan(activeLoan);
       try {
         const wallet = {
           publicKey: walletAdapter.publicKey,
@@ -1964,9 +1964,7 @@ function LeveragePanel({
                 />
               </span>
               <span className="text-[10px] tabular-nums text-white/35">
-                {hasSize
-                  ? `${lockedLev.toFixed(1)}x · ${formatUSD(previewPosValueUsd)}`
-                  : "—"}
+                {hasSize ? `${lockedLev.toFixed(1)}x` : "—"}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -1994,12 +1992,12 @@ function LeveragePanel({
               </span>
               <div className="flex items-center gap-2">
                 <span className="text-[10px] tabular-nums text-white/35">
-                  Balance {availableLabel}
+                  {availableLabel}
                 </span>
                 {Number.isFinite(maxMargin) && maxMargin > 0 ? (
                   <button
                     type="button"
-                    className="text-[10px] font-semibold tabular-nums text-white/50 hover:text-white"
+                    className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-white/55 hover:text-white"
                     onClick={() => {
                       maxPinnedRef.current = true;
                       setMargin(formatLevSizeInput(maxMargin));
@@ -2027,29 +2025,26 @@ function LeveragePanel({
                 <SwapTokenChip symbol={displayTicker} iconUrl={projectIcon} />
               )}
             </div>
-            <div className="mt-1 flex items-center justify-between gap-2 text-[10px] tabular-nums text-white/35">
-              <span className="min-w-0 truncate">
-                {marginRequired > 0
-                  ? `≈ ${formatUSD(marginValueUsd)}`
-                  : "—"}
+            <div className="mt-1.5 flex items-center justify-between gap-2">
+              <div className="flex gap-1">
+                {([25, 50, 75, 100] as const).map(pct => (
+                  <button
+                    key={pct}
+                    type="button"
+                    disabled={!(maxMargin > 0)}
+                    onClick={() => {
+                      maxPinnedRef.current = pct === 100;
+                      setMargin(formatLevSizeInput((maxMargin * pct) / 100));
+                    }}
+                    className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold text-white/40 transition-colors hover:bg-white/[0.06] hover:text-white/75 disabled:pointer-events-none disabled:opacity-40"
+                  >
+                    {pct}%
+                  </button>
+                ))}
+              </div>
+              <span className="text-[10px] tabular-nums text-white/35">
+                {marginRequired > 0 ? `≈ ${formatUSD(marginValueUsd)}` : "—"}
               </span>
-              <span className="shrink-0 text-right">{marginUnit}</span>
-            </div>
-            <div className="mt-1.5 flex gap-1">
-              {([25, 50, 75, 100] as const).map(pct => (
-                <button
-                  key={pct}
-                  type="button"
-                  disabled={!(maxMargin > 0)}
-                  onClick={() => {
-                    maxPinnedRef.current = pct === 100;
-                    setMargin(formatLevSizeInput((maxMargin * pct) / 100));
-                  }}
-                  className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold text-white/40 transition-colors hover:bg-white/[0.06] hover:text-white/75 disabled:pointer-events-none disabled:opacity-40"
-                >
-                  {pct}%
-                </button>
-              ))}
             </div>
           </div>
 
@@ -2109,6 +2104,12 @@ function LeveragePanel({
         </div>
       )}
 
+      {hasActiveLoan && !hasOpen ? (
+        <p className="rounded-lg border border-amber-400/20 bg-amber-500/[0.06] px-2.5 py-2 text-[11px] text-amber-200/85">
+          Isolated margin: close your active Borrow loan in Positions before opening Leverage on this market.
+        </p>
+      ) : null}
+
       {!omnipairPoolSnapshot ? (
         <p className="px-0.5 text-[11px] text-amber-200/70">
           Waiting for Omnipair pool…
@@ -2132,7 +2133,10 @@ function LeveragePanel({
             type="button"
             onClick={() => void handleOpen()}
             disabled={
-              loading || !(marginRequired > 0) || !omnipairPoolSnapshot
+              loading ||
+              hasActiveLoan ||
+              !(marginRequired > 0) ||
+              !omnipairPoolSnapshot
             }
             className={cn(
               "w-full rounded-xl py-3 text-sm font-semibold transition-[filter] disabled:cursor-not-allowed disabled:opacity-45",
@@ -2190,19 +2194,17 @@ function BorrowLtvSlider({
       onChange={onChange}
       footerLeft="1%"
       footerCenter={
-        <>
+        <span className="inline-flex items-center gap-1">
           Pool max{" "}
           <span className="font-semibold text-white/80">
             {maxBorrowPct.toFixed(0)}%
           </span>
           {depthSol > 0 ? (
-            <span className="text-white/35">
-              {" "}
-              · {depthSol < 1 ? "thin" : depthSol < 5 ? "moderate" : "deep"}{" "}
-              {depthSol.toFixed(2)} SOL
-            </span>
+            <FieldHint
+              text={`Max borrow LTV scales with pool depth (${depthSol.toFixed(2)} SOL) and live utilization.`}
+            />
           ) : null}
-        </>
+        </span>
       }
       footerRight={
         <span className="text-red-400/80">
@@ -2230,6 +2232,28 @@ function BorrowPanel({
   const [collateral, setCollateral] = useState("");
   const [ltvPct, setLtvPct] = useState(12);
   const [loading, setLoading] = useState(false);
+  const [hasActiveLeverage, setHasActiveLeverage] = useState(false);
+
+  useEffect(() => {
+    const sync = () => {
+      const pk = walletAdapter.publicKey?.toBase58();
+      if (!pk) {
+        setHasActiveLeverage(false);
+        return;
+      }
+      const active = listOpenPositions(token.mint).some(
+        p => p.wallet === pk && (p.kind ?? "trade") === "trade"
+      );
+      setHasActiveLeverage(active);
+    };
+    sync();
+    window.addEventListener("higher:positions-changed", sync);
+    window.addEventListener("higher:trade-complete", sync);
+    return () => {
+      window.removeEventListener("higher:positions-changed", sync);
+      window.removeEventListener("higher:trade-complete", sync);
+    };
+  }, [token.mint, walletAdapter.publicKey]);
   const {
     tokenBalanceRaw,
     tokenDecimals,
@@ -2338,9 +2362,7 @@ function BorrowPanel({
       const dec = omnipairPoolSnapshot.projectTokenDecimals ?? 6;
       const addedUi = Number(addedCollateralRaw) / 10 ** dec;
       toast.success(
-        addedUi > 0
-          ? `Deposited ${formatNumberCompact(addedUi)} ${displayTicker}, borrowed ${borrowedSolUi.toFixed(4)} SOL`
-          : `Borrowed ${borrowedSolUi.toFixed(4)} SOL against existing collateral (no new deposit)`
+        `Deposited ${formatNumberCompact(addedUi)} ${displayTicker}, borrowed ${borrowedSolUi.toFixed(4)} SOL`
       );
       console.info("[borrow]", {
         collateralSig,
@@ -2422,22 +2444,28 @@ function BorrowPanel({
       </div>
 
       <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2">
-        <div className="mb-1 flex items-center justify-between">
+        <div className="mb-1 flex items-center justify-between gap-2">
           <span className="text-[11px] font-medium text-white/45">Collateral</span>
-          <button
-            type="button"
-            disabled={!(maxCollateral > 0)}
-            onClick={() =>
-              setCollateral(
-                maxCollateral >= 1000
-                  ? String(Math.floor(maxCollateral))
-                  : String(Number(maxCollateral.toPrecision(6)))
-              )
-            }
-            className="text-[10px] font-semibold text-white/50 hover:text-white disabled:opacity-40"
-          >
-            Max
-          </button>
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] tabular-nums text-white/35">
+              {walletTokens > 0 ? formatNumberCompact(walletTokens) : "0"}{" "}
+              {displayTicker}
+            </span>
+            <button
+              type="button"
+              disabled={!(maxCollateral > 0)}
+              onClick={() =>
+                setCollateral(
+                  maxCollateral >= 1000
+                    ? String(Math.floor(maxCollateral))
+                    : String(Number(maxCollateral.toPrecision(6)))
+                )
+              }
+              className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-semibold text-white/55 hover:text-white disabled:opacity-40"
+            >
+              Max
+            </button>
+          </div>
         </div>
         <div className="flex items-center gap-2">
           <input
@@ -2449,13 +2477,29 @@ function BorrowPanel({
           />
           <SwapTokenChip symbol={displayTicker} iconUrl={projectIcon} />
         </div>
-        <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-white/35">
-          <span className="tabular-nums">
+        <div className="mt-1.5 flex items-center justify-between gap-2">
+          <div className="flex gap-1">
+            {([25, 50, 100] as const).map(pct => (
+              <button
+                key={pct}
+                type="button"
+                disabled={!(maxCollateral > 0)}
+                onClick={() => {
+                  const v = (maxCollateral * pct) / 100;
+                  setCollateral(
+                    v >= 1000
+                      ? String(Math.floor(v))
+                      : String(Number(v.toPrecision(6)))
+                  );
+                }}
+                className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold text-white/40 transition-colors hover:bg-white/[0.06] hover:text-white/75 disabled:pointer-events-none disabled:opacity-40"
+              >
+                {pct}%
+              </button>
+            ))}
+          </div>
+          <span className="text-[10px] tabular-nums text-white/35">
             {collNum > 0 ? `≈ ${formatUSD(collValueUsd)}` : "—"}
-          </span>
-          <span className="tabular-nums">
-            Balance{" "}
-            {walletTokens > 0 ? formatNumberCompact(walletTokens) : "0"}
           </span>
         </div>
       </div>
@@ -2468,6 +2512,12 @@ function BorrowPanel({
         onChange={setLtvPct}
       />
 
+      {hasActiveLeverage ? (
+        <p className="rounded-lg border border-amber-400/20 bg-amber-500/[0.06] px-2.5 py-2 text-[11px] text-amber-200/85">
+          Isolated margin: close your active Leverage position in Positions before borrowing on this market.
+        </p>
+      ) : null}
+
       {!omnipairPoolSnapshot ? (
         <p className="px-0.5 text-[10px] text-amber-200/70">Waiting for Omnipair pool…</p>
       ) : null}
@@ -2476,7 +2526,13 @@ function BorrowPanel({
         <button
           type="button"
           onClick={handleBorrow}
-          disabled={loading || !(collNum > 0) || !(borrowSol > 0) || !omnipairPoolSnapshot}
+          disabled={
+            loading ||
+            hasActiveLeverage ||
+            !(collNum > 0) ||
+            !(borrowSol > 0) ||
+            !omnipairPoolSnapshot
+          }
           className="w-full rounded-lg bg-[#f4f4f5] py-3 text-sm font-semibold text-[#0a0a0a] transition-[filter] hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
         >
           {loading

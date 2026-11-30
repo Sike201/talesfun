@@ -22,10 +22,9 @@ const TABS: { id: DirectoryTab; label: string }[] = [
 const PAGE_SIZE = 30;
 
 const positionSpring = {
-  type: "spring" as const,
-  stiffness: 480,
-  damping: 18,
-  mass: 0.7,
+  type: "tween" as const,
+  duration: 0.32,
+  ease: [0.22, 1, 0.36, 1] as const,
 };
 
 export default function TokensDirectory({ initialQuery = "" }: { initialQuery?: string }) {

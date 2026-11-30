@@ -979,7 +979,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
               initialLeverageDirection={tradingLeverageDir}
             />
 
-            <TokenWalletBalancesRow mint={token.mint} ticker={token.ticker} />
+            {/* Wallet balance strip removed — balances are shown inline inside Swap/Borrow/Leverage */}
 
             {!omnipairPoolLive && !isDemoMarketMint(token.mint) ? (
               <div className="rounded-xl bg-white/[0.04] px-3 py-3 text-xs leading-relaxed text-white/55">
