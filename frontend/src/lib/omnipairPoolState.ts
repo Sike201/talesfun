@@ -246,18 +246,16 @@ export async function fetchOmnipairPoolSnapshot(
   if (duskDeployed?.executable) {
     try {
       const { fetchDuskPoolSnapshot } = await import("./duskMarket");
-      return await fetchDuskPoolSnapshot(
+      const duskRes = await fetchDuskPoolSnapshot(
         connection,
         pairAddress,
         projectMintAddress,
         walletPubkey
       );
-    } catch (error: unknown) {
-      return {
-        ok: false,
-        message:
-          error instanceof Error ? error.message : "Could not read the Dusk market",
-      };
+      if (duskRes.ok) return duskRes;
+      // Dusk program may be deployed while this pair is still Omnipair V1.
+    } catch {
+      // Fall through to V1.
     }
   }
 

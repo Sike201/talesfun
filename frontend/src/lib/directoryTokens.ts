@@ -113,6 +113,33 @@ const SPOT_CONCURRENCY = 5;
 const DIRECTORY_SPOT_TTL_MS = 30_000;
 
 /**
+ * Bonding-curve virtuals freeze at graduation and diverge from Omnipair mid.
+ * Zero them so the grid never shows a fake FDV while we wait for live spot.
+ */
+export function stripGraduatedCurvePricing(token: Token): Token {
+  if (token.phase !== "graduated") return token;
+  return { ...token, currentPrice: 0, marketCap: 0 };
+}
+
+export function applySpotMapToTokens(
+  tokens: Token[],
+  spotByMint: Map<string, number> | Record<string, number>,
+  solUsd?: number | null
+): Token[] {
+  const get =
+    spotByMint instanceof Map
+      ? (mint: string) => spotByMint.get(mint)
+      : (mint: string) => spotByMint[mint];
+  return tokens.map(t => {
+    const spot = get(t.mint);
+    if (spot == null || !(spot > 0)) {
+      return t.phase === "graduated" ? stripGraduatedCurvePricing(t) : t;
+    }
+    return applyTokenMarketCapUsd({ ...t, currentPrice: spot }, solUsd);
+  });
+}
+
+/**
  * Live Omnipair/Dusk mid (SOL per UI token) for graduated directory rows.
  * Landing mcap should use these — not frozen bonding-curve virtuals.
  */

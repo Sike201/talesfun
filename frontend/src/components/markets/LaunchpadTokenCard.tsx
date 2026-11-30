@@ -91,7 +91,7 @@ export default function LaunchpadTokenCard({
         </div>
         <div className="flex items-baseline justify-between gap-2">
           <span className="text-[15px] font-medium tabular-nums tracking-tight text-white/90">
-            {formatUSD(token.marketCap)}
+            {token.marketCap > 0 ? formatUSD(token.marketCap) : "$—"}
           </span>
           {bonding ? (
             <span className="text-[11px] tabular-nums text-white/30">
