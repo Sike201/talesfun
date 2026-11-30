@@ -502,7 +502,7 @@ export async function sendOmnipairLeverageStepTx(params: {
 
   if (direction === "long") {
     const dec = snapshot.projectTokenDecimals;
-    // `marginUi` is the wallet debit this tx (tokens posted now) — must match Phantom.
+    // `marginUi` = collateral posted this tx. Phantom's token line is net of buyback.
     const addRaw = BigInt(Math.floor(marginUi * 10 ** dec));
     if (addRaw <= BigInt(0) && lev > 1.05) {
       throw new Error("Collateral amount too small");

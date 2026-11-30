@@ -50,6 +50,7 @@ import {
   OmnipairShortIcon,
   OmnipairSideCoin,
 } from "@/components/ui/OmnipairSideIcons";
+import { estimateLongOpenTokenFlows } from "@/lib/leverageSizePreview";
 
 type Mode = "swap" | "leverage" | "borrow";
 
@@ -1154,19 +1155,34 @@ function LeveragePanel({
   const currentPriceUSD = spot * usd;
   const lockedLev = clampLeverage(leverage, maxLev);
   /**
-   * Long: size = tokens taken from wallet as collateral (matches Phantom debit).
-   *       Position notional = size × leverage.
+   * Long: size = collateral posted. Phantom shows **net** (collateral − buyback).
    * Short: size = USD notional; margin SOL = notional ÷ leverage.
    */
+  const longFlows =
+    direction === "long" &&
+    sizeNum > 0 &&
+    omnipairPoolSnapshot &&
+    omnipairPoolSnapshot.spotPriceSol > 0
+      ? estimateLongOpenTokenFlows({
+          snapshot: omnipairPoolSnapshot,
+          collateralUi: sizeNum,
+          leverage: lockedLev,
+        })
+      : null;
   const marginRequiredToken = direction === "long" && sizeNum > 0 ? sizeNum : 0;
-  const notionalToken =
-    direction === "long" && sizeNum > 0 ? sizeNum * lockedLev : 0;
+  const notionalToken = longFlows
+    ? longFlows.positionUi
+    : direction === "long" && sizeNum > 0
+      ? sizeNum * lockedLev
+      : 0;
   const notionalSol =
     direction === "short" && sizeNum > 0 && usd > 0 ? sizeNum / usd : 0;
   const marginRequiredSol =
     notionalSol > 0 && lockedLev > 0 ? notionalSol / lockedLev : 0;
   const marginRequired =
     direction === "long" ? marginRequiredToken : marginRequiredSol;
+  /** Phantom token line ≈ −netWalletDebit for longs. */
+  const phantomNetDebitUi = longFlows?.netWalletDebitUi ?? 0;
   const previewPosValueUsd =
     direction === "long"
       ? notionalToken > 0
@@ -1551,7 +1567,7 @@ function LeveragePanel({
                 <FieldHint
                   text={
                     direction === "long"
-                      ? `${displayTicker} taken from your wallet and posted as collateral. Same amount Phantom will debit. Position size = collateral × leverage.`
+                      ? `${displayTicker} posted as collateral. In the same tx we borrow SOL and buy more tokens back — Phantom’s token line is the net (collateral − buyback), shown below.`
                       : "USD notional size. Margin posted in SOL: notional ÷ leverage."
                   }
                 />
@@ -1591,20 +1607,20 @@ function LeveragePanel({
                 <SwapTokenChip symbol="USD" />
               )}
             </div>
-            <div className="mt-1 flex items-center justify-between text-[10px] tabular-nums text-white/35">
-              <span>
+            <div className="mt-1 flex items-center justify-between gap-2 text-[10px] tabular-nums text-white/35">
+              <span className="min-w-0 truncate">
                 {direction === "long"
-                  ? hasSize
-                    ? `Wallet debit ${formatNumberCompact(sizeNum)} ${displayTicker}`
+                  ? hasSize && longFlows
+                    ? `Phantom ≈ −${formatNumberCompact(phantomNetDebitUi)} ${displayTicker}`
                     : "—"
                   : hasSize
                     ? formatUSD(sizeNum)
                     : "—"}
               </span>
-              <span>
+              <span className="shrink-0 text-right">
                 {direction === "long"
                   ? hasSize
-                    ? `Position ${formatNumberCompact(notionalToken)} · ${formatUSD(previewPosValueUsd)}`
+                    ? `Pos ${formatNumberCompact(notionalToken)} · ${formatUSD(previewPosValueUsd)}`
                     : displayTicker
                   : `≈ ${notionalSol > 0 ? notionalSol.toFixed(4) : "0"} SOL`}
               </span>
@@ -1635,50 +1651,84 @@ function LeveragePanel({
           />
 
           <div className="space-y-0 px-0.5">
-            <TalesTradeDetailsRow
-              label={
-                <LabelWithHint
-                  hint={
-                    direction === "long"
-                      ? `${displayTicker} deducted from your wallet in this transaction (matches Phantom).`
-                      : "SOL locked as collateral. Posted = USD notional ÷ leverage."
-                  }
-                >
-                  {direction === "long" ? "Wallet debit" : "Margin required"}
-                </LabelWithHint>
-              }
-              value={
-                marginRequired > 0
-                  ? `${formatNumberCompact(marginRequired)} ${marginUnit}`
-                  : "—"
-              }
-            />
-            <TalesTradeDetailsRow
-              label={
-                direction === "long" ? (
-                  <LabelWithHint hint="Collateral × leverage — exposure after borrowing and buying more tokens.">
-                    Position size
-                  </LabelWithHint>
-                ) : (
-                  "Position value"
-                )
-              }
-              value={
-                direction === "long"
-                  ? hasSize
-                    ? `${formatNumberCompact(notionalToken)} ${displayTicker}`
-                    : "—"
-                  : hasSize
-                    ? formatUSD(previewPosValueUsd)
-                    : "—"
-              }
-            />
             {direction === "long" ? (
-              <TalesTradeDetailsRow
-                label="Position value"
-                value={hasSize ? formatUSD(previewPosValueUsd) : "—"}
-              />
-            ) : null}
+              <>
+                <TalesTradeDetailsRow
+                  label={
+                    <LabelWithHint
+                      hint={`${displayTicker} locked as collateral in this tx (gross).`}
+                    >
+                      Collateral posted
+                    </LabelWithHint>
+                  }
+                  value={
+                    marginRequired > 0
+                      ? `${formatNumberCompact(marginRequired)} ${displayTicker}`
+                      : "—"
+                  }
+                />
+                <TalesTradeDetailsRow
+                  label={
+                    <LabelWithHint hint="Tokens bought back in-tx with borrowed SOL (reduces the net wallet change).">
+                      Est. buyback
+                    </LabelWithHint>
+                  }
+                  value={
+                    longFlows && longFlows.buybackUi > 0
+                      ? `+${formatNumberCompact(longFlows.buybackUi)} ${displayTicker}`
+                      : "—"
+                  }
+                />
+                <TalesTradeDetailsRow
+                  label={
+                    <LabelWithHint hint="What Phantom should show for this token: collateral posted minus buyback.">
+                      Phantom net
+                    </LabelWithHint>
+                  }
+                  value={
+                    longFlows && phantomNetDebitUi > 0
+                      ? `−${formatNumberCompact(phantomNetDebitUi)} ${displayTicker}`
+                      : "—"
+                  }
+                  valueClassName="text-red-300"
+                />
+                <TalesTradeDetailsRow
+                  label={
+                    <LabelWithHint hint="Collateral × leverage — exposure after borrowing and buying more tokens.">
+                      Position size
+                    </LabelWithHint>
+                  }
+                  value={
+                    hasSize
+                      ? `${formatNumberCompact(notionalToken)} ${displayTicker}`
+                      : "—"
+                  }
+                />
+                <TalesTradeDetailsRow
+                  label="Position value"
+                  value={hasSize ? formatUSD(previewPosValueUsd) : "—"}
+                />
+              </>
+            ) : (
+              <>
+                <TalesTradeDetailsRow
+                  label={
+                    <LabelWithHint hint="SOL locked as collateral. Posted = USD notional ÷ leverage.">
+                      Margin required
+                    </LabelWithHint>
+                  }
+                  value={
+                    marginRequired > 0
+                      ? `${formatNumberCompact(marginRequired)} ${marginUnit}`
+                      : "—"
+                  }
+                />
+                <TalesTradeDetailsRow
+                  label="Position value"
+                  value={hasSize ? formatUSD(previewPosValueUsd) : "—"}
+                />
+              </>
+            )}
             <TalesTradeDetailsRow
               label={
                 <LabelWithHint hint="Estimated mark price where this position can be liquidated. Moves with pool liquidity and your LTV.">

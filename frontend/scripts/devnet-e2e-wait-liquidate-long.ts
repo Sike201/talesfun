@@ -123,7 +123,11 @@ async function main() {
         });
       } else {
         console.warn("err", msg.slice(0, 200));
-        if (!/0x178d|NotUndercollateralized/i.test(msg)) throw e;
+        const retryable =
+          /0x178d|NotUndercollateralized|fetch failed|ECONNRESET|ETIMEDOUT|429|503|socket|network/i.test(
+            msg
+          );
+        if (!retryable) throw e;
       }
     }
     await new Promise(r => setTimeout(r, SLEEP_SEC * 1000));
