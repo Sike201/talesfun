@@ -50,8 +50,6 @@ import {
   OmnipairShortIcon,
   OmnipairSideCoin,
 } from "@/components/ui/OmnipairSideIcons";
-import { estimateLongOpenTokenFlows } from "@/lib/leverageSizePreview";
-
 type Mode = "swap" | "leverage" | "borrow";
 
 /** Mode icons scraped from beta.omnipair.fi trade tabs (Leverage / Borrow / Swap). */
@@ -1155,34 +1153,18 @@ function LeveragePanel({
   const currentPriceUSD = spot * usd;
   const lockedLev = clampLeverage(leverage, maxLev);
   /**
-   * Long: size = collateral posted. Phantom shows **net** (collateral − buyback).
+   * Long: size = tokens deposited (Phantom debit). Position = deposit × leverage.
    * Short: size = USD notional; margin SOL = notional ÷ leverage.
    */
-  const longFlows =
-    direction === "long" &&
-    sizeNum > 0 &&
-    omnipairPoolSnapshot &&
-    omnipairPoolSnapshot.spotPriceSol > 0
-      ? estimateLongOpenTokenFlows({
-          snapshot: omnipairPoolSnapshot,
-          collateralUi: sizeNum,
-          leverage: lockedLev,
-        })
-      : null;
   const marginRequiredToken = direction === "long" && sizeNum > 0 ? sizeNum : 0;
-  const notionalToken = longFlows
-    ? longFlows.positionUi
-    : direction === "long" && sizeNum > 0
-      ? sizeNum * lockedLev
-      : 0;
+  const notionalToken =
+    direction === "long" && sizeNum > 0 ? sizeNum * lockedLev : 0;
   const notionalSol =
     direction === "short" && sizeNum > 0 && usd > 0 ? sizeNum / usd : 0;
   const marginRequiredSol =
     notionalSol > 0 && lockedLev > 0 ? notionalSol / lockedLev : 0;
   const marginRequired =
     direction === "long" ? marginRequiredToken : marginRequiredSol;
-  /** Phantom token line ≈ −netWalletDebit for longs. */
-  const phantomNetDebitUi = longFlows?.netWalletDebitUi ?? 0;
   const previewPosValueUsd =
     direction === "long"
       ? notionalToken > 0
@@ -1563,11 +1545,11 @@ function LeveragePanel({
           <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2">
             <div className="mb-1 flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-white/45">
-                {direction === "long" ? "Collateral" : "Size"}
+                {direction === "long" ? "Deposit" : "Size"}
                 <FieldHint
                   text={
                     direction === "long"
-                      ? `${displayTicker} posted as collateral. In the same tx we borrow SOL and buy more tokens back — Phantom’s token line is the net (collateral − buyback), shown below.`
+                      ? `How many ${displayTicker} to deposit. That exact amount leaves your wallet; leverage borrows SOL against it.`
                       : "USD notional size. Margin posted in SOL: notional ÷ leverage."
                   }
                 />
@@ -1610,8 +1592,8 @@ function LeveragePanel({
             <div className="mt-1 flex items-center justify-between gap-2 text-[10px] tabular-nums text-white/35">
               <span className="min-w-0 truncate">
                 {direction === "long"
-                  ? hasSize && longFlows
-                    ? `Phantom ≈ −${formatNumberCompact(phantomNetDebitUi)} ${displayTicker}`
+                  ? hasSize
+                    ? `Wallet −${formatNumberCompact(sizeNum)} ${displayTicker}`
                     : "—"
                   : hasSize
                     ? formatUSD(sizeNum)
@@ -1620,7 +1602,7 @@ function LeveragePanel({
               <span className="shrink-0 text-right">
                 {direction === "long"
                   ? hasSize
-                    ? `Pos ${formatNumberCompact(notionalToken)} · ${formatUSD(previewPosValueUsd)}`
+                    ? `${lockedLev.toFixed(1)}x · ${formatUSD(previewPosValueUsd)}`
                     : displayTicker
                   : `≈ ${notionalSol > 0 ? notionalSol.toFixed(4) : "0"} SOL`}
               </span>
@@ -1656,9 +1638,9 @@ function LeveragePanel({
                 <TalesTradeDetailsRow
                   label={
                     <LabelWithHint
-                      hint={`${displayTicker} locked as collateral in this tx (gross).`}
+                      hint={`${displayTicker} deposited from your wallet — same amount Phantom debits.`}
                     >
-                      Collateral posted
+                      You deposit
                     </LabelWithHint>
                   }
                   value={
@@ -1669,32 +1651,7 @@ function LeveragePanel({
                 />
                 <TalesTradeDetailsRow
                   label={
-                    <LabelWithHint hint="Tokens bought back in-tx with borrowed SOL (reduces the net wallet change).">
-                      Est. buyback
-                    </LabelWithHint>
-                  }
-                  value={
-                    longFlows && longFlows.buybackUi > 0
-                      ? `+${formatNumberCompact(longFlows.buybackUi)} ${displayTicker}`
-                      : "—"
-                  }
-                />
-                <TalesTradeDetailsRow
-                  label={
-                    <LabelWithHint hint="What Phantom should show for this token: collateral posted minus buyback.">
-                      Phantom net
-                    </LabelWithHint>
-                  }
-                  value={
-                    longFlows && phantomNetDebitUi > 0
-                      ? `−${formatNumberCompact(phantomNetDebitUi)} ${displayTicker}`
-                      : "—"
-                  }
-                  valueClassName="text-red-300"
-                />
-                <TalesTradeDetailsRow
-                  label={
-                    <LabelWithHint hint="Collateral × leverage — exposure after borrowing and buying more tokens.">
+                    <LabelWithHint hint="Deposit × leverage — notional long exposure.">
                       Position size
                     </LabelWithHint>
                   }

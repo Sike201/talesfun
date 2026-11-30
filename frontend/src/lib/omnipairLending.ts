@@ -454,9 +454,9 @@ export async function sendOmnipairBorrowAgainstProjectTx(params: {
 }
 
 /**
- * One-step recursive leverage (docs):
- * Long project: collateral project → borrow SOL → swap SOL → project.
- * Short project: collateral SOL → borrow project → swap project → SOL.
+ * Leverage open (1 signature):
+ * Long: deposit project tokens as collateral → borrow SOL (native). Simple long.
+ * Short: deposit SOL → borrow project → sell project → SOL (recursive short).
  */
 export async function sendOmnipairLeverageStepTx(params: {
   connection: Connection;
@@ -502,11 +502,10 @@ export async function sendOmnipairLeverageStepTx(params: {
 
   if (direction === "long") {
     const dec = snapshot.projectTokenDecimals;
-    // `marginUi` = collateral posted this tx. Phantom's token line is net of buyback.
+    // Deposit tokens → long. Phantom should debit exactly this amount (no buyback swap).
     const addRaw = BigInt(Math.floor(marginUi * 10 ** dec));
-    if (addRaw <= BigInt(0) && lev > 1.05) {
-      throw new Error("Collateral amount too small");
-    }
+    if (addRaw <= BigInt(0)) throw new Error("Enter an amount to deposit");
+
     let lastErr: unknown;
     for (let attempt = 0; attempt < 6; attempt++) {
       const mid = await fetchOmnipairUserPosition({
@@ -519,79 +518,55 @@ export async function sendOmnipairLeverageStepTx(params: {
           ? mid.collateral0
           : mid.collateral1
         : BigInt(0);
-      // Borrow power uses total collateral after this debit.
       const totalCollUi = Number(haveColl + addRaw) / 10 ** dec;
       const collValueSol = totalCollUi * spot;
-      let borrowSol =
-        collValueSol * Math.min(borrowFraction, safeCf) * 0.75 * Math.pow(0.5, attempt);
+      const borrowSol =
+        lev <= 1.05
+          ? 0
+          : collValueSol *
+            Math.min(borrowFraction, safeCf) *
+            0.75 *
+            Math.pow(0.5, attempt);
 
-      if (!(borrowSol > 0.000_001) && lev <= 1.05) {
-        if (addRaw <= BigInt(0)) return { sigs: [] };
-        const ixs = await buildAddCollateralIxs({
-          connection,
-          wallet,
-          snapshot,
-          collateralMint: snapshot.projectMint,
-          amountRaw: addRaw,
-        });
-        const sig = await sendTx(connection, wallet, ixs, "leverage_long_1x");
-        return { sigs: [sig] };
-      }
-      if (!(borrowSol > 0.000_001)) break;
-      const borrowRaw = BigInt(Math.floor(borrowSol * 1e9));
       try {
-        const ixs: TransactionInstruction[] = [];
-        if (addRaw > BigInt(0)) {
-          ixs.push(
-            ...(await buildAddCollateralIxs({
-              connection,
-              wallet,
-              snapshot,
-              collateralMint: snapshot.projectMint,
-              amountRaw: addRaw,
-            }))
-          );
-        }
-        ixs.push(
-          ...(await buildBorrowIxs({
+        const ixs: TransactionInstruction[] = [
+          ...(await buildAddCollateralIxs({
             connection,
             wallet,
             snapshot,
-            borrowMint: NATIVE_MINT,
-            amountRaw: borrowRaw,
-            keepWsolAta: true,
-          }))
-        );
-        // Spend borrowed WSOL → project in same tx (skip wrap; swap closes WSOL ATA).
-        const swap = await buildOmnipairSwapIxs({
-          connection,
-          wallet,
-          snapshot,
-          side: "buy",
-          amountUi: Number(borrowRaw) / 1e9,
-          slippagePercent,
-          skipNativeWrap: true,
-        });
-        ixs.push(...swap.ixs);
+            collateralMint: snapshot.projectMint,
+            amountRaw: addRaw,
+          })),
+        ];
+        // At >1x, borrow SOL against the deposit and unwrap to native SOL.
+        // Do NOT swap borrowed SOL back into the token — keeps wallet debit = deposit.
+        if (borrowSol > 0.000_001) {
+          const borrowRaw = BigInt(Math.floor(borrowSol * 1e9));
+          ixs.push(
+            ...(await buildBorrowIxs({
+              connection,
+              wallet,
+              snapshot,
+              borrowMint: NATIVE_MINT,
+              amountRaw: borrowRaw,
+              keepWsolAta: false,
+            }))
+          );
+        }
         const sig = await sendTx(
           connection,
           wallet,
           ixs,
-          "leverage_long_1sig",
-          { extraSigners: swap.signers, computeUnits: 1_400_000 }
+          borrowSol > 0.000_001 ? "leverage_long_1sig" : "leverage_long_1x",
+          { computeUnits: 900_000 }
         );
         return { sigs: [sig] };
       } catch (e) {
         lastErr = e;
-        const msg = e instanceof Error ? e.message : String(e);
-        if (
-          !isBorrowPowerErr(e) &&
-          !/0x1781|6017|SlippageExceeded/i.test(msg)
-        ) {
-          throw e;
-        }
+        if (!isBorrowPowerErr(e)) throw e;
+        if (lev <= 1.05) throw e;
         console.warn(
-          `[omnipair:leverage] long bundle backoff @ attempt ${attempt + 1}`
+          `[omnipair:leverage] long borrow backoff @ attempt ${attempt + 1}`
         );
       }
     }
