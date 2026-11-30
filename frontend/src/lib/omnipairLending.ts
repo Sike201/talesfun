@@ -705,7 +705,7 @@ export async function sendOmnipairLeverageStepTx(params: {
     const msg = e instanceof Error ? e.message : String(e);
     return (
       isBorrowPowerErr(e) ||
-      /0x1781|6017|SlippageExceeded|Insufficient|custom program error/i.test(
+      /0x1781|6017|SlippageExceeded|Insufficient|custom program error|InstructionError/i.test(
         msg
       )
     );
@@ -792,6 +792,11 @@ export async function sendOmnipairLeverageStepTx(params: {
             amountRaw: borrowRaw,
             keepWsolAta: true,
           });
+          const rSolAfter =
+            BigInt(snapshot.reserveSolRaw) + marginSwap.amountIn;
+          const rProjBase = BigInt(snapshot.reserveProjectRaw);
+          const rProjAfter =
+            rProjBase > marginColl ? rProjBase - marginColl : BigInt(1);
           const borrowSwap = await buildOmnipairSwapIxs({
             connection,
             wallet,
@@ -800,6 +805,10 @@ export async function sendOmnipairLeverageStepTx(params: {
             amountUi: Number(borrowRaw) / 1e9,
             slippagePercent: longSlip,
             skipNativeWrap: true,
+            overrideReserves: {
+              reserveSolRaw: rSolAfter,
+              reserveProjectRaw: rProjAfter,
+            },
           });
           // After margin coll, ATA ≈ 0; sim through borrow buy → ATA holds borrow fill.
           const simBorrow = await simulateAtaDelta({
@@ -836,14 +845,17 @@ export async function sendOmnipairLeverageStepTx(params: {
           }
         }
 
+        const preview = await previewLeverageWalletEffect({
+          connection,
+          owner,
+          ixs,
+          extraSigners,
+          tokenAta: projectAta,
+        });
+        if (preview.err) {
+          throw new Error(`Simulation failed: ${preview.err}`);
+        }
         if (params.dryRun) {
-          const preview = await previewLeverageWalletEffect({
-            connection,
-            owner,
-            ixs,
-            extraSigners,
-            tokenAta: projectAta,
-          });
           return { sigs: [], preview };
         }
         const sig = await sendTx(
@@ -855,7 +867,7 @@ export async function sendOmnipairLeverageStepTx(params: {
             : "leverage_long_open_1x",
           { extraSigners, computeUnits: 1_400_000 }
         );
-        return { sigs: [sig] };
+        return { sigs: [sig], preview };
       } catch (e) {
         lastErr = e;
         if (!isRetryableOpenErr(e)) throw e;
@@ -947,6 +959,11 @@ export async function sendOmnipairLeverageStepTx(params: {
             amountRaw: borrowRaw,
           });
           const sellUi = (Number(borrowRaw) / 10 ** dec) * 0.98;
+          const rProjAfter =
+            BigInt(snapshot.reserveProjectRaw) + marginSwap.amountIn;
+          const rSolBase = BigInt(snapshot.reserveSolRaw);
+          const rSolAfter =
+            rSolBase > marginSolRaw ? rSolBase - marginSolRaw : BigInt(1);
           const borrowSwap = await buildOmnipairSwapIxs({
             connection,
             wallet,
@@ -955,6 +972,10 @@ export async function sendOmnipairLeverageStepTx(params: {
             amountUi: sellUi,
             slippagePercent: shortSlip,
             keepWsolAta: true,
+            overrideReserves: {
+              reserveSolRaw: rSolAfter,
+              reserveProjectRaw: rProjAfter,
+            },
           });
           // After margin SOL coll, WSOL ≈ 0; sim through borrow sell → WSOL = borrow fill.
           const simBorrowSol = await simulateAtaDelta({
@@ -992,24 +1013,27 @@ export async function sendOmnipairLeverageStepTx(params: {
         }
       }
 
+      const projectTokProg = await mintTokenProgram(
+        connection,
+        snapshot.projectMint
+      );
+      const projectAta = getAssociatedTokenAddressSync(
+        snapshot.projectMint,
+        shortOwner,
+        false,
+        projectTokProg
+      );
+      const preview = await previewLeverageWalletEffect({
+        connection,
+        owner: shortOwner,
+        ixs,
+        extraSigners,
+        tokenAta: projectAta,
+      });
+      if (preview.err) {
+        throw new Error(`Simulation failed: ${preview.err}`);
+      }
       if (params.dryRun) {
-        const projectTokProg = await mintTokenProgram(
-          connection,
-          snapshot.projectMint
-        );
-        const projectAta = getAssociatedTokenAddressSync(
-          snapshot.projectMint,
-          shortOwner,
-          false,
-          projectTokProg
-        );
-        const preview = await previewLeverageWalletEffect({
-          connection,
-          owner: shortOwner,
-          ixs,
-          extraSigners,
-          tokenAta: projectAta,
-        });
         return { sigs: [], preview };
       }
       const sig = await sendTx(
@@ -1019,7 +1043,7 @@ export async function sendOmnipairLeverageStepTx(params: {
         borrowTok > 0 ? "leverage_short_open" : "leverage_short_open_1x",
         { extraSigners, computeUnits: 1_400_000 }
       );
-      return { sigs: [sig] };
+      return { sigs: [sig], preview };
     } catch (e) {
       lastErr = e;
       if (!isRetryableOpenErr(e)) throw e;

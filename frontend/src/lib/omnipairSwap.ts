@@ -463,6 +463,11 @@ export type SendOmnipairSwapTxParams = {
    * AddCollateral will spend that WSOL as SOL collateral.
    */
   keepWsolAta?: boolean;
+  /**
+   * Reserve overrides for leg-2 of a same-tx bundled swap (after leg-1 already
+   * moved pool reserves), so leg-2 minAmountOut doesn't hit SlippageExceeded.
+   */
+  overrideReserves?: { reserveSolRaw: bigint; reserveProjectRaw: bigint };
 };
 
 export type BuildOmnipairSwapIxsResult = {
@@ -497,6 +502,7 @@ export async function buildOmnipairSwapIxs(
     slippagePercent,
     skipNativeWrap = false,
     keepWsolAta = false,
+    overrideReserves,
   } = params;
   const owner = wallet.publicKey;
   if (!owner) throw new Error("Wallet not connected");
@@ -587,8 +593,14 @@ export async function buildOmnipairSwapIxs(
     const qBuy: OmnipairPoolSnapshot = (
       freshBuy as Extract<FetchOmnipairPoolSnapshotResult, { ok: true }>
     ).data;
-    const rSolBuy = BigInt(qBuy.reserveSolRaw);
-    const rProjBuy = BigInt(qBuy.reserveProjectRaw);
+    const rSolBuy =
+      overrideReserves && overrideReserves.reserveSolRaw > BigInt(0)
+        ? overrideReserves.reserveSolRaw
+        : BigInt(qBuy.reserveSolRaw);
+    const rProjBuy =
+      overrideReserves && overrideReserves.reserveProjectRaw > BigInt(0)
+        ? overrideReserves.reserveProjectRaw
+        : BigInt(qBuy.reserveProjectRaw);
     const expectedOut = quoteBuyTokenOutCpmm(rSolBuy, rProjBuy, amountIn);
     if (expectedOut <= BigInt(0)) {
       throw new Error("Expected token output too small (pool quote)");
@@ -630,8 +642,14 @@ export async function buildOmnipairSwapIxs(
     const q: OmnipairPoolSnapshot = (
       fresh as Extract<FetchOmnipairPoolSnapshotResult, { ok: true }>
     ).data;
-    const rProj = BigInt(q.reserveProjectRaw);
-    const rSol = BigInt(q.reserveSolRaw);
+    const rProj =
+      overrideReserves && overrideReserves.reserveProjectRaw > BigInt(0)
+        ? overrideReserves.reserveProjectRaw
+        : BigInt(q.reserveProjectRaw);
+    const rSol =
+      overrideReserves && overrideReserves.reserveSolRaw > BigInt(0)
+        ? overrideReserves.reserveSolRaw
+        : BigInt(q.reserveSolRaw);
 
     const expectedOut = quoteSellSolOutCpmm(rProj, rSol, amountIn);
     if (expectedOut <= BigInt(0)) {
