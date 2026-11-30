@@ -1,11 +1,10 @@
-import { Connection } from "@solana/web3.js";
+import { Connection, PublicKey } from "@solana/web3.js";
 import { getCachedSplMintHolders } from "../src/lib/tokenHolders";
 import {
   getReadOnlyProgram,
   getTokenStatePDA,
   tokenStateToToken,
 } from "../src/lib/program";
-import { PublicKey } from "@solana/web3.js";
 
 async function main() {
   const mint = process.argv[2];
@@ -28,9 +27,9 @@ async function main() {
   });
   console.log({
     gammPool: token?.gammPool ?? null,
-    rawOwners: all.length,
-    holdersExcludingPool: h.length,
-    top: h.slice(0, 8).map((x) => ({
+    rawOwners: all.totalCount,
+    holdersExcludingPool: h.totalCount,
+    top: h.holders.slice(0, 8).map((x) => ({
       owner: x.owner,
       ui: Number(x.uiAmount.toFixed(2)),
     })),

@@ -14,12 +14,14 @@ export function useMintHolders(
 ) {
   const { connection } = useConnection();
   const [holders, setHolders] = useState<MintHolder[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const excludeKey = excludeOwners.join(",");
 
   useEffect(() => {
     if (!enabled || !mint?.trim()) {
       setHolders([]);
+      setTotalCount(0);
       setLoading(false);
       return;
     }
@@ -32,11 +34,17 @@ export function useMintHolders(
       limit: 40,
       excludeOwners,
     })
-      .then((rows) => {
-        if (!cancelled) setHolders(rows);
+      .then((result) => {
+        if (!cancelled) {
+          setHolders(result.holders);
+          setTotalCount(result.totalCount);
+        }
       })
       .catch(() => {
-        if (!cancelled) setHolders([]);
+        if (!cancelled) {
+          setHolders([]);
+          setTotalCount(0);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -49,5 +57,5 @@ export function useMintHolders(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connection, mint, enabled, excludeKey]);
 
-  return { holders, loading, count: holders.length };
+  return { holders, loading, count: totalCount };
 }

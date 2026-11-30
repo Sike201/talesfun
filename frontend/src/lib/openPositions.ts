@@ -103,7 +103,10 @@ export function dismissOpenPosition(id: string) {
   }
 }
 
-/** Mark-to-market position value (USD). Leverage stays fixed. */
+/**
+ * Mark-to-market position value (USD). Leverage stays fixed.
+ * marginUi units: long = SOL (quote), short = project tokens (base) — Dusk funding.
+ */
 export function markPositionValueUsd(
   pos: Pick<
     OpenLeveragePosition,
@@ -113,8 +116,8 @@ export function markPositionValueUsd(
 ): { entryUsd: number; markUsd: number } {
   const entryUsd =
     pos.direction === "long"
-      ? pos.marginUi * pos.entrySpotSol * pos.entrySolUsd * pos.leverage
-      : pos.marginUi * pos.entrySolUsd * pos.leverage;
+      ? pos.marginUi * pos.entrySolUsd * pos.leverage
+      : pos.marginUi * pos.entrySpotSol * pos.entrySolUsd * pos.leverage;
   const ratio =
     pos.entrySpotSol > 0 && spotSol > 0 ? spotSol / pos.entrySpotSol : 1;
   const markUsd =

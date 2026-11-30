@@ -173,15 +173,16 @@ async function main() {
           commitment: "confirmed",
         });
 
-        // Buy some project tokens for long/borrow collateral
-        if (name === "long" || name === "borrow") {
+        // Borrow needs project tokens as collateral.
+        // Short needs TOKEN margin. Long uses SOL quote-margin (no pre-buy).
+        if (name === "borrow" || name === "short") {
           const buy = await sendOmnipairSwapTx({
             connection,
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             wallet: wallet as any,
             snapshot: snap0.data,
             side: "buy",
-            amountUi: name === "borrow" ? 0.018 : 0.015,
+            amountUi: name === "borrow" ? 0.018 : 0.028,
             slippagePercent: 12,
           });
           console.log(
@@ -222,16 +223,16 @@ async function main() {
           row.openOk = row.openSigCount >= 1;
         } else {
           const lev = Math.min(1.2, maxLev);
-          const marginUi = name === "short" ? 0.015 : undefined;
-          let tokens = 0;
-          if (name === "long") {
+          let marginUi = 0.02; // SOL quote-margin for long
+          if (name === "short") {
             const ata = getAssociatedTokenAddressSync(
               new PublicKey(MINT),
               trader.publicKey,
               true
             );
             const bal = await connection.getTokenAccountBalance(ata);
-            tokens = Number(bal.value.uiAmountString || "0");
+            const tokens = Number(bal.value.uiAmountString || "0");
+            marginUi = Math.max(tokens * 0.75, 1); // TOKEN margin for short
           }
           const opened = await sendOmnipairLeverageStepTx({
             connection,
@@ -239,12 +240,9 @@ async function main() {
             wallet: wallet as any,
             snapshot: snap.data,
             direction: name,
-            marginUi:
-              name === "short"
-                ? marginUi!
-                : Math.max(tokens * 0.7, 1),
+            marginUi,
             leverage: lev,
-            slippagePercent: 12,
+            slippagePercent: 14,
           });
           row.openSigs = opened.sigs;
           row.openSigCount = opened.sigs.length;

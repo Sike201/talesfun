@@ -37,6 +37,7 @@ import {
   sendOmnipairBorrowAgainstProjectTx,
   sendOmnipairLeverageStepTx,
 } from "../src/lib/omnipairLending";
+import { poolMaxLeverage } from "../src/lib/poolMaxLeverage";
 import { upsertCanonicalTrade } from "../src/lib/persistCanonicalTrade";
 
 const ROOT = path.resolve(__dirname, "..");
@@ -47,7 +48,7 @@ const LOG_FILE = path.join(TMP, "multi-stress.log");
 
 const RPC =
   process.env.NEXT_PUBLIC_SOLANA_RPC_URL || "https://api.devnet.solana.com";
-const TRADER_COUNT = Math.max(4, Math.min(40, Number(process.env.TRADER_COUNT || "20")));
+const TRADER_COUNT = Math.max(4, Math.min(50, Number(process.env.TRADER_COUNT || "20")));
 const STRESS_MINUTES = Math.max(5, Number(process.env.STRESS_MINUTES || "90"));
 const CONCURRENCY = Math.max(1, Math.min(12, Number(process.env.CONCURRENCY || "5")));
 const FUND_SOL = Math.max(0.02, Number(process.env.FUND_SOL || "0.045"));
@@ -269,10 +270,11 @@ async function loadPoolTargets(connection: Connection): Promise<PoolTarget[]> {
     }
   }
 
-  // Always include talesfun test if present
-  const talesPath = path.join(TMP, "talesfun-test-mint.json");
-  if (fs.existsSync(talesPath)) {
-    const t = JSON.parse(fs.readFileSync(talesPath, "utf8")) as {
+  // Always include local E2E mints if present (fresh launch preferred)
+  for (const name of ["fresh-launch-mint.json", "talesfun-test-mint.json"] as const) {
+    const p = path.join(TMP, name);
+    if (!fs.existsSync(p)) continue;
+    const t = JSON.parse(fs.readFileSync(p, "utf8")) as {
       mint: string;
       ticker?: string;
       gammPool?: string;
@@ -280,10 +282,15 @@ async function loadPoolTargets(connection: Connection): Promise<PoolTarget[]> {
     if (t.mint && t.gammPool && !targets.some((x) => x.mint === t.mint)) {
       targets.unshift({
         mint: t.mint,
-        symbol: t.ticker || "TALESFUN",
+        symbol: t.ticker || name.replace("-mint.json", "").toUpperCase(),
         gammPool: t.gammPool,
       });
     }
+  }
+  const forceMint = process.env.FORCE_MINT?.trim();
+  if (forceMint) {
+    const hit = targets.find((t) => t.mint === forceMint);
+    if (hit) return [hit];
   }
 
   // Verify pools still look graduated on-chain
@@ -563,7 +570,7 @@ async function doLeverageSmoke(
   stats: Stats
 ) {
   const wallet = walletOf(kp);
-  const snap = await fetchOmnipairPoolSnapshot(
+  let snap = await fetchOmnipairPoolSnapshot(
     connection,
     target.gammPool,
     target.mint,
@@ -572,15 +579,53 @@ async function doLeverageSmoke(
   if (!snap.ok) throw new Error(snap.message);
   const direction = Math.random() < 0.5 ? "short" : "long";
   const mint = new PublicKey(target.mint);
-  const tok = await tokenUiBalance(connection, mint, kp.publicKey);
-  const marginUi =
-    direction === "short"
-      ? 0.012 + Math.random() * 0.01
-      : Math.min(Math.max(tok * 0.05, 200), tok * 0.2);
-  if (direction === "long" && tok < 100) {
-    log("leverage skip — need project tokens for long");
-    return;
+  const reserveSol = Number(snap.data.reserveSolRaw) / 1e9;
+  const lev = Math.min(1.3, poolMaxLeverage(reserveSol));
+
+  let marginUi = 0;
+  if (direction === "long") {
+    // Quote-margin long: SOL in wallet.
+    const sol = (await connection.getBalance(kp.publicKey)) / LAMPORTS_PER_SOL;
+    marginUi = Math.min(0.02, Math.max(0.01, sol * 0.35));
+    if (!(marginUi >= 0.01) || sol < marginUi + 0.015) {
+      log("leverage skip — need SOL for long quote-margin", target.symbol, sol);
+      return;
+    }
+  } else {
+    // Short: TOKEN margin — buy some if bag is empty.
+    let tok = await tokenUiBalance(connection, mint, kp.publicKey);
+    if (tok < 500) {
+      const sol = (await connection.getBalance(kp.publicKey)) / LAMPORTS_PER_SOL;
+      if (sol < 0.025) {
+        log("leverage skip — need SOL to buy short margin", target.symbol);
+        return;
+      }
+      await sendOmnipairSwapTx({
+        connection,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        wallet: wallet as any,
+        snapshot: snap.data,
+        side: "buy",
+        amountUi: Math.min(0.015, sol * 0.3),
+        slippagePercent: 14,
+      });
+      await sleep(600);
+      snap = await fetchOmnipairPoolSnapshot(
+        connection,
+        target.gammPool,
+        target.mint,
+        kp.publicKey
+      );
+      if (!snap.ok) throw new Error(snap.message);
+      tok = await tokenUiBalance(connection, mint, kp.publicKey);
+    }
+    marginUi = Math.max(tok * 0.5, 1);
+    if (!(marginUi > 1)) {
+      log("leverage skip — no token margin for short", target.symbol, tok);
+      return;
+    }
   }
+
   const res = await sendOmnipairLeverageStepTx({
     connection,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -588,11 +633,11 @@ async function doLeverageSmoke(
     snapshot: snap.data,
     direction,
     marginUi,
-    leverage: 2,
-    slippagePercent: 10,
+    leverage: lev,
+    slippagePercent: 14,
   });
   stats.leverageOk += 1;
-  log("LEVERAGE OK", target.symbol, direction, res.sigs?.[0]?.slice(0, 10));
+  log("LEVERAGE OK", target.symbol, direction, lev, res.sigs?.[0]?.slice(0, 10));
 }
 
 async function doBorrowSmoke(

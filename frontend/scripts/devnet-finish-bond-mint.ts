@@ -64,15 +64,11 @@ async function main() {
     process.env.NEXT_PUBLIC_SOLANA_RPC_URL || "https://api.devnet.solana.com",
     "confirmed"
   );
+  const payerPath =
+    process.env.STRESS_PAYER_KEYPAIR ||
+    path.join(process.env.HOME!, ".config/solana/phantom.json");
   const payer = Keypair.fromSecretKey(
-    Uint8Array.from(
-      JSON.parse(
-        fs.readFileSync(
-          path.join(process.env.HOME!, ".config/solana/id.json"),
-          "utf8"
-        )
-      )
-    )
+    Uint8Array.from(JSON.parse(fs.readFileSync(payerPath, "utf8")) as number[])
   );
   const community = Keypair.fromSecretKey(
     Uint8Array.from(

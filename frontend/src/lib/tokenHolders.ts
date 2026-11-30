@@ -11,20 +11,28 @@ export type MintHolder = {
   uiAmount: number;
 };
 
-type CacheEntry = { value: MintHolder[]; expiresAt: number };
+export type MintHoldersResult = {
+  /** Top holders (sorted desc), length ≤ limit. */
+  holders: MintHolder[];
+  /** Full distinct-owner count after excludes (not capped by limit). */
+  totalCount: number;
+};
+
+type CacheEntry = { value: MintHoldersResult; expiresAt: number };
 
 const cache = new Map<string, CacheEntry>();
-const inflight = new Map<string, Promise<MintHolder[]>>();
+const inflight = new Map<string, Promise<MintHoldersResult>>();
 
 /**
  * Distinct wallet owners with positive balance for `mint`, sorted by size desc.
  * Excludes the incinerator sink used for locked LP.
+ * `totalCount` is the uncapped owner count; `holders` is the top `limit` rows.
  */
 export async function fetchSplMintHolders(
   connection: Connection,
   mintStr: string,
   opts?: { decimals?: number; limit?: number; excludeOwners?: string[] }
-): Promise<MintHolder[]> {
+): Promise<MintHoldersResult> {
   const mint = new PublicKey(mintStr);
   const decimals = opts?.decimals ?? 6;
   const limit = opts?.limit ?? 50;
@@ -70,17 +78,19 @@ export async function fetchSplMintHolders(
       amountRaw: amountRaw.toString(),
       uiAmount: Number(amountRaw) / 10 ** decimals,
     }))
-    .sort((a, b) => b.uiAmount - a.uiAmount)
-    .slice(0, limit);
+    .sort((a, b) => b.uiAmount - a.uiAmount);
 
-  return rows;
+  return {
+    holders: rows.slice(0, limit),
+    totalCount: rows.length,
+  };
 }
 
 export async function getCachedSplMintHolders(
   connection: Connection,
   mintStr: string,
   opts?: { decimals?: number; limit?: number; excludeOwners?: string[] }
-): Promise<MintHolder[]> {
+): Promise<MintHoldersResult> {
   const key = `${mintStr}:${opts?.decimals ?? 6}:${opts?.limit ?? 50}:${(opts?.excludeOwners ?? []).join(",")}`;
   const now = Date.now();
   const hit = cache.get(key);

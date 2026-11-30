@@ -141,11 +141,11 @@ export function tradePnlUsd(
   return { entryUsd, markUsd, pnlUsd, pnlPct };
 }
 
-/** Exposure ≈ margin × leverage in USD (entry). */
+/** Exposure ≈ margin × leverage in USD (entry). Long margin=SOL, short margin=TOKEN. */
 export function tradeExposureUsd(pos: OpenLeveragePosition): number {
   if (!(pos.leverage > 0) || !(pos.entrySolUsd > 0)) return 0;
   if (pos.direction === "long") {
-    return pos.marginUi * pos.entrySpotSol * pos.entrySolUsd * pos.leverage;
+    return pos.marginUi * pos.entrySolUsd * pos.leverage;
   }
-  return pos.marginUi * pos.entrySolUsd * pos.leverage;
+  return pos.marginUi * pos.entrySpotSol * pos.entrySolUsd * pos.leverage;
 }

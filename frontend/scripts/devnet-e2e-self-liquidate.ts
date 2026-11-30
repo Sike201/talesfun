@@ -42,13 +42,21 @@ import { poolMaxLeverage, poolSafeCf } from "../src/lib/poolMaxLeverage";
 import { riskFromOnChainPosition } from "../src/lib/positionMetrics";
 
 const ROOT = path.resolve(__dirname, "..");
-const meta = JSON.parse(
-  fs.readFileSync(path.join(ROOT, ".e2e-tmp/talesfun-test-mint.json"), "utf8")
-) as { mint: string; gammPool: string };
+const metaPath = process.env.META_JSON?.trim()
+  ? path.resolve(process.env.META_JSON)
+  : fs.existsSync(path.join(ROOT, ".e2e-tmp/fresh-launch-mint.json"))
+    ? path.join(ROOT, ".e2e-tmp/fresh-launch-mint.json")
+    : path.join(ROOT, ".e2e-tmp/talesfun-test-mint.json");
+const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as {
+  mint: string;
+  gammPool: string;
+};
 const OUT = path.join(ROOT, ".e2e-tmp/self-liquidate-proof.json");
 const RPC =
   process.env.NEXT_PUBLIC_SOLANA_RPC_URL || "https://api.devnet.solana.com";
 const SIDE = (process.env.SIDE || "both").toLowerCase();
+const MINT = process.env.MINT || meta.mint;
+const POOL = process.env.POOL || meta.gammPool;
 
 function walletOf(kp: Keypair) {
   return {
@@ -98,8 +106,8 @@ async function main() {
       ? whale
       : phantom;
 
-  const mint = meta.mint;
-  const pool = meta.gammPool;
+  const mint = MINT;
+  const pool = POOL;
   const mintPk = new PublicKey(mint);
   const pairPk = new PublicKey(pool);
   const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -486,10 +494,27 @@ async function main() {
       await sleep(1200);
     }
 
-    const snap0 = await snapFor(victim.publicKey);
-    const lev = poolMaxLeverage(Number(snap0.reserveSolRaw) / 1e9);
+    // Short uses TOKEN margin — buy project tokens first, then open.
+    let snap0 = await snapFor(victim.publicKey);
     const vBal = (await connection.getBalance(victim.publicKey)) / 1e9;
-    const marginUi = Math.min(0.055, Math.max(0.02, vBal * 0.35));
+    const buySol = Math.min(0.06, Math.max(0.03, vBal * 0.4));
+    await sendOmnipairSwapTx({
+      connection,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      wallet: walletOf(victim) as any,
+      snapshot: snap0,
+      side: "buy",
+      amountUi: buySol,
+      slippagePercent: 20,
+    });
+    await sleep(800);
+    snap0 = await snapFor(victim.publicKey);
+    const lev = poolMaxLeverage(Number(snap0.reserveSolRaw) / 1e9);
+    const ata = getAssociatedTokenAddressSync(mintPk, victim.publicKey, true);
+    const tokBal = await connection.getTokenAccountBalance(ata).catch(() => null);
+    const tokens = Number(tokBal?.value.uiAmountString || "0");
+    const marginUi = Math.max(tokens * 0.75, 1);
+    if (!(marginUi > 1)) throw new Error(`short needs token margin, have ${tokens}`);
     const opened = await sendOmnipairLeverageStepTx({
       connection,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -500,7 +525,7 @@ async function main() {
       leverage: lev,
       slippagePercent: 30,
     });
-    console.log("SHORT opened", { marginUi, lev, sigs: opened.sigs });
+    console.log("SHORT opened", { buySol, tokens, marginUi, lev, sigs: opened.sigs });
 
     await pumpBuys(pumper, 5);
     // Keep price elevated while EMA catches up (directional rises slowly).

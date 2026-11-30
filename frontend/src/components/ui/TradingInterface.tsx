@@ -1116,19 +1116,37 @@ function LeveragePanel({
   const [direction, setDirection] = useState<"long" | "short">(
     initialDirection ?? "long"
   );
-  /** Long: tokens posted from wallet (collateral debit). Short: USD notional. */
-  const [size, setSize] = useState("");
-  /** When true, size field tracks Max as leverage changes. */
+  /**
+   * Margin / deposit input (borrow-style):
+   * Long = SOL you put in; Short = TOKEN you put in.
+   * Position size is derived from margin × leverage.
+   */
+  const [margin, setMargin] = useState("");
+  /** When true, margin field tracks Max as leverage / pool caps change. */
   const maxPinnedRef = useRef(false);
   const [loading, setLoading] = useState(false);
   /** Open = size a new/add trade; Close = market-close the open position. */
   const [orderAction, setOrderAction] = useState<"open" | "close">("open");
+  /** Close receipt (Omnipair-style "You receive"). */
+  const [closeReceipt, setCloseReceipt] = useState<{
+    direction: "long" | "short";
+    leverage: number;
+    sizeLabel: string;
+    receivedUi: number;
+    receivedSymbol: string;
+    realizedUsd: number;
+    markSol: number;
+    signature?: string;
+  } | null>(null);
   /** Last opened long/short — leverage stays fixed; mark moves position value only. */
   const [openPos, setOpenPos] = useState<{
     id: string;
     direction: "long" | "short";
     leverage: number;
+    /** Long: SOL margin. Short: TOKEN margin. */
     marginUi: number;
+    /** Token size at open (for receipt). */
+    sizeTokenUi?: number;
     entrySpotSol: number;
     entrySolUsd: number;
   } | null>(null);
@@ -1146,7 +1164,7 @@ function LeveragePanel({
     clampLeverage(Math.min(2, maxLev), maxLev)
   );
 
-  const sizeNum = parseFloat(size) || 0;
+  const marginNum = parseFloat(margin) || 0;
   const spot =
     omnipairPoolSnapshot?.spotPriceSol && omnipairPoolSnapshot.spotPriceSol > 0
       ? omnipairPoolSnapshot.spotPriceSol
@@ -1155,27 +1173,30 @@ function LeveragePanel({
   const currentPriceUSD = spot * usd;
   const lockedLev = clampLeverage(leverage, maxLev);
   /**
-   * Long: size = tokens deposited as margin. Position ≈ deposit × leverage via borrow+buy.
-   * Short: size = USD notional; margin SOL = notional ÷ leverage.
+   * Borrow-style sizing: user enters deposit (SOL long / TOKEN short).
+   * Size (TOKEN exposure) = margin × lev [/ spot for long].
    */
-  const marginRequiredToken = direction === "long" && sizeNum > 0 ? sizeNum : 0;
-  const notionalToken =
-    direction === "long" && sizeNum > 0 ? sizeNum * lockedLev : 0;
-  const notionalSol =
-    direction === "short" && sizeNum > 0 && usd > 0 ? sizeNum / usd : 0;
-  const marginRequiredSol =
-    notionalSol > 0 && lockedLev > 0 ? notionalSol / lockedLev : 0;
+  const marginRequiredSol = direction === "long" ? Math.max(0, marginNum) : 0;
+  const marginRequiredToken =
+    direction === "short" ? Math.max(0, marginNum) : 0;
   const marginRequired =
-    direction === "long" ? marginRequiredToken : marginRequiredSol;
+    direction === "long" ? marginRequiredSol : marginRequiredToken;
+  const sizeNum =
+    marginRequired > 0 && lockedLev > 0
+      ? direction === "long"
+        ? spot > 0
+          ? (marginRequiredSol * lockedLev) / spot
+          : 0
+        : marginRequiredToken * lockedLev
+      : 0;
+  const notionalToken = sizeNum > 0 ? sizeNum : 0;
   const previewPosValueUsd =
-    direction === "long"
-      ? notionalToken > 0
-        ? notionalToken * currentPriceUSD
-        : 0
-      : sizeNum > 0
-        ? sizeNum
-        : 0;
+    notionalToken > 0 ? notionalToken * currentPriceUSD : 0;
   const hasSize = sizeNum > 0;
+  const marginValueUsd =
+    direction === "long"
+      ? marginRequiredSol * usd
+      : marginRequiredToken * spot * usd;
   const liqPrice =
     direction === "long"
       ? currentPriceUSD * (1 - 1 / Math.max(lockedLev, 1.05) + 0.05)
@@ -1208,17 +1229,19 @@ function LeveragePanel({
   });
   const maxMargin = marginCap.maxMargin;
   /**
-   * Long max = max collateral debit (≤ wallet tokens).
-   * Short max = USD notional from max SOL margin.
+   * maxMargin is debt-asset funding: SOL for long, TOKEN for short.
+   * Size (TOKEN) = margin × leverage [/ spot for long].
    */
   const maxSize =
-    maxMargin > 0
+    maxMargin > 0 && lockedLev > 0
       ? direction === "long"
-        ? maxMargin
-        : maxMargin * usd * lockedLev
+        ? spot > 0
+          ? (maxMargin * lockedLev) / spot
+          : 0
+        : maxMargin * lockedLev
       : 0;
   const isOneX = marginCap.borrowFraction < 1e-8;
-  const marginUnit = direction === "short" ? "SOL" : token.ticker;
+  const marginUnit = direction === "long" ? "SOL" : token.ticker;
   const hasOpen = openPos != null;
 
   const displayTicker = token.ticker;
@@ -1293,12 +1316,21 @@ function LeveragePanel({
           collProject > BigInt(0) &&
           (debtSol > BigInt(0) || debtProject === BigInt(0));
         const hasShort =
-          collSol > BigInt(0) && debtProject > BigInt(0);
+          collSol > BigInt(0) &&
+          (debtProject > BigInt(0) || collProject === BigInt(0));
         if (!hasLongish && !hasShort) return;
         const dec = Math.max(0, omnipairPoolSnapshot.projectTokenDecimals || 6);
+        const collTok = Number(collProject) / 10 ** dec;
+        const collSolUi = Number(collSol) / 1e9;
+        const debtSolUi = Number(debtSol) / 1e9;
+        const debtTok = Number(debtProject) / 10 ** dec;
+        // Equity in the debt/funding asset (Dusk settlement unit).
         const marginUi = hasShort
-          ? Number(collSol) / 1e9
-          : Number(collProject) / 10 ** dec;
+          ? Math.max(0, collSolUi / Math.max(spot, 1e-18) - debtTok)
+          : Math.max(0, collTok * spot - debtSolUi);
+        const sizeTokenUi = hasShort
+          ? Math.max(debtTok, collSolUi / Math.max(spot, 1e-18))
+          : collTok;
         const dir = hasShort ? "short" : "long";
         const row = upsertOpenPosition({
           mint: token.mint,
@@ -1317,6 +1349,7 @@ function LeveragePanel({
           direction: dir,
           leverage: 1,
           marginUi,
+          sizeTokenUi,
           entrySpotSol: spot,
           entrySolUsd: usd,
         });
@@ -1342,17 +1375,17 @@ function LeveragePanel({
     setLeverage(prev => clampLeverage(prev, maxLev));
   }, [maxLev]);
 
-  // When Max is pinned (or size exceeds new Max), keep the field on levered Max size.
+  // When Max is pinned (or margin exceeds new Max), keep the field on pool Max margin.
   useEffect(() => {
-    if (!Number.isFinite(maxSize) || !(maxSize > 0)) return;
-    const n = parseFloat(size);
-    const next = formatLevSizeInput(maxSize);
-    const eps = direction === "long" ? 1e-12 : 1e-9;
-    if (maxPinnedRef.current || (n > 0 && n > maxSize + eps)) {
-      if (size !== next) setSize(next);
+    if (!Number.isFinite(maxMargin) || !(maxMargin > 0)) return;
+    const n = parseFloat(margin);
+    const next = formatLevSizeInput(maxMargin);
+    const eps = 1e-9;
+    if (maxPinnedRef.current || (n > 0 && n > maxMargin + eps)) {
+      if (margin !== next) setMargin(next);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- sync when caps / lev move
-  }, [maxSize, direction, lockedLev, currentPriceUSD, usd]);
+  }, [maxMargin, direction, lockedLev, currentPriceUSD, usd]);
 
   useEffect(() => {
     syncOpenFromStorage();
@@ -1376,26 +1409,36 @@ function LeveragePanel({
   };
 
   const handleOpen = async () => {
-    if (!connected || !size || !omnipairPoolSnapshot) {
+    if (!connected || !margin || !omnipairPoolSnapshot) {
       toast.error("Connect wallet and wait for the Omnipair pool");
       return;
     }
-    if (!(sizeNum > 0) || !(marginRequired > 0)) {
-      toast.error("Enter a position size");
-      return;
-    }
-    if (direction === "long" && sizeNum > walletTokens + 1e-9) {
+    if (!(marginRequired > 0) || !(sizeNum > 0)) {
       toast.error(
-        `Not enough ${displayTicker} (wallet has ${formatNumberCompact(walletTokens)})`
+        direction === "long"
+          ? "Enter how much SOL to deposit"
+          : `Enter how much ${displayTicker} to deposit`
       );
       return;
     }
-    const overEps = direction === "long" ? 1e-9 : 1e-6;
-    if (Number.isFinite(maxSize) && sizeNum > maxSize + overEps) {
+    if (direction === "long" && marginRequiredSol > walletSol + 1e-9) {
+      toast.error(
+        `Not enough SOL (need ${marginRequiredSol.toFixed(4)}, wallet has ${walletSol.toFixed(4)})`
+      );
+      return;
+    }
+    if (direction === "short" && marginRequiredToken > walletTokens + 1e-9) {
+      toast.error(
+        `Not enough ${displayTicker} (need ${formatNumberCompact(marginRequiredToken)}, wallet has ${formatNumberCompact(walletTokens)})`
+      );
+      return;
+    }
+    const overEps = 1e-9;
+    if (Number.isFinite(maxMargin) && marginRequired > maxMargin + overEps) {
       toast.error(
         direction === "long"
-          ? `Max you can post is ${formatNumberCompact(maxSize)} ${displayTicker}`
-          : `Max size for this pool is ${formatUSD(maxSize)}`
+          ? `Max deposit for this pool is ${maxMargin.toFixed(4)} SOL`
+          : `Max deposit for this pool is ${formatNumberCompact(maxMargin)} ${displayTicker}`
       );
       return;
     }
@@ -1407,13 +1450,14 @@ function LeveragePanel({
     setLoading(true);
     try {
       const levUsed = clampLeverage(leverage, maxLev);
-      const margin = direction === "long" ? marginRequiredToken : marginRequiredSol;
+      const marginUi =
+        direction === "long" ? marginRequiredSol : marginRequiredToken;
       const { sigs } = await sendOmnipairLeverageStepTx({
         connection,
         wallet,
         snapshot: omnipairPoolSnapshot,
         direction,
-        marginUi: margin,
+        marginUi,
         leverage: levUsed,
         slippagePercent: 8,
       });
@@ -1424,7 +1468,7 @@ function LeveragePanel({
         kind: "trade",
         direction,
         leverage: levUsed,
-        marginUi: margin,
+        marginUi,
         entrySpotSol: spot,
         entrySolUsd: usd,
         signature: primarySig || "",
@@ -1433,25 +1477,35 @@ function LeveragePanel({
         id: row.id,
         direction,
         leverage: levUsed,
-        marginUi: margin,
+        marginUi,
+        sizeTokenUi: sizeNum,
         entrySpotSol: spot,
         entrySolUsd: usd,
       });
       setOrderAction("close");
-      setSize("");
+      setMargin("");
       maxPinnedRef.current = false;
       toast.success(
         `${direction === "long" ? "Long" : "Short"} ${levUsed.toFixed(1)}x opened`
       );
       if (primarySig) {
         const solRaw =
-          direction === "short"
-            ? BigInt(Math.floor(margin * 1e9)).toString()
-            : BigInt(Math.floor(margin * spot * 1e9)).toString();
-        const tokRaw =
           direction === "long"
-            ? BigInt(Math.floor(margin * 1e6)).toString()
-            : "0";
+            ? BigInt(Math.floor(marginUi * 1e9)).toString()
+            : BigInt(Math.floor(marginUi * spot * 1e9)).toString();
+        const tokRaw =
+          direction === "short"
+            ? BigInt(
+                Math.floor(
+                  marginUi *
+                    10 ** (omnipairPoolSnapshot.projectTokenDecimals || 6)
+                )
+              ).toString()
+            : BigInt(
+                Math.floor(
+                  sizeNum * 10 ** (omnipairPoolSnapshot.projectTokenDecimals || 6)
+                )
+              ).toString();
         void persistLaunchpadTrade({
           mint: token.mint,
           signature: primarySig,
@@ -1494,15 +1548,19 @@ function LeveragePanel({
       return;
     }
     setLoading(true);
+    const closing = openPos;
+    const closingPnl = openPnl;
+    const solBefore = solBalanceLamports / 1e9;
+    const tokBefore = walletTokens;
     try {
       const result = await sendOmnipairClosePositionTx({
         connection,
         wallet,
         snapshot: omnipairPoolSnapshot,
-        direction: openPos.direction,
+        direction: closing.direction,
       });
       if (result.alreadyClosed && result.sigs.length === 0) {
-        dismissOpenPosition(openPos.id);
+        dismissOpenPosition(closing.id);
         setOpenPos(null);
         setOrderAction("open");
         toast("Already closed on-chain");
@@ -1511,20 +1569,64 @@ function LeveragePanel({
       if (result.sigs.length === 0) {
         throw new Error("Close produced no transaction — nothing was signed");
       }
-      dismissOpenPosition(openPos.id);
+      // Prefer live wallet delta for the receipt (matches Phantom); fall back to ix estimate.
+      let solAfter = solBefore;
+      let tokAfter = tokBefore;
+      try {
+        solAfter = (await connection.getBalance(wallet.publicKey)) / 1e9;
+        const { getAssociatedTokenAddressSync } = await import(
+          "@solana/spl-token"
+        );
+        const { PublicKey } = await import("@solana/web3.js");
+        const ata = getAssociatedTokenAddressSync(
+          new PublicKey(token.mint),
+          wallet.publicKey
+        );
+        const bal = await connection.getTokenAccountBalance(ata).catch(() => null);
+        tokAfter = Number(bal?.value.uiAmountString ?? tokBefore);
+      } catch {
+        /* keep before */
+      }
+      const receivedSymbol =
+        result.receivedSymbol === "TOKEN" || closing.direction === "short"
+          ? displayTicker
+          : "SOL";
+      const walletDelta =
+        receivedSymbol === "SOL"
+          ? Math.max(0, solAfter - solBefore)
+          : Math.max(0, tokAfter - tokBefore);
+      const receivedUi =
+        walletDelta > 0
+          ? walletDelta
+          : (result.receivedUi ?? closing.marginUi);
+      setCloseReceipt({
+        direction: closing.direction,
+        leverage: closing.leverage,
+        sizeLabel: formatNumberCompact(
+          closing.sizeTokenUi ??
+            (closing.direction === "long"
+              ? (closing.marginUi * closing.leverage) /
+                Math.max(closing.entrySpotSol, 1e-18)
+              : closing.marginUi * closing.leverage)
+        ),
+        receivedUi,
+        receivedSymbol,
+        realizedUsd: closingPnl,
+        markSol: spot,
+        signature: result.sigs[result.sigs.length - 1],
+      });
+      dismissOpenPosition(closing.id);
       setOpenPos(null);
       setOrderAction("open");
       toast.success(
-        result.sigs.length === 1
-          ? `Closed ${openPos.direction === "long" ? "long" : "short"} (1 signature)`
-          : `Closed ${openPos.direction === "long" ? "long" : "short"} (${result.sigs.length} signatures)`
+        `Closed ${closing.direction === "long" ? "long" : "short"}`
       );
       window.dispatchEvent(
         new CustomEvent("higher:trade-complete", {
           detail: {
             mint: token.mint,
             source: "omnipair-leverage-close",
-            side: openPos.direction,
+            side: closing.direction,
           },
         })
       );
@@ -1541,8 +1643,8 @@ function LeveragePanel({
 
   const availableLabel =
     direction === "long"
-      ? `${walletTokens > 0 ? formatNumberCompact(walletTokens) : "0"} ${displayTicker}`
-      : `${walletSol > 0 ? walletSol.toFixed(3) : "0"} SOL`;
+      ? `${walletSol > 0 ? walletSol.toFixed(4) : "0"} SOL`
+      : `${walletTokens > 0 ? formatNumberCompact(walletTokens) : "0"} ${displayTicker}`;
 
   return (
     <div className="space-y-2.5">
@@ -1555,7 +1657,7 @@ function LeveragePanel({
             return;
           }
           maxPinnedRef.current = false;
-          if (d !== direction) setSize("");
+          if (d !== direction) setMargin("");
           setDirection(d);
         }}
       />
@@ -1610,7 +1712,7 @@ function LeveragePanel({
               <p className="text-[13px] font-semibold tabular-nums text-white/80">
                 {formatNumberCompact(openPos.marginUi)}{" "}
                 <span className="text-[10px] font-medium text-white/40">
-                  {openPos.direction === "short" ? "SOL" : displayTicker}
+                  {openPos.direction === "long" ? "SOL" : displayTicker}
                 </span>
               </p>
             </div>
@@ -1630,31 +1732,122 @@ function LeveragePanel({
         </div>
       ) : null}
 
-      {orderAction === "open" ? (
+      {closeReceipt ? (
+        <div className="rounded-xl border border-white/[0.1] bg-white/[0.04] px-3.5 py-4">
+          <p className="text-[11px] font-medium uppercase tracking-wide text-white/40">
+            Close
+          </p>
+          <p className="mt-1 text-[14px] font-semibold text-white">
+            {closeReceipt.leverage.toFixed(1)}x{" "}
+            {closeReceipt.direction === "long" ? "Long" : "Short"}{" "}
+            {closeReceipt.sizeLabel} {displayTicker}
+          </p>
+          <div className="mt-4">
+            <p className="text-[11px] text-white/40">You receive</p>
+            <p className="mt-0.5 text-[22px] font-semibold tabular-nums tracking-tight text-white">
+              ≈{" "}
+              {closeReceipt.receivedSymbol === "SOL"
+                ? closeReceipt.receivedUi.toFixed(4)
+                : formatNumberCompact(closeReceipt.receivedUi)}{" "}
+              {closeReceipt.receivedSymbol}
+            </p>
+            <p
+              className={cn(
+                "mt-1 text-[13px] font-semibold tabular-nums",
+                closeReceipt.realizedUsd >= 0
+                  ? "text-emerald-400"
+                  : "text-red-400"
+              )}
+            >
+              {closeReceipt.realizedUsd >= 0 ? "+" : ""}
+              {formatUSD(closeReceipt.realizedUsd)} realised
+            </p>
+          </div>
+          <div className="mt-3 space-y-1 border-t border-white/[0.06] pt-3 text-[12px]">
+            <div className="flex justify-between gap-2 text-white/50">
+              <span>At the mark</span>
+              <span className="tabular-nums text-white/80">
+                {closeReceipt.markSol.toPrecision(4)} SOL
+              </span>
+            </div>
+            <div className="flex justify-between gap-2 text-white/50">
+              <span>Minimum received</span>
+              <span className="tabular-nums text-white/80">
+                {closeReceipt.receivedSymbol === "SOL"
+                  ? (closeReceipt.receivedUi * 0.995).toFixed(4)
+                  : formatNumberCompact(closeReceipt.receivedUi * 0.995)}{" "}
+                {closeReceipt.receivedSymbol}
+              </span>
+            </div>
+          </div>
+          {closeReceipt.signature ? (
+            <p className="mt-3 text-[11px] text-emerald-400/90">
+              ✓ Closed at {closeReceipt.markSol.toPrecision(4)} SOL
+            </p>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => setCloseReceipt(null)}
+            className="mt-4 w-full rounded-xl bg-white py-2.5 text-sm font-semibold text-black transition-[filter] hover:brightness-95"
+          >
+            Done
+          </button>
+        </div>
+      ) : orderAction === "open" ? (
         <>
+          {/* Borrow-style: show resulting size, edit the deposit (SOL long / TOKEN short). */}
           <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2">
             <div className="mb-1 flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-white/45">
-                {direction === "long" ? "Deposit" : "Size"}
+                {direction === "long" ? "You long" : "You short"}
                 <FieldHint
                   text={
                     direction === "long"
-                      ? `How many ${displayTicker} to deposit as margin. At >1x, the app borrows SOL and buys more ${displayTicker} so exposure ≈ deposit × leverage.`
-                      : "USD notional size. Margin posted in SOL: notional ÷ leverage."
+                      ? `${displayTicker} exposure from your SOL deposit × leverage. Close returns SOL.`
+                      : `${displayTicker} short size from your ${displayTicker} deposit × leverage. Close returns ${displayTicker}.`
+                  }
+                />
+              </span>
+              <span className="text-[10px] tabular-nums text-white/35">
+                {hasSize
+                  ? `${lockedLev.toFixed(1)}x · ${formatUSD(previewPosValueUsd)}`
+                  : "—"}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <p className="min-w-0 flex-1 text-[22px] font-semibold tabular-nums tracking-tight text-white">
+                {hasSize ? formatNumberCompact(sizeNum) : "0"}
+              </p>
+              <SwapTokenChip symbol={displayTicker} iconUrl={projectIcon} />
+            </div>
+            <p className="mt-1 text-[10px] tabular-nums text-white/35">
+              {hasSize ? `≈ ${formatUSD(previewPosValueUsd)}` : "—"}
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2">
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-white/45">
+                You deposit
+                <FieldHint
+                  text={
+                    direction === "long"
+                      ? "SOL margin from your wallet. Omnipair borrows more SOL and buys token collateral; close returns SOL."
+                      : `${displayTicker} margin from your wallet. Omnipair borrows more tokens and sells into SOL collateral; close returns ${displayTicker}.`
                   }
                 />
               </span>
               <div className="flex items-center gap-2">
                 <span className="text-[10px] tabular-nums text-white/35">
-                  Avail {availableLabel}
+                  Balance {availableLabel}
                 </span>
-                {Number.isFinite(maxSize) && maxSize > 0 ? (
+                {Number.isFinite(maxMargin) && maxMargin > 0 ? (
                   <button
                     type="button"
                     className="text-[10px] font-semibold tabular-nums text-white/50 hover:text-white"
                     onClick={() => {
                       maxPinnedRef.current = true;
-                      setSize(formatLevSizeInput(maxSize));
+                      setMargin(formatLevSizeInput(maxMargin));
                     }}
                   >
                     Max
@@ -1665,47 +1858,37 @@ function LeveragePanel({
             <div className="flex items-center gap-2">
               <input
                 type="number"
-                value={size}
+                value={margin}
                 onChange={e => {
                   maxPinnedRef.current = false;
-                  setSize(e.target.value);
+                  setMargin(e.target.value);
                 }}
                 placeholder="0"
-                className="min-w-0 flex-1 bg-transparent text-[22px] font-semibold tracking-tight text-white placeholder:text-white/20 focus:outline-none"
+                className="min-w-0 flex-1 bg-transparent text-[22px] font-semibold tabular-nums tracking-tight text-white placeholder:text-white/20 focus:outline-none"
               />
               {direction === "long" ? (
-                <SwapTokenChip symbol={displayTicker} iconUrl={projectIcon} />
+                <SwapTokenChip symbol="SOL" iconUrl={SOL_TOKEN_ICON} />
               ) : (
-                <SwapTokenChip symbol="USD" />
+                <SwapTokenChip symbol={displayTicker} iconUrl={projectIcon} />
               )}
             </div>
             <div className="mt-1 flex items-center justify-between gap-2 text-[10px] tabular-nums text-white/35">
               <span className="min-w-0 truncate">
-                {direction === "long"
-                  ? hasSize
-                    ? `Wallet −${formatNumberCompact(sizeNum)} ${displayTicker}`
-                    : "—"
-                  : hasSize
-                    ? formatUSD(sizeNum)
-                    : "—"}
+                {marginRequired > 0
+                  ? `≈ ${formatUSD(marginValueUsd)}`
+                  : "—"}
               </span>
-              <span className="shrink-0 text-right">
-                {direction === "long"
-                  ? hasSize
-                    ? `${lockedLev.toFixed(1)}x · ${formatUSD(previewPosValueUsd)}`
-                    : displayTicker
-                  : `≈ ${notionalSol > 0 ? notionalSol.toFixed(4) : "0"} SOL`}
-              </span>
+              <span className="shrink-0 text-right">{marginUnit}</span>
             </div>
             <div className="mt-1.5 flex gap-1">
               {([25, 50, 75, 100] as const).map(pct => (
                 <button
                   key={pct}
                   type="button"
-                  disabled={!(maxSize > 0)}
+                  disabled={!(maxMargin > 0)}
                   onClick={() => {
                     maxPinnedRef.current = pct === 100;
-                    setSize(formatLevSizeInput((maxSize * pct) / 100));
+                    setMargin(formatLevSizeInput((maxMargin * pct) / 100));
                   }}
                   className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold text-white/40 transition-colors hover:bg-white/[0.06] hover:text-white/75 disabled:pointer-events-none disabled:opacity-40"
                 >
@@ -1723,59 +1906,10 @@ function LeveragePanel({
           />
 
           <div className="space-y-0 px-0.5">
-            {direction === "long" ? (
-              <>
-                <TalesTradeDetailsRow
-                  label={
-                    <LabelWithHint
-                      hint={`${displayTicker} margin deposited from your wallet. At >1x, borrowed SOL buys more ${displayTicker} that is re-posted as collateral.`}
-                    >
-                      You deposit
-                    </LabelWithHint>
-                  }
-                  value={
-                    marginRequired > 0
-                      ? `${formatNumberCompact(marginRequired)} ${displayTicker}`
-                      : "—"
-                  }
-                />
-                <TalesTradeDetailsRow
-                  label={
-                    <LabelWithHint hint="Deposit × leverage — notional long exposure.">
-                      Position size
-                    </LabelWithHint>
-                  }
-                  value={
-                    hasSize
-                      ? `${formatNumberCompact(notionalToken)} ${displayTicker}`
-                      : "—"
-                  }
-                />
-                <TalesTradeDetailsRow
-                  label="Position value"
-                  value={hasSize ? formatUSD(previewPosValueUsd) : "—"}
-                />
-              </>
-            ) : (
-              <>
-                <TalesTradeDetailsRow
-                  label={
-                    <LabelWithHint hint="SOL locked as collateral. Posted = USD notional ÷ leverage.">
-                      Margin required
-                    </LabelWithHint>
-                  }
-                  value={
-                    marginRequired > 0
-                      ? `${formatNumberCompact(marginRequired)} ${marginUnit}`
-                      : "—"
-                  }
-                />
-                <TalesTradeDetailsRow
-                  label="Position value"
-                  value={hasSize ? formatUSD(previewPosValueUsd) : "—"}
-                />
-              </>
-            )}
+            <TalesTradeDetailsRow
+              label="Position value"
+              value={hasSize ? formatUSD(previewPosValueUsd) : "—"}
+            />
             <TalesTradeDetailsRow
               label={
                 <LabelWithHint hint="Estimated mark price where this position can be liquidated. Moves with pool liquidity and your LTV.">
@@ -1802,11 +1936,9 @@ function LeveragePanel({
             Market close {openPos?.direction === "long" ? "long" : "short"}
           </p>
           <p className="mt-1.5 text-[11px] leading-relaxed text-white/40">
-            Repays debt
-            {openPos?.direction === "short"
-              ? ", covers the short if needed,"
-              : ""}{" "}
-            and returns remaining collateral in one flow.
+            {openPos?.direction === "long"
+              ? "Sells token collateral, repays SOL debt, and returns leftover SOL to your wallet."
+              : `Buys back the short, repays ${displayTicker} debt, and returns leftover ${displayTicker}.`}
           </p>
           {openPos ? (
             <p
@@ -1829,7 +1961,7 @@ function LeveragePanel({
       ) : null}
 
       {connected ? (
-        orderAction === "close" && hasOpen ? (
+        closeReceipt ? null : orderAction === "close" && hasOpen ? (
           <button
             type="button"
             onClick={() => void handleClose()}
@@ -1844,7 +1976,9 @@ function LeveragePanel({
           <button
             type="button"
             onClick={() => void handleOpen()}
-            disabled={loading || !size || !omnipairPoolSnapshot}
+            disabled={
+              loading || !(marginRequired > 0) || !omnipairPoolSnapshot
+            }
             className={cn(
               "w-full rounded-xl py-3 text-sm font-semibold transition-[filter] disabled:cursor-not-allowed disabled:opacity-45",
               direction === "long"
@@ -1854,7 +1988,11 @@ function LeveragePanel({
           >
             {loading
               ? "Opening…"
-              : `Open ${lockedLev.toFixed(1)}x ${direction === "long" ? "Long" : "Short"}`}
+              : marginRequired > 0
+                ? direction === "long"
+                  ? `Long ${lockedLev.toFixed(1)}x · ${marginRequiredSol.toFixed(4)} SOL`
+                  : `Short ${lockedLev.toFixed(1)}x · ${formatNumberCompact(marginRequiredToken)} ${displayTicker}`
+                : `Open ${lockedLev.toFixed(1)}x ${direction === "long" ? "Long" : "Short"}`}
           </button>
         )
       ) : (

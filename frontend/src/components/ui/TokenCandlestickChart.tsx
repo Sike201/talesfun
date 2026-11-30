@@ -70,7 +70,7 @@ export default function TokenCandlestickChart({
   solUsd?: number | null;
   /** Live curve / Omnipair mid (SOL per token) — pins chart tip + headline to current spot. */
   livePriceSol?: number | null;
-  /** Current circulating / mint supply (UI units) for market-cap mode. */
+  /** Launch supply (UI units) for market-cap mode — pass 1B FDV, not post-burn mint. */
   totalSupply?: number | null;
   liveMarketCapUsd?: number | null;
 }) {

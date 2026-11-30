@@ -4,6 +4,7 @@ import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import idl from "./idl/higher_launchpad.json";
 import { type Token, GRADUATION_SOL } from "@/types";
 import { OMNIPAIR_PROGRAM_ID_STR } from "./omnipairProgram";
+import { launchpadMarketCapUsd } from "./marketStats";
 
 export const PROGRAM_ID = new PublicKey(
   process.env.NEXT_PUBLIC_PROGRAM_ID ||
@@ -163,7 +164,11 @@ export function tokenStateToToken(
     tokensSold: state.tokensSold.toNumber() / 1e6,
     totalSupply: state.totalSupply.toNumber() / 1e6,
     currentPrice,
-    marketCap: currentPrice * (state.totalSupply.toNumber() / 1e6) * usdMult,
+    // FDV: spot × 1B launch supply — continuous across graduation burns.
+    marketCap: launchpadMarketCapUsd({
+      spotSol: currentPrice,
+      solUsd: usdMult,
+    }),
     launchPrice: 30_000_000_000 / (1_073_000_191_000_000 * 1000),
     funders: 0,
     chainRealSolReserveSol: realSol / 1e9,
@@ -241,7 +246,10 @@ export async function fetchMintRecordsNeedingOmnipairBootstrap(
   return out;
 }
 
-/** Recompute USD market cap from on-chain price × supply × SOL/USD (or fallback). */
+/**
+ * Recompute USD market cap as continuous FDV: spot × 1B launch supply × SOL/USD.
+ * Post-burn mint supply must not drive this — holders' USD value tracks spot only.
+ */
 export function applyTokenMarketCapUsd(
   token: Token,
   solUsd: number | null | undefined
@@ -252,7 +260,11 @@ export function applyTokenMarketCapUsd(
       : FALLBACK_SOL_USD;
   return {
     ...token,
-    marketCap: token.currentPrice * token.totalSupply * usdMult,
+    marketCap: launchpadMarketCapUsd({
+      spotSol: token.currentPrice,
+      solUsd: usdMult,
+      totalSupply: token.totalSupply,
+    }),
   };
 }
 

@@ -589,21 +589,23 @@ async function main() {
     if (snap.ok) {
       const spot = snap.data.spotPriceSol;
       const reserveSol = Number(snap.data.reserveSolRaw) / 1e9;
+      // Headline mcap = spot × 1B launch supply (continuous across burn).
+      // Mint supply still drops on burn; that must not drive the displayed mcap.
       const mcap = marketCapUsdFromSpot({
-        spotSol: spot,
-        totalSupply: supplyUi,
-        solUsd,
-      });
-      const liq = graduatedLiquidityUsd({ reserveSol, solUsd });
-      const mcapIf1b = marketCapUsdFromSpot({
         spotSol: spot,
         totalSupply: 1_000_000_000,
         solUsd,
       });
+      const liq = graduatedLiquidityUsd({ reserveSol, solUsd });
+      const circulatingMcap = marketCapUsdFromSpot({
+        spotSol: spot,
+        totalSupply: supplyUi,
+        solUsd,
+      });
       checks.push({
-        id: "grad-mcap-uses-post-burn-supply",
-        ok: supplyUi < 900_000_000 && mcap > 0 && mcap < mcapIf1b,
-        detail: `supplyUi=${supplyUi.toFixed(0)} mcap=$${mcap.toFixed(2)} liq=$${liq.toFixed(2)} mcapIf1B=$${mcapIf1b.toFixed(2)} liqGtMcap=${liq > mcap}`,
+        id: "grad-mcap-uses-launch-supply-fdv",
+        ok: supplyUi < 900_000_000 && mcap > 0 && circulatingMcap < mcap,
+        detail: `mintSupplyUi=${supplyUi.toFixed(0)} fdvMcap=$${mcap.toFixed(2)} circulatingMcap=$${circulatingMcap.toFixed(2)} liq=$${liq.toFixed(2)}`,
       });
 
       // Swap buy
@@ -839,8 +841,8 @@ async function main() {
     pregrad: pre,
     grad,
     methodology: [
-      "1. Market cap = spot × live SPL mint supply (post-burn) × SOL/USD",
-      "2. Graduated liquidity ≈ 2 × SOL reserve × SOL/USD (can exceed mcap after burns)",
+      "1. Market cap (headline FDV) = spot × 1B launch supply × SOL/USD (continuous across burn)",
+      "2. Graduated liquidity ≈ 2 × SOL reserve × SOL/USD",
       "3. Bonding liquidity ≈ 2 × solRaised × SOL/USD",
       "4. Volume from trades table (buy/sell) last 24h",
       "5. Holders = SPL token accounts (pool vaults excluded in tab)",

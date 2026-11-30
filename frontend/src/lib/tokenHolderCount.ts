@@ -11,19 +11,20 @@ const inflight = new Map<string, Promise<number>>();
 
 /**
  * Count distinct wallet owners with positive balance, excluding pool / burn sinks.
- * Same source as the Holders list so the badge and table never disagree.
+ * Uses the same scan as the Holders list so the badge and table never disagree.
  */
 export async function fetchSplMintHolderCount(
   connection: Connection,
   mintStr: string,
   opts?: { excludeOwners?: string[] }
 ): Promise<number> {
-  const holders = await fetchSplMintHolders(connection, mintStr, {
+  const { totalCount } = await fetchSplMintHolders(connection, mintStr, {
     decimals: 6,
-    limit: 500,
+    // Limit only caps returned rows; totalCount is always the full set.
+    limit: 1,
     excludeOwners: opts?.excludeOwners,
   });
-  return holders.length;
+  return totalCount;
 }
 
 export async function getCachedSplMintHolderCount(

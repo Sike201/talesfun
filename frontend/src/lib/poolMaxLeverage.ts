@@ -82,55 +82,56 @@ export function poolMaxMarginUi(input: PoolMarginCapsInput): {
   const isOneX = borrowFraction < 1e-8;
 
   if (direction === "long") {
-    const walletCap = walletTokens > 0 ? walletTokens * 0.98 : 0;
-    const impactCap =
-      reserveProjectUi > 0 ? reserveProjectUi * IMPACT_COLLATERAL_FRAC : walletCap;
+    // Dusk long: margin in quote (SOL). Cap vs wallet SOL + SOL borrow cash + impact on token buy.
+    const walletCap = Math.max(0, walletSol - 0.05);
+    const impactSol =
+      reserveSol > 0 ? reserveSol * IMPACT_COLLATERAL_FRAC : walletCap;
     if (isOneX) {
-      // Collateral-only: still pool-capped (docs — large collateral vs reserve = bad impact).
-      const maxMargin = Math.min(walletCap, impactCap);
+      const maxMargin = Math.min(walletCap, impactSol);
       return {
         maxMargin,
         safeCf,
         borrowFraction,
-        reason: "1.0x collateral only · capped vs token reserve (impact CF)",
+        reason: "1.0x SOL margin · capped vs SOL reserve (impact CF)",
       };
     }
     const bf = Math.min(borrowFraction, safeCf);
     const maxBorrowSol = Math.max(0, reserveSol * BORROW_CASH_FRAC);
-    const fromBorrow =
-      spotSol > 0 && bf > 0 ? maxBorrowSol / (spotSol * bf * 0.9) : 0;
-    const maxMargin = Math.min(walletCap, impactCap, fromBorrow);
+    const fromBorrow = bf > 0 ? maxBorrowSol / (bf * 0.9) : 0;
+    const maxMargin = Math.min(walletCap, impactSol, fromBorrow);
     return {
       maxMargin,
       safeCf,
       borrowFraction,
-      reason: "min(wallet, reserve impact, SOL borrow liquidity)",
+      reason: "min(wallet SOL, reserve impact, SOL borrow liquidity)",
     };
   }
 
-  // Short: collateral SOL, borrow project tokens from cash reserve, sell into pool.
-  const walletCap = Math.max(0, walletSol - 0.02);
-  const impactCap = reserveSol > 0 ? reserveSol * IMPACT_COLLATERAL_FRAC : walletCap;
+  // Dusk short: margin in base (project token). Borrow more tokens, sell into SOL collateral.
+  const walletCap = walletTokens > 0 ? walletTokens * 0.98 : 0;
+  const impactTok =
+    reserveProjectUi > 0
+      ? reserveProjectUi * IMPACT_COLLATERAL_FRAC
+      : walletCap;
   const shortCf = Math.min(safeCf, 0.14);
   if (isOneX) {
-    const maxMargin = Math.min(walletCap, impactCap);
+    const maxMargin = Math.min(walletCap, impactTok);
     return {
       maxMargin,
       safeCf,
       borrowFraction,
-      reason: "1.0x collateral only · capped vs SOL reserve (no short borrow yet)",
+      reason: "1.0x token margin · capped vs token reserve (impact CF)",
     };
   }
   const bf = Math.min(borrowFraction, shortCf);
   const maxBorrowTokens =
     reserveProjectUi > 0 ? reserveProjectUi * BORROW_CASH_FRAC : 0;
-  const fromBorrow =
-    spotSol > 0 && bf > 0 ? (maxBorrowTokens * spotSol) / (bf * 0.85) : 0;
-  const maxMargin = Math.min(walletCap, impactCap, fromBorrow);
+  const fromBorrow = bf > 0 ? maxBorrowTokens / (bf * 0.85) : 0;
+  const maxMargin = Math.min(walletCap, impactTok, fromBorrow);
   return {
     maxMargin,
     safeCf,
     borrowFraction,
-    reason: "min(wallet, SOL reserve impact, project-token borrow liquidity)",
+    reason: "min(wallet tokens, reserve impact, token borrow liquidity)",
   };
 }

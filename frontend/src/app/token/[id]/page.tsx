@@ -40,7 +40,7 @@ import TokenCandlestickChart from "@/components/ui/TokenCandlestickChart";
 import TradingInterface from "@/components/ui/TradingInterface";
 import TokenGraduatedFeed from "@/components/token/TokenGraduatedFeed";
 import TokenGraduatedInfo from "@/components/token/TokenGraduatedInfo";
-import { FIXED_SUPPLY, Token, Trade } from "@/types";
+import { Token, Trade } from "@/types";
 import { Copy, CheckCircle2 } from "lucide-react";
 import toast from "react-hot-toast";
 import { logTokenStateChainVsSupabase } from "@/lib/debugChainVsSupabase";
@@ -49,10 +49,10 @@ import {
   bondingLiquidityUsd,
   graduatedLiquidityUsd,
   isThinLiquidity,
-  marketCapUsdFromSpot,
+  launchpadMarketCapUsd,
+  launchpadMcapSupplyUi,
 } from "@/lib/marketStats";
 import { readLocalTradeHistory } from "@/lib/recentActivityLocal";
-import { getTokenSupplyCached } from "@/lib/rpcClientCache";
 
 /** Row shape from Supabase / GET /api/tokens/[mint]/trades */
 type TradeHistoryRow = {
@@ -216,10 +216,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
   const [trades, setTrades] = useState<Trade[]>([]);
   /** True until first trades API response lands (avoids false "no activity" while volume was slow). */
   const [tradesLoading, setTradesLoading] = useState(true);
-  /** Live SPL mint supply (UI units) after graduation burns — preferred over token_state.total_supply. */
-  const [mintSupplyUi, setMintSupplyUi] = useState<number | null>(null);
-  const mintSupplyUiRef = useRef<number | null>(null);
-  mintSupplyUiRef.current = mintSupplyUi;
   /** Summed lamports in last 24h for this mint (from Supabase). */
   const [volume24hLamportsStr, setVolume24hLamportsStr] = useState("0");
   const [postTradeSyncing, setPostTradeSyncing] = useState(false);
@@ -268,11 +264,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
 
     async function load() {
       setMetadataPending(false);
-      setMintSupplyUi(null);
       if (isDemoMarketMint(id) || id === DEMO_TOKEN.id) {
         if (!cancelled) {
           setToken(DEMO_TOKEN);
-          setMintSupplyUi(DEMO_TOKEN.totalSupply);
           setMetadataPending(false);
           setTrades([]);
           setTradesLoading(false);
@@ -401,7 +395,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
           return volRes;
         });
 
-        const [sbRes, , , solUsdJson, mintSupplyRes] = await Promise.all([
+        const [sbRes, , , solUsdJson] = await Promise.all([
           timed(
             "supabase_token_row",
             fetch(`/api/tokens/${encodeURIComponent(canonicalMint)}`).then(
@@ -423,12 +417,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
           tradesPromise,
           volPromise,
           timed("sol_usd", fetch("/api/sol-usd").then(r => r.json())),
-          timed(
-            "mint_supply",
-            getTokenSupplyCached(connection, new PublicKey(canonicalMint)).catch(
-              () => null
-            )
-          ),
         ]);
 
         if (cancelled) return;
@@ -442,21 +430,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         }
 
         let next = tokenStateToToken(stateRes, canonicalMint, { solUsd: su });
-        const supplyUi =
-          mintSupplyRes &&
-          typeof mintSupplyRes.value?.uiAmount === "number" &&
-          mintSupplyRes.value.uiAmount > 0
-            ? mintSupplyRes.value.uiAmount
-            : mintSupplyRes?.value?.amount && mintSupplyRes.value.decimals != null
-              ? Number(mintSupplyRes.value.amount) /
-                10 ** mintSupplyRes.value.decimals
-              : null;
-        if (supplyUi != null && Number.isFinite(supplyUi) && supplyUi > 0) {
-          next = { ...next, totalSupply: supplyUi };
-          if (!cancelled) setMintSupplyUi(supplyUi);
-        } else if (!cancelled) {
-          setMintSupplyUi(null);
-        }
         const sbRow =
           sbRes &&
           typeof sbRes === "object" &&
@@ -523,41 +496,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
       cancelled = true;
     };
   }, [id, connection]);
-
-  // Always refresh SPL mint supply — token_state.total_supply is NOT updated on burn.
-  useEffect(() => {
-    if (!validMintPk || isDemoMarketMint(id)) return;
-    let cancelled = false;
-
-    async function refreshMintSupply() {
-      try {
-        const supply = await getTokenSupplyCached(connection, validMintPk!);
-        const ui =
-          supply.value.uiAmount != null && supply.value.uiAmount > 0
-            ? supply.value.uiAmount
-            : Number(supply.value.amount) / 10 ** supply.value.decimals;
-        if (cancelled || !(Number.isFinite(ui) && ui > 0)) return;
-        setMintSupplyUi(prev => (prev != null && Math.abs(prev - ui) < 1e-6 ? prev : ui));
-        setToken(prev => {
-          if (!prev || prev.mint !== validMintPk!.toBase58()) return prev;
-          if (prev.totalSupply === ui) return prev;
-          return applyTokenMarketCapUsd(
-            { ...prev, totalSupply: ui },
-            solUsdRef.current
-          );
-        });
-      } catch {
-        /* keep prior */
-      }
-    }
-
-    void refreshMintSupply();
-    const t = setInterval(refreshMintSupply, 20_000);
-    return () => {
-      cancelled = true;
-      clearInterval(t);
-    };
-  }, [id, connection, validMintPk]);
 
   useEffect(() => {
     if (!token?.mint) return;
@@ -681,27 +619,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             if (cancelled) return;
             const su = solUsdRef.current;
             let next = tokenStateToToken(stateRes, canonicalMint, { solUsd: su });
-            const liveSupply = mintSupplyUiRef.current;
-            if (liveSupply != null && liveSupply > 0) {
-              next = { ...next, totalSupply: liveSupply };
-            } else {
-              try {
-                const supply = await getTokenSupplyCached(
-                  connection,
-                  new PublicKey(canonicalMint)
-                );
-                const ui =
-                  supply.value.uiAmount != null && supply.value.uiAmount > 0
-                    ? supply.value.uiAmount
-                    : Number(supply.value.amount) / 10 ** supply.value.decimals;
-                if (Number.isFinite(ui) && ui > 0) {
-                  next = { ...next, totalSupply: ui };
-                  if (!cancelled) setMintSupplyUi(ui);
-                }
-              } catch {
-                /* keep token_state supply */
-              }
-            }
             const sbRow =
               sbRes &&
               typeof sbRes === "object" &&
@@ -796,25 +713,15 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     ? omnipairSnapshot!.spotPriceSol
     : token.currentPrice;
   const priceUSD = solUsd != null ? displayPriceSol * solUsd : null;
-  // Pump.fun-style: mcap = spot × **SPL mint supply** (post-burn) × SOL/USD.
-  // token_state.total_supply stays at FIXED_SUPPLY (1B) after graduation burns —
-  // never use that for graduated mcap or the ratio looks ~30× too high.
-  const stateSupplyLooksStale =
-    graduated &&
-    Number.isFinite(token.totalSupply) &&
-    token.totalSupply >= FIXED_SUPPLY * 0.99;
-  const displaySupplyUi =
-    mintSupplyUi != null && mintSupplyUi > 0
-      ? mintSupplyUi
-      : stateSupplyLooksStale
-        ? 0
-        : token.totalSupply;
+  // Continuous FDV: spot × 1B launch supply. Burn only removes unsold vault
+  // inventory — holder balances and USD value track spot, so mcap must too.
+  const displaySupplyUi = launchpadMcapSupplyUi(token.totalSupply);
   const displayMarketCapUsd =
-    solUsd != null && displayPriceSol > 0 && displaySupplyUi > 0
-      ? marketCapUsdFromSpot({
+    solUsd != null && displayPriceSol > 0
+      ? launchpadMarketCapUsd({
           spotSol: displayPriceSol,
-          totalSupply: displaySupplyUi,
           solUsd,
+          totalSupply: displaySupplyUi,
         })
       : 0;
   const poolReserveSolUi =
@@ -1119,24 +1026,11 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                       const program = getReadOnlyProgram(connection);
                       const mintPk = new PublicKey(token.mint);
                       const [pda] = getTokenStatePDA(mintPk);
-                      const [stateRes, supplyRes] = await Promise.all([
-                        (program.account as any).tokenState.fetch(pda),
-                        getTokenSupplyCached(connection, mintPk).catch(() => null),
-                      ]);
+                      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                      const stateRes = await (program.account as any).tokenState.fetch(pda);
                       const su =
                         typeof solUsd === "number" && solUsd > 0 ? solUsd : undefined;
-                      let next = tokenStateToToken(stateRes, token.mint, { solUsd: su });
-                      const ui =
-                        supplyRes?.value?.uiAmount != null && supplyRes.value.uiAmount > 0
-                          ? supplyRes.value.uiAmount
-                          : supplyRes?.value?.amount != null
-                            ? Number(supplyRes.value.amount) /
-                              10 ** supplyRes.value.decimals
-                            : null;
-                      if (ui != null && Number.isFinite(ui) && ui > 0) {
-                        next = { ...next, totalSupply: ui };
-                        setMintSupplyUi(ui);
-                      }
+                      const next = tokenStateToToken(stateRes, token.mint, { solUsd: su });
                       setToken(applyTokenMarketCapUsd(next, solUsd));
                       void requestTokenPhaseSync(token.mint);
                       requestTokenGraduationSync(token.mint, {
@@ -1207,9 +1101,12 @@ function BondingPhasePage({
     solUsd != null &&
     solUsd > 0 &&
     Number.isFinite(token.currentPrice) &&
-    token.currentPrice > 0 &&
-    Number.isFinite(token.totalSupply)
-      ? token.currentPrice * token.totalSupply * solUsd
+    token.currentPrice > 0
+      ? launchpadMarketCapUsd({
+          spotSol: token.currentPrice,
+          solUsd,
+          totalSupply: launchpadMcapSupplyUi(token.totalSupply),
+        })
       : token.marketCap;
   const priceUSD =
     solUsd != null && token.currentPrice > 0

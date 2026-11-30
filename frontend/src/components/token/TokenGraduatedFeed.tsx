@@ -77,14 +77,16 @@ export default function TokenGraduatedFeed({
     token.gammPool ? [token.gammPool] : []
   );
 
+  // Prefer uncapped counts (list totalCount or header hook) — never the
+  // truncated table length, which used to show "40" while the strip showed more.
   const displayCount =
     listCount > 0
       ? listCount
-      : holdersListLoading
+      : holderCount != null && holderCount > 0
         ? holderCount
-        : listCount === 0 && !holdersListLoading
-          ? 0
-          : holderCount;
+        : holdersListLoading
+          ? holderCount
+          : 0;
 
   const spotSol =
     omnipairPoolSnapshot?.spotPriceSol && omnipairPoolSnapshot.spotPriceSol > 0

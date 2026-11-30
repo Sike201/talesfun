@@ -1,10 +1,10 @@
 /**
- * Long = deposit tokens. Phantom debit must equal deposit (no buyback).
+ * Long = SOL (quote) margin. Phantom SOL debit ≈ margin; tokens are collateral only.
  *   npx tsx scripts/devnet-check-long-debit-unit.ts
  */
 import assert from "node:assert/strict";
 import { PublicKey } from "@solana/web3.js";
-import { estimateLongOpenTokenFlows } from "../src/lib/leverageSizePreview";
+import { estimateLongOpenFlows } from "../src/lib/leverageSizePreview";
 import type { OmnipairPoolSnapshot } from "../src/lib/omnipairPoolState";
 
 const snapshot = {
@@ -16,27 +16,29 @@ const snapshot = {
   reserveProjectRaw: "800000000000000",
 } as unknown as OmnipairPoolSnapshot;
 
-const collateralUi = 21_077_561;
+const marginSol = 0.2;
 const lev = 1.8;
-const flows = estimateLongOpenTokenFlows({
+const flows = estimateLongOpenFlows({
   snapshot,
-  collateralUi,
+  marginSol,
   leverage: lev,
 });
 
-assert.equal(flows.collateralUi, collateralUi);
-assert.equal(flows.buybackUi, 0);
-assert.equal(flows.netWalletDebitUi, collateralUi);
-assert.ok(Math.abs(flows.positionUi - collateralUi * lev) < 1e-6);
+assert.equal(flows.marginSol, marginSol);
+assert.equal(flows.netWalletDebitSol, marginSol);
+assert.ok(flows.borrowSol > 0);
+assert.ok(flows.spendSol > marginSol);
+assert.ok(flows.positionTokenUi > 0);
 
 console.log(
   JSON.stringify(
     {
       ok: true,
-      deposit: flows.collateralUi,
-      phantomDebit: flows.netWalletDebitUi,
-      position: flows.positionUi,
-      match: flows.netWalletDebitUi === flows.collateralUi,
+      depositSol: flows.marginSol,
+      phantomSolDebit: flows.netWalletDebitSol,
+      borrowSol: flows.borrowSol,
+      positionTokens: flows.positionTokenUi,
+      match: flows.netWalletDebitSol === flows.marginSol,
     },
     null,
     2

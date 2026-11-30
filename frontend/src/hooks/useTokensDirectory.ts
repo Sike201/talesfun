@@ -14,7 +14,7 @@ import {
 import { setExploreListCache, takeExploreListCacheIfFresh } from "@/lib/exploreListCache";
 import { readLocalTradeActivity } from "@/lib/recentActivityLocal";
 import { isDemoMarketMint } from "@/lib/demoMarket";
-import { GRADUATION_SOL, type Token } from "@/types";
+import { FIXED_SUPPLY, GRADUATION_SOL, type Token } from "@/types";
 
 export type DirectoryTab =
   | "trending"
@@ -55,18 +55,21 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
         : Number.isFinite(solRaisedLamports)
           ? solRaisedLamports
           : 0;
-    const totalSupplyRaw = Number(r.total_supply ?? 0);
-    const totalSupply =
-      Number.isFinite(totalSupplyRaw) && totalSupplyRaw > 1e9
-        ? totalSupplyRaw / 1e6
-        : Number.isFinite(totalSupplyRaw) && totalSupplyRaw > 0
-          ? totalSupplyRaw
-          : 1_000_000_000;
     const phaseRaw = typeof r.phase === "string" ? r.phase : "bonding";
     const phase =
       phaseRaw === "graduated" || phaseRaw === "ready_to_graduate"
         ? phaseRaw
         : "bonding";
+    // Headline mcap uses launch supply (1B) so it stays continuous across burns.
+    const totalSupplyRaw = Number(r.total_supply ?? 0);
+    const totalSupply =
+      Number.isFinite(totalSupplyRaw) && totalSupplyRaw >= FIXED_SUPPLY * 1e6 * 0.99
+        ? totalSupplyRaw / 1e6
+        : Number.isFinite(totalSupplyRaw) &&
+            totalSupplyRaw >= FIXED_SUPPLY * 0.99 &&
+            totalSupplyRaw < 1e12
+          ? totalSupplyRaw
+          : FIXED_SUPPLY;
     const currentPrice =
       typeof r.current_price === "number" && Number.isFinite(r.current_price)
         ? r.current_price
@@ -201,8 +204,13 @@ export function useTokensDirectory() {
         const byMint = supabaseTokensByMint(sbRows);
         const merged = (chainList.length ? chainList : quick)
           .filter(t => !isDemoMarketMint(t.mint))
-          .map(t => mergeTokenMetadataFromSupabaseRow(t, byMint.get(t.mint)))
-          .map(t => applyTokenMarketCapUsd(t, su));
+          .map(t => {
+            const row = byMint.get(t.mint) as
+              | (Record<string, unknown> & { mint?: string })
+              | undefined;
+            const withMeta = mergeTokenMetadataFromSupabaseRow(t, row);
+            return applyTokenMarketCapUsd(withMeta, su);
+          });
         setTokens(merged);
         setExploreListCache({
           tokens: merged,
