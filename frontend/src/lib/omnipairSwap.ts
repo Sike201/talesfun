@@ -458,6 +458,11 @@ export type SendOmnipairSwapTxParams = {
    * Skip wrapping more native SOL so Phantom does not show a second WSOL leg.
    */
   skipNativeWrap?: boolean;
+  /**
+   * Leave WSOL in the ATA (skip CloseAccount). Needed when a same-tx
+   * AddCollateral will spend that WSOL as SOL collateral.
+   */
+  keepWsolAta?: boolean;
 };
 
 export type BuildOmnipairSwapIxsResult = {
@@ -491,6 +496,7 @@ export async function buildOmnipairSwapIxs(
     amountUi,
     slippagePercent,
     skipNativeWrap = false,
+    keepWsolAta = false,
   } = params;
   const owner = wallet.publicKey;
   if (!owner) throw new Error("Wallet not connected");
@@ -836,9 +842,8 @@ export async function buildOmnipairSwapIxs(
     }
   }
 
-  // Always unwrap leftover WSOL → native SOL so the user never holds wrapped SOL.
-  // (Native mint CloseAccount returns remaining lamports even when amount > 0.)
-  if (!tempWsolKp) {
+  // Unwrap leftover WSOL → native SOL unless a later same-tx ix will spend it.
+  if (!keepWsolAta && !tempWsolKp) {
     ixs.push(
       createCloseAccountInstruction(
         userWsolAccount,
@@ -851,7 +856,7 @@ export async function buildOmnipairSwapIxs(
   }
 
   // Ephemeral WSOL → unwrap native SOL back to the wallet after the swap.
-  if (tempWsolKp) {
+  if (!keepWsolAta && tempWsolKp) {
     ixs.push(
       createCloseAccountInstruction(
         tempWsolKp.publicKey,
