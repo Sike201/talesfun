@@ -502,14 +502,13 @@ export async function sendOmnipairLeverageStepTx(params: {
 
   if (direction === "long") {
     const dec = snapshot.projectTokenDecimals;
-    let collRaw = BigInt(Math.floor(marginUi * 10 ** dec));
-    const collValueSol = marginUi * spot;
-    // Conservative start — no mid-tx backoff when bundling.
-    let borrowSol =
-      collValueSol * Math.min(borrowFraction, safeCf) * 0.75;
+    // `marginUi` is the wallet debit this tx (tokens posted now) — must match Phantom.
+    const addRaw = BigInt(Math.floor(marginUi * 10 ** dec));
+    if (addRaw <= BigInt(0) && lev > 1.05) {
+      throw new Error("Collateral amount too small");
+    }
     let lastErr: unknown;
     for (let attempt = 0; attempt < 6; attempt++) {
-      // Skip re-adding collateral if a prior attempt already posted it.
       const mid = await fetchOmnipairUserPosition({
         connection,
         wallet,
@@ -520,8 +519,11 @@ export async function sendOmnipairLeverageStepTx(params: {
           ? mid.collateral0
           : mid.collateral1
         : BigInt(0);
-      const addRaw =
-        haveColl >= collRaw ? BigInt(0) : collRaw - haveColl;
+      // Borrow power uses total collateral after this debit.
+      const totalCollUi = Number(haveColl + addRaw) / 10 ** dec;
+      const collValueSol = totalCollUi * spot;
+      let borrowSol =
+        collValueSol * Math.min(borrowFraction, safeCf) * 0.75 * Math.pow(0.5, attempt);
 
       if (!(borrowSol > 0.000_001) && lev <= 1.05) {
         if (addRaw <= BigInt(0)) return { sigs: [] };
@@ -588,9 +590,8 @@ export async function sendOmnipairLeverageStepTx(params: {
         ) {
           throw e;
         }
-        borrowSol *= 0.5;
         console.warn(
-          `[omnipair:leverage] long bundle backoff @ ${borrowSol.toPrecision(3)} SOL borrow`
+          `[omnipair:leverage] long bundle backoff @ attempt ${attempt + 1}`
         );
       }
     }

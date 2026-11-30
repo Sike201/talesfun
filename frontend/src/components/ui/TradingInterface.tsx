@@ -1115,7 +1115,7 @@ function LeveragePanel({
   const [direction, setDirection] = useState<"long" | "short">(
     initialDirection ?? "long"
   );
-  /** Long: token notional. Short: USD notional. */
+  /** Long: tokens posted from wallet (collateral debit). Short: USD notional. */
   const [size, setSize] = useState("");
   /** When true, size field tracks Max as leverage changes. */
   const maxPinnedRef = useRef(false);
@@ -1154,14 +1154,15 @@ function LeveragePanel({
   const currentPriceUSD = spot * usd;
   const lockedLev = clampLeverage(leverage, maxLev);
   /**
-   * Long: size is token notional. Short: size is USD notional.
-   * Collateral posted = notional ÷ leverage.
+   * Long: size = tokens taken from wallet as collateral (matches Phantom debit).
+   *       Position notional = size × leverage.
+   * Short: size = USD notional; margin SOL = notional ÷ leverage.
    */
-  const notionalToken = direction === "long" ? sizeNum : 0;
+  const marginRequiredToken = direction === "long" && sizeNum > 0 ? sizeNum : 0;
+  const notionalToken =
+    direction === "long" && sizeNum > 0 ? sizeNum * lockedLev : 0;
   const notionalSol =
     direction === "short" && sizeNum > 0 && usd > 0 ? sizeNum / usd : 0;
-  const marginRequiredToken =
-    notionalToken > 0 && lockedLev > 0 ? notionalToken / lockedLev : 0;
   const marginRequiredSol =
     notionalSol > 0 && lockedLev > 0 ? notionalSol / lockedLev : 0;
   const marginRequired =
@@ -1206,16 +1207,18 @@ function LeveragePanel({
     walletSol,
   });
   const maxMargin = marginCap.maxMargin;
-  /** Long max in tokens; short max in USD. */
+  /**
+   * Long max = max collateral debit (≤ wallet tokens).
+   * Short max = USD notional from max SOL margin.
+   */
   const maxSize =
     maxMargin > 0
       ? direction === "long"
-        ? maxMargin * lockedLev
+        ? maxMargin
         : maxMargin * usd * lockedLev
       : 0;
   const isOneX = marginCap.borrowFraction < 1e-8;
   const marginUnit = direction === "short" ? "SOL" : token.ticker;
-  const sizeUnit = direction === "long" ? token.ticker : "USD";
   const hasOpen = openPos != null;
 
   const displayTicker = token.ticker;
@@ -1293,11 +1296,17 @@ function LeveragePanel({
       toast.error("Enter a position size");
       return;
     }
+    if (direction === "long" && sizeNum > walletTokens + 1e-9) {
+      toast.error(
+        `Not enough ${displayTicker} (wallet has ${formatNumberCompact(walletTokens)})`
+      );
+      return;
+    }
     const overEps = direction === "long" ? 1e-9 : 1e-6;
     if (Number.isFinite(maxSize) && sizeNum > maxSize + overEps) {
       toast.error(
         direction === "long"
-          ? `Max size for this pool is ${formatNumberCompact(maxSize)} ${displayTicker}`
+          ? `Max you can post is ${formatNumberCompact(maxSize)} ${displayTicker}`
           : `Max size for this pool is ${formatUSD(maxSize)}`
       );
       return;
@@ -1538,11 +1547,11 @@ function LeveragePanel({
           <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2">
             <div className="mb-1 flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-white/45">
-                Size
+                {direction === "long" ? "Collateral" : "Size"}
                 <FieldHint
                   text={
                     direction === "long"
-                      ? `Position size in ${displayTicker}. Collateral posted = size ÷ leverage.`
+                      ? `${displayTicker} taken from your wallet and posted as collateral. Same amount Phantom will debit. Position size = collateral × leverage.`
                       : "USD notional size. Margin posted in SOL: notional ÷ leverage."
                   }
                 />
@@ -1586,7 +1595,7 @@ function LeveragePanel({
               <span>
                 {direction === "long"
                   ? hasSize
-                    ? `≈ ${formatUSD(previewPosValueUsd)}`
+                    ? `Wallet debit ${formatNumberCompact(sizeNum)} ${displayTicker}`
                     : "—"
                   : hasSize
                     ? formatUSD(sizeNum)
@@ -1594,7 +1603,9 @@ function LeveragePanel({
               </span>
               <span>
                 {direction === "long"
-                  ? sizeUnit
+                  ? hasSize
+                    ? `Position ${formatNumberCompact(notionalToken)} · ${formatUSD(previewPosValueUsd)}`
+                    : displayTicker
                   : `≈ ${notionalSol > 0 ? notionalSol.toFixed(4) : "0"} SOL`}
               </span>
             </div>
@@ -1627,9 +1638,13 @@ function LeveragePanel({
             <TalesTradeDetailsRow
               label={
                 <LabelWithHint
-                  hint={`Collateral locked to open this size. Longs post ${displayTicker}; shorts post SOL.`}
+                  hint={
+                    direction === "long"
+                      ? `${displayTicker} deducted from your wallet in this transaction (matches Phantom).`
+                      : "SOL locked as collateral. Posted = USD notional ÷ leverage."
+                  }
                 >
-                  Margin required
+                  {direction === "long" ? "Wallet debit" : "Margin required"}
                 </LabelWithHint>
               }
               value={
@@ -1639,9 +1654,31 @@ function LeveragePanel({
               }
             />
             <TalesTradeDetailsRow
-              label="Position value"
-              value={hasSize ? formatUSD(previewPosValueUsd) : "—"}
+              label={
+                direction === "long" ? (
+                  <LabelWithHint hint="Collateral × leverage — exposure after borrowing and buying more tokens.">
+                    Position size
+                  </LabelWithHint>
+                ) : (
+                  "Position value"
+                )
+              }
+              value={
+                direction === "long"
+                  ? hasSize
+                    ? `${formatNumberCompact(notionalToken)} ${displayTicker}`
+                    : "—"
+                  : hasSize
+                    ? formatUSD(previewPosValueUsd)
+                    : "—"
+              }
             />
+            {direction === "long" ? (
+              <TalesTradeDetailsRow
+                label="Position value"
+                value={hasSize ? formatUSD(previewPosValueUsd) : "—"}
+              />
+            ) : null}
             <TalesTradeDetailsRow
               label={
                 <LabelWithHint hint="Estimated mark price where this position can be liquidated. Moves with pool liquidity and your LTV.">
