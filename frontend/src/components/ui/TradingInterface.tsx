@@ -1523,7 +1523,7 @@ function LeveragePanel({
       const levUsed = clampLeverage(leverage, maxLev);
       const marginUi =
         direction === "long" ? marginRequiredSol : marginRequiredToken;
-      const { sigs } = await sendOmnipairLeverageStepTx({
+      const { sigs, collateralRaw, debtRaw } = await sendOmnipairLeverageStepTx({
         connection,
         wallet,
         snapshot: omnipairPoolSnapshot,
@@ -1543,7 +1543,10 @@ function LeveragePanel({
         entrySpotSol: spot,
         entrySolUsd: usd,
         signature: primarySig || "",
+        collateralRaw: collateralRaw?.toString(),
+        debtRaw: debtRaw?.toString(),
       });
+      window.dispatchEvent(new Event("tales:positions-updated"));
       setOpenPos({
         id: row.id,
         direction,
@@ -2021,12 +2024,6 @@ function LeveragePanel({
         </div>
       )}
 
-      {hasActiveLoan && !hasOpen ? (
-        <p className="rounded-lg border border-amber-400/20 bg-amber-500/[0.06] px-2.5 py-2 text-[11px] text-amber-200/85">
-          Isolated margin: close your active Borrow loan in Positions before opening Leverage on this market.
-        </p>
-      ) : null}
-
       {!omnipairPoolSnapshot ? (
         <p className="px-0.5 text-[11px] text-amber-200/70">
           Waiting for Omnipair pool…
@@ -2051,7 +2048,6 @@ function LeveragePanel({
             onClick={() => void handleOpen()}
             disabled={
               loading ||
-              hasActiveLoan ||
               !(marginRequired > 0) ||
               !omnipairPoolSnapshot
             }
@@ -2300,7 +2296,10 @@ function BorrowPanel({
           entrySolUsd: usd,
           signature: borrowSig,
           borrowSolUi: borrowedSolUi,
+          collateralRaw: addedCollateralRaw.toString(),
+          debtRaw: BigInt(Math.floor(borrowedSolUi * 1e9)).toString(),
         });
+        window.dispatchEvent(new Event("tales:positions-updated"));
         void persistLaunchpadTrade({
           mint: token.mint,
           signature: borrowSig,
@@ -2429,12 +2428,6 @@ function BorrowPanel({
         onChange={setLtvPct}
       />
 
-      {hasActiveLeverage ? (
-        <p className="rounded-lg border border-amber-400/20 bg-amber-500/[0.06] px-2.5 py-2 text-[11px] text-amber-200/85">
-          Isolated margin: close your active Leverage position in Positions before borrowing on this market.
-        </p>
-      ) : null}
-
       {!omnipairPoolSnapshot ? (
         <p className="px-0.5 text-[10px] text-amber-200/70">Waiting for Omnipair pool…</p>
       ) : null}
@@ -2445,7 +2438,6 @@ function BorrowPanel({
           onClick={handleBorrow}
           disabled={
             loading ||
-            hasActiveLeverage ||
             !(collNum > 0) ||
             !(borrowSol > 0) ||
             !omnipairPoolSnapshot

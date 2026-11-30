@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { X, Loader2 } from "lucide-react";
 import { cn, formatNumber, formatUSD } from "@/lib/utils";
 import type { ClosePositionQuote } from "@/lib/omnipairLending";
@@ -53,7 +54,7 @@ export default function ClosePositionModal({
     if (!open) setErr(null);
   }, [open]);
 
-  if (!open) return null;
+  if (!open || typeof document === "undefined") return null;
 
   const isShort = direction === "short";
   const isBorrow = direction === "borrow";
@@ -77,9 +78,9 @@ export default function ClosePositionModal({
     }
   };
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
       onClick={() => {
         if (!submitting) onClose();
       }}
@@ -287,10 +288,11 @@ export default function ClosePositionModal({
               Confirming in wallet…
             </>
           ) : (
-            "Confirm in wallet"
+            isBorrow ? "Repay & Return Tokens" : "Confirm in wallet"
           )}
         </button>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

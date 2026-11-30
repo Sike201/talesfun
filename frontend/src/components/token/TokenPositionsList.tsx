@@ -481,6 +481,16 @@ export default function TokenPositionsList({
     }
     setBusyId(p.id);
     try {
+      // If both a Borrow loan and a Leverage Long are open on the same wallet, isolate
+      // the close to THIS position's exact collateralRaw & debtRaw slice!
+      const sharesLongLeg =
+        (p.kind === "loan" && displayTrades.some(t => t.direction === "long")) ||
+        (p.kind === "trade" && p.direction === "long" && displayLoans.length > 0);
+      const targetCollateralRaw =
+        sharesLongLeg && p.collateralRaw ? BigInt(p.collateralRaw) : undefined;
+      const targetDebtRaw =
+        sharesLongLeg && p.debtRaw ? BigInt(p.debtRaw) : undefined;
+
       const result = await sendOmnipairClosePositionTx({
         connection,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -488,6 +498,8 @@ export default function TokenPositionsList({
         snapshot: omnipairPoolSnapshot,
         direction: p.kind === "loan" ? "borrow" : p.direction,
         slippagePercent,
+        targetCollateralRaw,
+        targetDebtRaw,
       });
       if (result.alreadyClosed && result.sigs.length === 0) {
         // Stale local/UI row — nothing to sign on-chain.
@@ -1219,18 +1231,34 @@ export default function TokenPositionsList({
           }
           quote={
             onChain && omnipairPoolSnapshot
-              ? quoteOmnipairClosePosition({
-                  pos: onChain,
-                  snapshot: omnipairPoolSnapshot,
-                  direction:
-                    closeTarget.kind === "loan"
-                      ? "borrow"
-                      : closeTarget.direction,
-                  slippagePercent: closeSlippage,
-                  solUsd: usd,
-                  totalSupply: supply,
-                  walletSolUi,
-                })
+              ? (() => {
+                  const sharesLongLeg =
+                    (closeTarget.kind === "loan" &&
+                      displayTrades.some(t => t.direction === "long")) ||
+                    (closeTarget.kind === "trade" &&
+                      closeTarget.direction === "long" &&
+                      displayLoans.length > 0);
+                  return quoteOmnipairClosePosition({
+                    pos: onChain,
+                    snapshot: omnipairPoolSnapshot,
+                    direction:
+                      closeTarget.kind === "loan"
+                        ? "borrow"
+                        : closeTarget.direction,
+                    slippagePercent: closeSlippage,
+                    solUsd: usd,
+                    totalSupply: supply,
+                    walletSolUi,
+                    targetCollateralRaw:
+                      sharesLongLeg && closeTarget.collateralRaw
+                        ? BigInt(closeTarget.collateralRaw)
+                        : undefined,
+                    targetDebtRaw:
+                      sharesLongLeg && closeTarget.debtRaw
+                        ? BigInt(closeTarget.debtRaw)
+                        : undefined,
+                  });
+                })()
               : null
           }
           slippagePercent={closeSlippage}

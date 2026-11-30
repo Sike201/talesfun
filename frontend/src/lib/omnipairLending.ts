@@ -431,23 +431,8 @@ export async function sendOmnipairBorrowAgainstProjectTx(params: {
       ? existing.collateral0
       : existing.collateral1
     : BigInt(0);
-  // Strict isolation: never borrow against an active short or cross-margin an existing leverage position.
-  if (existingDebtProj > BigInt(0) || existingCollSol > BigInt(0)) {
-    throw new Error(
-      "Isolated margin: close your active Short position before borrowing on this market."
-    );
-  }
-  if (
-    !params.allowAddToExistingLoan &&
-    existingProjectColl > BigInt(0) &&
-    existingDebtSol > BigInt(0)
-  ) {
-    throw new Error(
-      "Isolated margin: an active position already exists on this market. Close it before opening a new Borrow loan."
-    );
-  }
-
-  // Always deposit the requested fresh collateral from wallet — never reuse existing leverage collateral.
+  // Allow Borrow alongside active Leverage (Long or Short) — isolated by per-position
+  // collateralRaw/debtRaw tracking on close. Always deposit fresh collateral from wallet.
   let needAdd = collRaw;
 
   let lastErr: unknown;
@@ -712,7 +697,12 @@ export async function sendOmnipairLeverageStepTx(params: {
   slippagePercent?: number;
   /** Build + simulate only. Never prompts a wallet or broadcasts. */
   dryRun?: boolean;
-}): Promise<{ sigs: string[]; preview?: LeverageWalletPreview }> {
+}): Promise<{
+  sigs: string[];
+  preview?: LeverageWalletPreview;
+  collateralRaw?: bigint;
+  debtRaw?: bigint;
+}> {
   const {
     connection,
     wallet,
@@ -829,9 +819,12 @@ export async function sendOmnipairLeverageStepTx(params: {
           })),
         ];
         const extraSigners: Keypair[] = [...marginSwap.signers];
+        let totalLongCollRaw = marginColl;
+        let totalLongDebtRaw = BigInt(0);
 
         if (borrowSol > 0.000_001) {
           const borrowRaw = BigInt(Math.floor(borrowSol * 1e9));
+          totalLongDebtRaw = borrowRaw;
           const borrowIxs = await buildBorrowIxs({
             connection,
             wallet,
@@ -881,6 +874,7 @@ export async function sendOmnipairLeverageStepTx(params: {
           ixs.push(...borrowIxs, ...borrowSwap.ixs);
           extraSigners.push(...borrowSwap.signers);
           if (borrowColl > BigInt(0)) {
+            totalLongCollRaw += borrowColl;
             ixs.push(
               ...(await buildAddCollateralIxs({
                 connection,
@@ -904,7 +898,12 @@ export async function sendOmnipairLeverageStepTx(params: {
           throw new Error(`Simulation failed: ${preview.err}`);
         }
         if (params.dryRun) {
-          return { sigs: [], preview };
+          return {
+            sigs: [],
+            preview,
+            collateralRaw: totalLongCollRaw,
+            debtRaw: totalLongDebtRaw,
+          };
         }
         const sig = await sendTx(
           connection,
@@ -915,7 +914,12 @@ export async function sendOmnipairLeverageStepTx(params: {
             : "leverage_long_open_1x",
           { extraSigners, computeUnits: 1_400_000 }
         );
-        return { sigs: [sig], preview };
+        return {
+          sigs: [sig],
+          preview,
+          collateralRaw: totalLongCollRaw,
+          debtRaw: totalLongDebtRaw,
+        };
       } catch (e) {
         lastErr = e;
         if (!isRetryableOpenErr(e)) throw e;
@@ -1428,6 +1432,9 @@ export function quoteOmnipairClosePosition(params: {
   solUsd: number;
   totalSupply?: number;
   walletSolUi?: number;
+  /** Optional isolated slice when both Borrow & Long are open on the same PDA */
+  targetCollateralRaw?: bigint;
+  targetDebtRaw?: bigint;
 }): ClosePositionQuote {
   const {
     pos,
@@ -1436,14 +1443,28 @@ export function quoteOmnipairClosePosition(params: {
     solUsd,
     totalSupply = 1_000_000_000,
     walletSolUi = 0,
+    targetCollateralRaw,
+    targetDebtRaw,
   } = params;
   const projectIs0 = pos.token0.equals(snapshot.projectMint);
   const dec = snapshot.projectTokenDecimals || 6;
   const scale = 10 ** dec;
-  const debtSolUi = Number(NATIVE_MINT.equals(pos.token0) ? pos.debt0Raw : pos.debt1Raw) / 1e9;
+  const rawDebtSol = NATIVE_MINT.equals(pos.token0) ? pos.debt0Raw : pos.debt1Raw;
+  const rawCollProj = projectIs0 ? pos.collateral0 : pos.collateral1;
+  const effDebtSolRaw =
+    targetDebtRaw != null && targetDebtRaw > BigInt(0) && targetDebtRaw < rawDebtSol
+      ? targetDebtRaw
+      : rawDebtSol;
+  const effCollProjRaw =
+    targetCollateralRaw != null &&
+    targetCollateralRaw > BigInt(0) &&
+    targetCollateralRaw < rawCollProj
+      ? targetCollateralRaw
+      : rawCollProj;
+  const debtSolUi = Number(effDebtSolRaw) / 1e9;
   const debtProjUi = Number(projectIs0 ? pos.debt0Raw : pos.debt1Raw) / scale;
   const collSolUi = Number(NATIVE_MINT.equals(pos.token0) ? pos.collateral0 : pos.collateral1) / 1e9;
-  const collProjUi = Number(projectIs0 ? pos.collateral0 : pos.collateral1) / scale;
+  const collProjUi = Number(effCollProjRaw) / scale;
 
   const direction: "long" | "short" | "borrow" =
     params.direction ??
@@ -1498,7 +1519,29 @@ export function quoteOmnipairClosePosition(params: {
     };
   }
 
-  // Long / borrow: repay SOL debt, withdraw collProjUi tokens, swap collProjUi → SOL.
+  if (direction === "borrow") {
+    // Closing a Borrow loan repays SOL debt and returns the user's deposited tokens directly (NO swap!).
+    return {
+      direction,
+      collateralUi: collProjUi,
+      collateralSymbol: "TOKEN",
+      debtUi: debtSolUi,
+      debtSymbol: "SOL",
+      receiveUi: collProjUi,
+      minReceiveUi: collProjUi,
+      receiveSymbol: "TOKEN",
+      grossSwapOutUi: collProjUi,
+      swapFeeBps: 0,
+      swapFeeUi: 0,
+      priceImpactPct: 0,
+      markSpotSol,
+      markPriceUsd,
+      markMcapUsd,
+      singleSignatureLikely: walletSolUi >= debtSolUi * 1.03 + 0.005,
+    };
+  }
+
+  // Long: repay SOL debt, withdraw collProjUi tokens, swap collProjUi → SOL.
   const q = quoteOmnipairSwapUi({
     snapshot,
     side: "sell",
@@ -1593,8 +1636,11 @@ export async function sendOmnipairClosePositionTx(params: {
   /** Hint for which unwind path; inferred from on-chain debt if omitted */
   direction?: "long" | "short" | "borrow";
   slippagePercent?: number;
+  /** Optional isolated slice when both Borrow & Long are open on the same PDA */
+  targetCollateralRaw?: bigint;
+  targetDebtRaw?: bigint;
 }): Promise<ClosePositionResult & {
-  /** Estimated debt-asset residual returned to wallet (UI units). */
+  /** Estimated residual returned to wallet (UI units). */
   receivedUi?: number;
   receivedSymbol?: "SOL" | "TOKEN";
 }> {
@@ -1603,6 +1649,8 @@ export async function sendOmnipairClosePositionTx(params: {
     wallet,
     snapshot,
     slippagePercent = 8,
+    targetCollateralRaw,
+    targetDebtRaw,
   } = params;
   const owner = wallet.publicKey;
   if (!owner) throw new Error("Wallet not connected");
@@ -1695,41 +1743,136 @@ export async function sendOmnipairClosePositionTx(params: {
     msg.includes("0x177a") ||
     msg.includes("6010");
 
-  // ── Fast path: Atomic 1-signature close (zero BorrowingPowerExceeded!) ──
-  // Repay full debt first (clears EMA borrowing-power check), then withdraw 100%
-  // of collateral and swap in the exact same atomic transaction.
-  let atomicClosed = false;
-  if (direction !== "short") {
+  // ── Dedicated Borrow Close: Repay SOL debt + Return deposited tokens directly (NO swap!) ──
+  // Supports isolated partial close when a Leverage Long is ALSO open on the same PDA.
+  if (direction === "borrow") {
+    const isPartialDebt =
+      targetDebtRaw != null && targetDebtRaw > BigInt(0) && targetDebtRaw < debtSol;
+    const isPartialColl =
+      targetCollateralRaw != null &&
+      targetCollateralRaw > BigInt(0) &&
+      targetCollateralRaw < collProject;
+    // Add tiny +0.5% interest cushion on partial repay so accrued interest doesn't leave dust or break LTV.
+    const repayRaw = isPartialDebt
+      ? (targetDebtRaw! * BigInt(1005)) / BigInt(1000) > debtSol
+        ? debtSol
+        : (targetDebtRaw! * BigInt(1005)) / BigInt(1000)
+      : debtSol;
+    const repayAllFlag = !isPartialDebt || repayRaw >= debtSol;
+    const withdrawRaw = isPartialColl ? targetCollateralRaw! : collProject;
+    const removeAllFlag = !isPartialColl || withdrawRaw >= collProject;
+
+    if (repayRaw <= BigInt(0) && withdrawRaw <= BigInt(0)) {
+      return { sigs: [], alreadyClosed: true };
+    }
+
     const repayNeedLamports =
-      debtSol > BigInt(0)
-        ? (debtSol * BigInt(103)) / BigInt(100) + BigInt(10_000_000)
+      repayRaw > BigInt(0)
+        ? (repayRaw * BigInt(103)) / BigInt(100) + BigInt(5_000_000)
+        : BigInt(2_000_000);
+    if (BigInt(solBeforeClose) < repayNeedLamports) {
+      throw new Error(
+        `You need at least ${(Number(repayNeedLamports) / 1e9).toFixed(4)} SOL in your wallet to repay this loan and get your ${(Number(withdrawRaw) / scale).toFixed(0)} tokens back.`
+      );
+    }
+
+    const borrowCloseIxs: TransactionInstruction[] = [];
+    if (repayRaw > BigInt(0)) {
+      borrowCloseIxs.push(
+        ...(await buildRepayIxs({
+          connection,
+          wallet,
+          snapshot,
+          repayMint: NATIVE_MINT,
+          repayAll: repayAllFlag,
+          amountRaw: repayAllFlag ? undefined : repayRaw,
+          pos,
+        }))
+      );
+    }
+    if (withdrawRaw > BigInt(0)) {
+      borrowCloseIxs.push(
+        ...(await buildRemoveCollateralIxs({
+          connection,
+          wallet,
+          snapshot,
+          collateralMint: snapshot.projectMint,
+          removeAll: removeAllFlag,
+          amountRaw: removeAllFlag ? undefined : withdrawRaw,
+        }))
+      );
+    }
+    const sig = await sendTx(
+      connection,
+      wallet,
+      borrowCloseIxs,
+      "close_borrow_return_tokens",
+      { computeUnits: 1_200_000 }
+    );
+    sigs.push(sig);
+    const tokAfter = await readWalletTok();
+    const returnedTokRaw =
+      tokAfter > tokBeforeClose ? tokAfter - tokBeforeClose : withdrawRaw;
+    return {
+      sigs,
+      receivedUi: Number(returnedTokRaw) / scale,
+      receivedSymbol: "TOKEN",
+    };
+  }
+
+  // ── Fast path: Atomic 1-signature close (zero BorrowingPowerExceeded!) ──
+  // Repay debt first (clears EMA borrowing-power check), then withdraw collateral
+  // and swap in the exact same atomic transaction.
+  // Supports isolated partial close when a Borrow loan is ALSO open on the same PDA.
+  let atomicClosed = false;
+  if (direction === "long") {
+    const isPartialDebt =
+      targetDebtRaw != null && targetDebtRaw > BigInt(0) && targetDebtRaw < debtSol;
+    const isPartialColl =
+      targetCollateralRaw != null &&
+      targetCollateralRaw > BigInt(0) &&
+      targetCollateralRaw < collProject;
+    const longRepayRaw = isPartialDebt
+      ? (targetDebtRaw! * BigInt(1005)) / BigInt(1000) > debtSol
+        ? debtSol
+        : (targetDebtRaw! * BigInt(1005)) / BigInt(1000)
+      : debtSol;
+    const longRepayAll = !isPartialDebt || longRepayRaw >= debtSol;
+    const longWithdrawRaw = isPartialColl ? targetCollateralRaw! : collProject;
+    const longRemoveAll = !isPartialColl || longWithdrawRaw >= collProject;
+
+    const repayNeedLamports =
+      longRepayRaw > BigInt(0)
+        ? (longRepayRaw * BigInt(103)) / BigInt(100) + BigInt(10_000_000)
         : BigInt(5_000_000);
     if (BigInt(solBeforeClose) >= repayNeedLamports) {
       const atomicIxs: TransactionInstruction[] = [];
       const atomicSigners: Keypair[] = [];
-      if (debtSol > BigInt(0)) {
+      if (longRepayRaw > BigInt(0)) {
         atomicIxs.push(
           ...(await buildRepayIxs({
             connection,
             wallet,
             snapshot,
             repayMint: NATIVE_MINT,
-            repayAll: true,
+            repayAll: longRepayAll,
+            amountRaw: longRepayAll ? undefined : longRepayRaw,
             pos,
           }))
         );
       }
-      if (collProject > BigInt(0)) {
+      if (longWithdrawRaw > BigInt(0)) {
         atomicIxs.push(
           ...(await buildRemoveCollateralIxs({
             connection,
             wallet,
             snapshot,
             collateralMint: snapshot.projectMint,
-            removeAll: true,
+            removeAll: longRemoveAll,
+            amountRaw: longRemoveAll ? undefined : longWithdrawRaw,
           }))
         );
-        const sellUi = Number(collProject) / scale;
+        const sellUi = Number(longWithdrawRaw) / scale;
         if (sellUi > 0) {
           const swap = await buildOmnipairSwapIxs({
             connection,
@@ -1743,7 +1886,8 @@ export async function sendOmnipairClosePositionTx(params: {
           atomicSigners.push(...swap.signers);
         }
       }
-      if (collSol > BigInt(0)) {
+      // Never touch SOL collateral if a Short debt is open on the other leg.
+      if (collSol > BigInt(0) && debtProject === BigInt(0) && !isPartialColl) {
         atomicIxs.push(
           ...(await buildRemoveCollateralIxs({
             connection,
@@ -1828,7 +1972,8 @@ export async function sendOmnipairClosePositionTx(params: {
           }))
         );
       }
-      if (collProject > BigInt(0)) {
+      // Never touch project token collateral if a Borrow/Long SOL debt is open on the other leg!
+      if (collProject > BigInt(0) && debtSol === BigInt(0)) {
         atomicIxs.push(
           ...(await buildRemoveCollateralIxs({
             connection,
@@ -2294,11 +2439,23 @@ export async function sendOmnipairClosePositionTx(params: {
   }
 
   const after = await fetchOmnipairUserPosition({ connection, wallet, snapshot });
-  if (
-    after &&
-    (after.debt0Raw > BigInt(0) || after.debt1Raw > BigInt(0))
-  ) {
-    throw new Error("Debt remains after close — repay may have failed");
+  if (after) {
+    const afterDebtSol = NATIVE_MINT.equals(after.token0)
+      ? after.debt0Raw
+      : after.debt1Raw;
+    const afterDebtProj = projectIs0 ? after.debt0Raw : after.debt1Raw;
+    const wasPartialLong =
+      direction === "long" &&
+      targetDebtRaw != null &&
+      targetDebtRaw > BigInt(0) &&
+      targetDebtRaw < debtSol;
+    // Only assert debt=0 on the leg we actually closed (never fail because of an isolated sibling Borrow or Short!).
+    if (direction === "short" && afterDebtProj > BigInt(0)) {
+      throw new Error("Short token debt remains after close — repay may have failed");
+    }
+    if (direction === "long" && !wasPartialLong && afterDebtSol > BigInt(0)) {
+      throw new Error("Long SOL debt remains after close — repay may have failed");
+    }
   }
 
   // Prefer live wallet deltas over stale equity estimates (esp. after a pump).

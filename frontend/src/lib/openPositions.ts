@@ -20,6 +20,10 @@ export type OpenLeveragePosition = {
   openedAt: string;
   /** Borrow size in SOL (loans) */
   borrowSolUi?: number;
+  /** Exact raw collateral posted by this specific position (for isolated partial close) */
+  collateralRaw?: string;
+  /** Exact raw debt opened by this specific position (for isolated partial close) */
+  debtRaw?: string;
 };
 
 const STORAGE_KEY = "higher:open-positions:v1";
@@ -77,6 +81,8 @@ export function upsertOpenPosition(
     signature: pos.signature,
     openedAt: pos.openedAt ?? new Date().toISOString(),
     borrowSolUi: pos.borrowSolUi,
+    collateralRaw: pos.collateralRaw,
+    debtRaw: pos.debtRaw,
   };
   const rest = readAll().filter(
     p =>
