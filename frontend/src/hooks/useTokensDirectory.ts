@@ -8,9 +8,12 @@ import {
 } from "@/lib/program";
 import {
   enrichTokensWithMetadata,
-  mergeTokenMetadataFromSupabaseRow,
   supabaseTokensByMint,
 } from "@/lib/metadata";
+import {
+  fetchDirectoryOmnipairSpots,
+  unionDirectoryTokens,
+} from "@/lib/directoryTokens";
 import { setExploreListCache, takeExploreListCacheIfFresh } from "@/lib/exploreListCache";
 import { readLocalTradeActivity } from "@/lib/recentActivityLocal";
 import { isDemoMarketMint } from "@/lib/demoMarket";
@@ -70,10 +73,27 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
             totalSupplyRaw < 1e12
           ? totalSupplyRaw
           : FIXED_SUPPLY;
-    const currentPrice =
-      typeof r.current_price === "number" && Number.isFinite(r.current_price)
+    let currentPrice =
+      typeof r.current_price === "number" &&
+      Number.isFinite(r.current_price) &&
+      r.current_price > 0
         ? r.current_price
         : 0;
+    // Derive spot from stored USD mcap when price is missing so first paint
+    // isn't $0 before chain / Omnipair enrichment lands.
+    const storedMcap =
+      typeof r.market_cap === "number" && Number.isFinite(r.market_cap)
+        ? r.market_cap
+        : 0;
+    if (
+      !(currentPrice > 0) &&
+      storedMcap > 0 &&
+      su != null &&
+      Number.isFinite(su) &&
+      su > 0
+    ) {
+      currentPrice = storedMcap / (FIXED_SUPPLY * su);
+    }
 
     const stub: Token = {
       id: mint,
@@ -105,10 +125,7 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
           : Number(r.tokens_sold ?? 0) || 0,
       totalSupply,
       currentPrice,
-      marketCap:
-        typeof r.market_cap === "number" && Number.isFinite(r.market_cap)
-          ? r.market_cap
-          : 0,
+      marketCap: storedMcap,
       launchPrice: 0,
       funders: typeof r.funders === "number" ? r.funders : 0,
       gammPool:
@@ -159,14 +176,33 @@ export function useTokensDirectory() {
         setSolUsd(su ?? null);
 
         const sbRows = Array.isArray(sbJson) ? sbJson : [];
-        const quick = supabaseRowsToTokens(sbRows, su);
+        const quick = supabaseRowsToTokens(sbRows, su).filter(
+          t => !isDemoMarketMint(t.mint)
+        );
+        const byMint = supabaseTokensByMint(sbRows);
+
+        // Wave 1 — paint the union of cache + Supabase so a tiny cache can't
+        // hide the rest of the catalog until chain returns.
         if (quick.length) {
-          setTokens(prev => (prev?.length ? prev : quick));
+          setTokens(prev =>
+            unionDirectoryTokens({
+              chain: [],
+              supabase: quick,
+              previous: prev,
+              byMintSb: byMint,
+              solUsd: su,
+            })
+          );
         }
 
-        // Wave 2 — on-chain truth + recent activity (parallel).
-        const [chainList, recentJson, devRecentJson] = await Promise.all([
-          fetchAllTokenStatesAsTokens(connection, su).catch(() => [] as Token[]),
+        // Wave 2 — on-chain truth + recent activity (parallel). Retry GPA once;
+        // empty/fail must not replace a fuller Supabase/cache list.
+        const fetchChain = () =>
+          fetchAllTokenStatesAsTokens(connection, su).catch(() => [] as Token[]);
+        const [chainRaw, recentJson, devRecentJson] = await Promise.all([
+          fetchChain().then(async list =>
+            list.length ? list : fetchChain()
+          ),
           fetch("/api/trades/recent-activity")
             .then(r => r.json())
             .catch(() => ({ byMint: {} })),
@@ -201,31 +237,86 @@ export function useTokensDirectory() {
         }
         setLastTradeByMint(mergedRecent);
 
-        const byMint = supabaseTokensByMint(sbRows);
-        const merged = (chainList.length ? chainList : quick)
-          .filter(t => !isDemoMarketMint(t.mint))
-          .map(t => {
-            const row = byMint.get(t.mint) as
-              | (Record<string, unknown> & { mint?: string })
-              | undefined;
-            const withMeta = mergeTokenMetadataFromSupabaseRow(t, row);
-            return applyTokenMarketCapUsd(withMeta, su);
+        const chainList = chainRaw.filter(t => !isDemoMarketMint(t.mint));
+        let merged: Token[] = [];
+        setTokens(prev => {
+          merged = unionDirectoryTokens({
+            chain: chainList,
+            supabase: quick,
+            previous: prev,
+            byMintSb: byMint,
+            solUsd: su,
           });
-        setTokens(merged);
+          return merged;
+        });
         setExploreListCache({
           tokens: merged,
           vol24hLamportsByMint: {},
           solUsd: su ?? null,
         });
 
-        void enrichTokensWithMetadata(merged, null).then(enriched => {
-          if (!cancelled) {
-            const next = enriched
+        // Wave 2b — metadata + Omnipair spots layered onto the union.
+        // Apply each onto `prev` so concurrent passes don't clobber each other
+        // (metadata must not reset graduated spot back to bonding virtuals).
+        void (async () => {
+          const withMeta = await enrichTokensWithMetadata(merged, null).catch(
+            () => merged
+          );
+          if (cancelled) return;
+          const metaByMint = new Map(
+            withMeta
               .filter(t => !isDemoMarketMint(t.mint))
-              .map(t => applyTokenMarketCapUsd(t, su));
-            setTokens(next);
-          }
-        });
+              .map(t => [t.mint, t] as const)
+          );
+          setTokens(prev => {
+            const base = prev?.length ? prev : merged;
+            merged = base.map(t => {
+              const e = metaByMint.get(t.mint);
+              if (!e) return applyTokenMarketCapUsd(t, su);
+              return applyTokenMarketCapUsd(
+                {
+                  ...t,
+                  name: e.name || t.name,
+                  ticker: e.ticker || t.ticker,
+                  imageUrl: e.imageUrl || t.imageUrl,
+                  description: e.description || t.description,
+                  about: e.about || t.about,
+                  metadataUri: e.metadataUri || t.metadataUri,
+                  twitter: e.twitter || t.twitter,
+                  telegram: e.telegram || t.telegram,
+                  website: e.website || t.website,
+                },
+                su
+              );
+            });
+            return merged;
+          });
+          setExploreListCache({
+            tokens: merged,
+            vol24hLamportsByMint: {},
+            solUsd: su ?? null,
+          });
+
+          const spotByMint = await fetchDirectoryOmnipairSpots(
+            connection,
+            merged
+          ).catch(() => new Map<string, number>());
+          if (cancelled || !spotByMint.size) return;
+          setTokens(prev => {
+            const base = prev?.length ? prev : merged;
+            merged = base.map(t => {
+              const spot = spotByMint.get(t.mint);
+              if (spot == null || !(spot > 0)) return t;
+              return applyTokenMarketCapUsd({ ...t, currentPrice: spot }, su);
+            });
+            return merged;
+          });
+          setExploreListCache({
+            tokens: merged,
+            vol24hLamportsByMint: {},
+            solUsd: su ?? null,
+          });
+        })();
 
         // Wave 3 — volumes never block the grid.
         void fetch("/api/trades/volume-24h")

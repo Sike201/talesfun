@@ -1,0 +1,173 @@
+import type { Connection } from "@solana/web3.js";
+import type { Token } from "@/types";
+import {
+  applyTokenMarketCapUsd,
+  hasRealOmnipairPoolOnChain,
+} from "./program";
+import { fetchOmnipairPoolSnapshotCached } from "./omnipairPoolState";
+import {
+  mergeTokenMetadataFromSupabaseRow,
+  type SupabaseTokenRow,
+} from "./metadata";
+
+function phaseRank(phase: Token["phase"]): number {
+  if (phase === "graduated") return 2;
+  if (phase === "ready_to_graduate") return 1;
+  return 0;
+}
+
+function preferLabel(a: string | undefined, b: string | undefined, weak: string[]): string {
+  const aa = (a ?? "").trim();
+  const bb = (b ?? "").trim();
+  if (aa && !weak.includes(aa)) return aa;
+  if (bb && !weak.includes(bb)) return bb;
+  return aa || bb || "";
+}
+
+/** Fill metadata gaps without clobbering stronger on-chain market fields. */
+function mergeWeakerIntoStronger(stronger: Token, weaker: Token): Token {
+  return {
+    ...stronger,
+    name: preferLabel(stronger.name, weaker.name, ["Token"]),
+    ticker: preferLabel(stronger.ticker, weaker.ticker, ["???", "TKN"]),
+    imageUrl: stronger.imageUrl?.trim() || weaker.imageUrl || "",
+    description: stronger.description?.trim() || weaker.description || "",
+    about: stronger.about?.trim() || weaker.about || stronger.about,
+    metadataUri: stronger.metadataUri?.trim() || weaker.metadataUri,
+    twitter: stronger.twitter || weaker.twitter,
+    telegram: stronger.telegram || weaker.telegram,
+    website: stronger.website || weaker.website,
+    gammPool: stronger.gammPool || weaker.gammPool,
+    phase:
+      phaseRank(weaker.phase) > phaseRank(stronger.phase)
+        ? weaker.phase
+        : stronger.phase,
+    currentPrice:
+      stronger.currentPrice > 0 ? stronger.currentPrice : weaker.currentPrice,
+    solRaised: Math.max(stronger.solRaised || 0, weaker.solRaised || 0),
+  };
+}
+
+/**
+ * Union of previous paint + Supabase stubs + chain states.
+ * Never drops mints when GPA fails or returns empty — that was the intermittent
+ * “only 3 tokens” landing bug (`chainList.length ? chainList : quick`).
+ */
+export function unionDirectoryTokens(params: {
+  chain: Token[];
+  supabase: Token[];
+  previous?: Token[] | null;
+  byMintSb: Map<string, SupabaseTokenRow>;
+  solUsd?: number | null;
+}): Token[] {
+  const { chain, supabase, previous, byMintSb, solUsd } = params;
+  const map = new Map<string, Token>();
+
+  for (const t of previous ?? []) {
+    if (!t?.mint) continue;
+    map.set(t.mint, t);
+  }
+
+  for (const t of supabase) {
+    if (!t?.mint) continue;
+    const existing = map.get(t.mint);
+    map.set(
+      t.mint,
+      existing ? mergeWeakerIntoStronger(existing, t) : t
+    );
+  }
+
+  for (const t of chain) {
+    if (!t?.mint) continue;
+    const withMeta = mergeTokenMetadataFromSupabaseRow(t, byMintSb.get(t.mint));
+    const existing = map.get(t.mint);
+    // Chain wins market fields; graduated Omnipair spot is layered on afterward.
+    const merged = existing
+      ? {
+          ...withMeta,
+          name: preferLabel(withMeta.name, existing.name, ["Token"]),
+          ticker: preferLabel(withMeta.ticker, existing.ticker, ["???", "TKN"]),
+          imageUrl: withMeta.imageUrl?.trim() || existing.imageUrl || "",
+          description: withMeta.description?.trim() || existing.description || "",
+          about: withMeta.about?.trim() || existing.about || withMeta.about,
+          metadataUri: withMeta.metadataUri?.trim() || existing.metadataUri,
+          twitter: withMeta.twitter || existing.twitter,
+          telegram: withMeta.telegram || existing.telegram,
+          website: withMeta.website || existing.website,
+        }
+      : withMeta;
+    map.set(t.mint, applyTokenMarketCapUsd(merged, solUsd));
+  }
+
+  // Ensure every supabase-only mint still has FDV mcap with current solUsd.
+  for (const [mint, t] of map) {
+    map.set(mint, applyTokenMarketCapUsd(t, solUsd));
+  }
+
+  const out = Array.from(map.values());
+  out.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  return out;
+}
+
+const SPOT_CONCURRENCY = 5;
+const DIRECTORY_SPOT_TTL_MS = 30_000;
+
+/**
+ * Live Omnipair/Dusk mid (SOL per UI token) for graduated directory rows.
+ * Landing mcap should use these — not frozen bonding-curve virtuals.
+ */
+export async function fetchDirectoryOmnipairSpots(
+  connection: Connection,
+  tokens: Token[]
+): Promise<Map<string, number>> {
+  const targets = tokens.filter(t => hasRealOmnipairPoolOnChain(t));
+  const spotByMint = new Map<string, number>();
+  if (!targets.length) return spotByMint;
+
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < targets.length) {
+      const idx = cursor++;
+      const t = targets[idx]!;
+      const pair = t.gammPool?.trim();
+      if (!pair) continue;
+      try {
+        const res = await fetchOmnipairPoolSnapshotCached(
+          connection,
+          pair,
+          t.mint,
+          null,
+          DIRECTORY_SPOT_TTL_MS
+        );
+        if (res.ok && res.data.spotPriceSol > 0) {
+          spotByMint.set(t.mint, res.data.spotPriceSol);
+        }
+      } catch {
+        // Keep bonding-curve fallback for this mint.
+      }
+    }
+  }
+
+  const workers = Array.from(
+    { length: Math.min(SPOT_CONCURRENCY, targets.length) },
+    () => worker()
+  );
+  await Promise.all(workers);
+  return spotByMint;
+}
+
+/** Apply {@link fetchDirectoryOmnipairSpots} onto a token list (FDV mcap). */
+export async function enrichDirectoryOmnipairSpots(
+  connection: Connection,
+  tokens: Token[],
+  solUsd?: number | null
+): Promise<Token[]> {
+  const spotByMint = await fetchDirectoryOmnipairSpots(connection, tokens);
+  if (!spotByMint.size) return tokens;
+  return tokens.map(t => {
+    const spot = spotByMint.get(t.mint);
+    if (spot == null) return t;
+    return applyTokenMarketCapUsd({ ...t, currentPrice: spot }, solUsd);
+  });
+}
