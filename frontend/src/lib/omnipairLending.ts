@@ -495,12 +495,21 @@ export async function sendOmnipairBorrowAgainstProjectTx(params: {
  * Matches dusk-sdk: "Opening leverage funded in the debt asset; margin plus borrowing
  * buys collateral." Close settles residual back in the debt token.
  */
+async function readAtaRaw(connection: Connection, ata: PublicKey): Promise<bigint> {
+  try {
+    const bal = await connection.getTokenAccountBalance(ata, "confirmed");
+    return BigInt(bal.value.amount);
+  } catch {
+    return BigInt(0);
+  }
+}
+
 /**
- * Simulate ixs (no user signature) and read an ATA's post balance.
- * Used so AddCollateral can post the *exact* swap fill — Phantom then nets to
- * deposit-only (no leftover +TOKEN), matching Dusk / beta.omnipair.fi.
+ * Simulate ixs and return how much this ATA *increased* (post − pre).
+ * Absolute post-balance is wrong: it includes tokens the wallet already held,
+ * and AddCollateral(that) makes Phantom debit the user's existing bag.
  */
-async function simulateAtaAmount(params: {
+async function simulateAtaDelta(params: {
   connection: Connection;
   payer: PublicKey;
   ixs: TransactionInstruction[];
@@ -509,6 +518,7 @@ async function simulateAtaAmount(params: {
 }): Promise<bigint | null> {
   const { connection, payer, ixs, ata, extraSigners = [] } = params;
   try {
+    const pre = await readAtaRaw(connection, ata);
     const { blockhash } = await connection.getLatestBlockhash("confirmed");
     const msg = new TransactionMessage({
       payerKey: payer,
@@ -539,14 +549,15 @@ async function simulateAtaAmount(params: {
     }
     const acct = sim.value.accounts?.[0];
     if (!acct || acct.data === null || acct.data === undefined) {
-      return BigInt(0);
+      return pre === BigInt(0) ? BigInt(0) : null;
     }
     const raw = acct.data;
     const b64 = Array.isArray(raw) ? raw[0] : raw;
     if (typeof b64 !== "string") return null;
     const buf = Buffer.from(b64, "base64");
-    if (buf.length < AccountLayout.span) return BigInt(0);
-    return AccountLayout.decode(buf).amount;
+    if (buf.length < AccountLayout.span) return pre === BigInt(0) ? BigInt(0) : null;
+    const post = AccountLayout.decode(buf).amount;
+    return post > pre ? post - pre : BigInt(0);
   } catch (e) {
     console.warn(
       "[omnipair:sim] failed",
@@ -556,24 +567,97 @@ async function simulateAtaAmount(params: {
   }
 }
 
-/** Prefer simulated fill; never below swap minOut; haircut only as last-resort fallback. */
+/**
+ * Collateral to post = new fill only.
+ * Never raise a simulated delta up to minOut — that pulls tokens the user
+ * already held. If sim failed, under-post minOut (small leftover, no sweep).
+ */
 function collateralRawFromSimOrQuote(params: {
   simulated: bigint | null;
   expected: bigint;
   minOut: bigint;
   attempt: number;
 }): bigint {
-  const { simulated, expected, minOut, attempt } = params;
-  if (simulated != null && simulated > minOut) return simulated;
-  if (simulated != null && simulated > BigInt(0)) {
-    return simulated > minOut ? simulated : minOut;
-  }
-  if (attempt <= 1 && expected > minOut) {
-    // Only when sim failed — slight haircut so we don't overshoot a stale quote.
-    const hair = (expected * BigInt(992)) / BigInt(1000);
-    return hair > minOut ? hair : minOut;
-  }
+  const { simulated, minOut } = params;
+  if (simulated != null && simulated > BigInt(0)) return simulated;
   return minOut > BigInt(0) ? minOut : BigInt(1);
+}
+
+export type LeverageWalletPreview = {
+  /** Project-token raw delta (post − pre). Long open must be ~0. */
+  tokenDelta: bigint;
+  /** Native lamport delta. Long open must be negative (SOL deposit). */
+  solDelta: bigint;
+  err: string | null;
+};
+
+/** Full-tx simulation of the signature Phantom would show. Does not send. */
+export async function previewLeverageWalletEffect(params: {
+  connection: Connection;
+  owner: PublicKey;
+  ixs: TransactionInstruction[];
+  extraSigners?: Keypair[];
+  tokenAta: PublicKey;
+}): Promise<LeverageWalletPreview> {
+  const { connection, owner, ixs, extraSigners = [], tokenAta } = params;
+  const preSol = BigInt(await connection.getBalance(owner, "confirmed"));
+  const preTok = await readAtaRaw(connection, tokenAta);
+  try {
+    const { blockhash } = await connection.getLatestBlockhash("confirmed");
+    const msg = new TransactionMessage({
+      payerKey: owner,
+      recentBlockhash: blockhash,
+      instructions: [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+        ...ixs,
+      ],
+    }).compileToV0Message();
+    const vtx = new VersionedTransaction(msg);
+    if (extraSigners.length) vtx.sign(extraSigners);
+    const sim = await connection.simulateTransaction(vtx, {
+      sigVerify: false,
+      replaceRecentBlockhash: true,
+      commitment: "confirmed",
+      accounts: {
+        encoding: "base64",
+        addresses: [owner.toBase58(), tokenAta.toBase58()],
+      },
+    });
+    if (sim.value.err) {
+      return {
+        tokenDelta: BigInt(0),
+        solDelta: BigInt(0),
+        err: JSON.stringify(sim.value.err),
+      };
+    }
+    const [solAcct, tokAcct] = sim.value.accounts ?? [];
+    const postSol =
+      solAcct && typeof solAcct.lamports === "number"
+        ? BigInt(solAcct.lamports)
+        : preSol;
+    let postTok = preTok;
+    const data = tokAcct?.data;
+    const b64 = Array.isArray(data) ? data[0] : data;
+    if (typeof b64 === "string") {
+      const buf = Buffer.from(b64, "base64");
+      if (buf.length >= AccountLayout.span) {
+        postTok = AccountLayout.decode(buf).amount;
+      }
+    } else if (data === null || data === undefined) {
+      postTok = BigInt(0);
+    }
+    return {
+      tokenDelta: postTok - preTok,
+      solDelta: postSol - preSol,
+      err: null,
+    };
+  } catch (e) {
+    return {
+      tokenDelta: BigInt(0),
+      solDelta: BigInt(0),
+      err: e instanceof Error ? e.message : String(e),
+    };
+  }
 }
 
 export async function sendOmnipairLeverageStepTx(params: {
@@ -585,7 +669,9 @@ export async function sendOmnipairLeverageStepTx(params: {
   marginUi: number;
   leverage: number;
   slippagePercent?: number;
-}): Promise<{ sigs: string[] }> {
+  /** Build + simulate only. Never prompts a wallet or broadcasts. */
+  dryRun?: boolean;
+}): Promise<{ sigs: string[]; preview?: LeverageWalletPreview }> {
   const {
     connection,
     wallet,
@@ -665,7 +751,7 @@ export async function sendOmnipairLeverageStepTx(params: {
           throw new Error("Margin swap floor is zero — try a larger deposit");
         }
 
-        const simMargin = await simulateAtaAmount({
+        const simMargin = await simulateAtaDelta({
           connection,
           payer: owner,
           ixs: marginSwap.ixs,
@@ -716,7 +802,7 @@ export async function sendOmnipairLeverageStepTx(params: {
             skipNativeWrap: true,
           });
           // After margin coll, ATA ≈ 0; sim through borrow buy → ATA holds borrow fill.
-          const simBorrow = await simulateAtaAmount({
+          const simBorrow = await simulateAtaDelta({
             connection,
             payer: owner,
             ixs: [...ixs, ...borrowIxs, ...borrowSwap.ixs],
@@ -750,6 +836,16 @@ export async function sendOmnipairLeverageStepTx(params: {
           }
         }
 
+        if (params.dryRun) {
+          const preview = await previewLeverageWalletEffect({
+            connection,
+            owner,
+            ixs,
+            extraSigners,
+            tokenAta: projectAta,
+          });
+          return { sigs: [], preview };
+        }
         const sig = await sendTx(
           connection,
           wallet,
@@ -806,7 +902,7 @@ export async function sendOmnipairLeverageStepTx(params: {
         throw new Error("Margin sell floor is zero — try a larger deposit");
       }
 
-      const simMarginSol = await simulateAtaAmount({
+      const simMarginSol = await simulateAtaDelta({
         connection,
         payer: shortOwner,
         ixs: marginSwap.ixs,
@@ -861,7 +957,7 @@ export async function sendOmnipairLeverageStepTx(params: {
             keepWsolAta: true,
           });
           // After margin SOL coll, WSOL ≈ 0; sim through borrow sell → WSOL = borrow fill.
-          const simBorrowSol = await simulateAtaAmount({
+          const simBorrowSol = await simulateAtaDelta({
             connection,
             payer: shortOwner,
             ixs: [...ixs, ...borrowIxs, ...borrowSwap.ixs],
@@ -896,6 +992,26 @@ export async function sendOmnipairLeverageStepTx(params: {
         }
       }
 
+      if (params.dryRun) {
+        const projectTokProg = await mintTokenProgram(
+          connection,
+          snapshot.projectMint
+        );
+        const projectAta = getAssociatedTokenAddressSync(
+          snapshot.projectMint,
+          shortOwner,
+          false,
+          projectTokProg
+        );
+        const preview = await previewLeverageWalletEffect({
+          connection,
+          owner: shortOwner,
+          ixs,
+          extraSigners,
+          tokenAta: projectAta,
+        });
+        return { sigs: [], preview };
+      }
       const sig = await sendTx(
         connection,
         wallet,
