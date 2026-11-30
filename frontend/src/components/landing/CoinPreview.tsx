@@ -28,8 +28,8 @@ export default function CoinPreview({
   const displayTicker = ticker.trim() || "TICKER";
   const feeLabel =
     launchFeeSol != null && launchFeeSol !== ""
-      ? `~${launchFeeSol} SOL`
-      : "Vault rent";
+      ? `${launchFeeSol} SOL`
+      : "0.002 SOL";
 
   return (
     <aside className="lg:sticky lg:top-20">

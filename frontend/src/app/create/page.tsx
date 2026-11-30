@@ -8,11 +8,11 @@ import {
   Upload, Bird, Send, Globe, Zap, AlertCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { GRADUATION_SOL, FIXED_SUPPLY } from "@/types";
+import { FIXED_SUPPLY } from "@/types";
 import toast from "react-hot-toast";
 import Image from "next/image";
 import type { AnchorProvider } from "@coral-xyz/anchor";
-import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { useProgram } from "@/hooks/useProgram";
 import {
@@ -33,10 +33,13 @@ import {
   compressTokenImage,
   IMAGE_FILE_ACCEPT,
   IMAGE_TYPE_ERROR,
-  MAX_COMPRESSED_IMAGE_BYTES,
   MAX_IMAGE_UPLOAD_BYTES,
   isAllowedTokenImageType,
 } from "@/lib/compressImage";
+import {
+  buildLaunchFeeTransferIx,
+  LAUNCH_FEE_SOL,
+} from "@/lib/platformFee";
 
 interface FormData {
   name: string;
@@ -90,8 +93,6 @@ export default function CreatePage() {
   const [openingBuySol, setOpeningBuySol] = useState("");
   const [platformReady, setPlatformReady] = useState<boolean | null>(null);
   const [initializingPlatform, setInitializingPlatform] = useState(false);
-  /** Rent-exempt minimum for the 0-byte `sol_vault` PDA (not tradable curve liquidity). */
-  const [solVaultRentSol, setSolVaultRentSol] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [form, setForm] = useState<FormData>({
@@ -116,23 +117,6 @@ export default function CreatePage() {
       }
     }
     checkPlatform();
-  }, [connection]);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const lamports = await connection.getMinimumBalanceForRentExemption(0);
-        if (!cancelled) {
-          setSolVaultRentSol((lamports / LAMPORTS_PER_SOL).toFixed(4));
-        }
-      } catch {
-        if (!cancelled) setSolVaultRentSol(null);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
   }, [connection]);
 
   const prevWalletKeyRef = useRef<string | null>(null);
@@ -230,9 +214,6 @@ export default function CreatePage() {
     if (form.ticker.length > 10) return "Ticker must be 10 characters or less";
     return null;
   };
-
-  const launchFeeLabel = solVaultRentSol ?? "0.0009";
-  const economicsLine = `Launch fee ~${launchFeeLabel} SOL. Graduates at ${GRADUATION_SOL} SOL. Curve fee 1.0%. Omnipair swap fee 0.30%.`;
 
   const handleLaunch = async () => {
     if (isLaunching) return;
@@ -405,6 +386,14 @@ export default function CreatePage() {
         .signers([mintKeypair])
         .transaction();
 
+      // Flat 0.002 SOL launch fee → treasury, same signature as createToken.
+      const launchFee = buildLaunchFeeTransferIx(publicKey);
+      tx.add(launchFee.ix);
+      console.log("[create] launch fee", {
+        feeSol: launchFee.feeSol,
+        treasury: launchFee.treasury.toBase58(),
+      });
+
       tx.feePayer = publicKey;
       const { blockhash } = await connection.getLatestBlockhash(preflightCommitment);
       tx.recentBlockhash = blockhash;
@@ -573,10 +562,6 @@ export default function CreatePage() {
                     <p className="text-sm text-white/55">
                       Select image or drag and drop
                     </p>
-                    <p className="mt-1 text-[11px] text-white/35">
-                      Still images (no GIF) · Max 3MB · compressed to ≤
-                      {Math.round(MAX_COMPRESSED_IMAGE_BYTES / 1024)}KB
-                    </p>
                   </div>
                 )}
               </div>
@@ -690,10 +675,6 @@ export default function CreatePage() {
               </div>
             </div>
 
-            <p className="text-[12px] leading-relaxed text-white/40">
-              {economicsLine}
-            </p>
-
             {connected && platformReady === false && (
               <div className="space-y-2 rounded-xl border border-amber-500/20 bg-amber-500/10 p-4">
                 <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
@@ -745,7 +726,7 @@ export default function CreatePage() {
             ticker={form.ticker}
             description={form.description}
             imagePreview={form.imagePreview}
-            launchFeeSol={solVaultRentSol}
+            launchFeeSol={LAUNCH_FEE_SOL.toFixed(3)}
             creatorFeePct={0}
             curveFeePct={1}
             swapFeePct={0.3}

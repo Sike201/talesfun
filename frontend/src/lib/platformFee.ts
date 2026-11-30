@@ -75,3 +75,35 @@ export function buildPlatformFeeTransferIx(params: {
     feeSol: Number(feeLamports) / 1e9,
   };
 }
+
+/** Flat SOL charged on every token create, skimmed to the platform treasury. */
+export const LAUNCH_FEE_SOL = 0.002;
+export const LAUNCH_FEE_LAMPORTS = Math.round(LAUNCH_FEE_SOL * 1e9);
+
+/**
+ * Fixed 0.002 SOL launch fee → treasury, bundled in the same createToken signature.
+ * Throws if `NEXT_PUBLIC_PLATFORM_FEE_WALLET` is unset so launches never skip the fee.
+ */
+export function buildLaunchFeeTransferIx(from: PublicKey): {
+  ix: TransactionInstruction;
+  feeLamports: number;
+  feeSol: number;
+  treasury: PublicKey;
+} {
+  const to = platformFeeRecipient();
+  if (!to) {
+    throw new Error(
+      "Platform treasury is not configured (NEXT_PUBLIC_PLATFORM_FEE_WALLET)"
+    );
+  }
+  return {
+    ix: SystemProgram.transfer({
+      fromPubkey: from,
+      toPubkey: to,
+      lamports: LAUNCH_FEE_LAMPORTS,
+    }),
+    feeLamports: LAUNCH_FEE_LAMPORTS,
+    feeSol: LAUNCH_FEE_SOL,
+    treasury: to,
+  };
+}
