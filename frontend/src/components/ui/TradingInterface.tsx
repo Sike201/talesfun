@@ -454,7 +454,7 @@ function LeverageRangeControl({
   return (
     <TalesPoolRangeSlider
       label="Leverage"
-      labelHint="How much borrowed size vs your margin. Smaller deposits vs pool depth unlock higher max leverage (Omnipair size-based IM)."
+      labelHint="Fillable leverage for this deposit (updates when you change SOL/TOKEN). Never higher than what the open can actually borrow."
       value={value}
       min={MIN_LEVERAGE}
       max={hi}
@@ -469,7 +469,7 @@ function LeverageRangeControl({
           <span className="font-semibold text-white/80">{hi.toFixed(1)}x</span>
           {depthSol > 0 ? (
             <FieldHint
-              text={`Highest leverage that fits this deposit vs pool borrow cash and size bands (L≈${depthSol.toFixed(2)} SOL). Larger deposits lower the max — same as Omnipair "Max".`}
+              text={`Highest leverage this deposit can fill right now (borrow cash + CF). Recalculates when margin changes. L≈${depthSol.toFixed(2)} SOL.`}
             />
           ) : null}
         </span>
@@ -1221,8 +1221,8 @@ function LeveragePanel({
       : token.currentPrice;
   const usd = solUsd ?? 140;
   const currentPriceUSD = spot * usd;
-  // Dusk V2 sizing: size-band IM + recursive max-that-fits (cash / 1/(1−CF)).
-  // Slider stops where long/short size stops growing.
+  // Slider max = fillable leverage (cash + recursive CF on V1; IM bands on Dusk).
+  // Recomputed whenever SOL/TOKEN deposit changes so Max never oversells.
   const positionNotionalSol =
     direction === "long"
       ? Math.max(0, marginNum)
@@ -1239,17 +1239,19 @@ function LeveragePanel({
     referenceDepthSol,
     cashReserveSol,
   });
+  const poolProtocol = omnipairPoolSnapshot?.protocol ?? "v1";
   const liquidityMaxLev =
     omnipairPoolSnapshot && marginNum > 0
       ? maxLeverageFromBorrowHeadroom({
           direction,
           marginUi: marginNum,
           snapshot: omnipairPoolSnapshot,
+          protocol: poolProtocol,
         })
       : sizeBandMaxLev;
   const maxLev = clampLeverage(
     Math.min(sizeBandMaxLev, liquidityMaxLev),
-    sizeBandMaxLev
+    Math.min(sizeBandMaxLev, liquidityMaxLev)
   );
   const [leverage, setLeverage] = useState(() =>
     clampLeverage(Math.min(3, maxLev), maxLev)
@@ -1308,6 +1310,13 @@ function LeveragePanel({
           : notionalToken * currentPriceUSD
       : 0;
   const hasSize = sizeNum > 0;
+  /** What the open will actually deliver (may be below the slider if clipped). */
+  const displayLev = clampLeverage(
+    direction === "long"
+      ? (longFlows?.effectiveLeverage ?? lockedLev)
+      : (shortFlows?.effectiveLeverage ?? lockedLev),
+    maxLev
+  );
   const marginValueUsd =
     direction === "long"
       ? marginRequiredSol * usd
@@ -1607,12 +1616,24 @@ function LeveragePanel({
         debtRaw = opened.debtRaw;
       }
       const primarySig = sigs[sigs.length - 1] || sigs[0];
+      // Persist fillable leverage, not the pre-clip slider ask.
+      let effLev = displayLev;
+      if (debtRaw != null && marginUi > 0) {
+        const debtUi =
+          direction === "long"
+            ? Number(debtRaw) / 1e9
+            : Number(debtRaw) /
+              10 ** (omnipairPoolSnapshot.projectTokenDecimals || 6);
+        if (debtUi >= 0) {
+          effLev = clampLeverage(1 + debtUi / marginUi, Math.max(maxLev, 10));
+        }
+      }
       const row = upsertOpenPosition({
         mint: token.mint,
         wallet: wallet.publicKey.toBase58(),
         kind: "trade",
         direction,
-        leverage: levUsed,
+        leverage: effLev,
         marginUi,
         entrySpotSol: spot,
         entrySolUsd: usd,
@@ -1626,7 +1647,7 @@ function LeveragePanel({
       setOpenPos({
         id: row.id,
         direction,
-        leverage: levUsed,
+        leverage: effLev,
         marginUi,
         sizeTokenUi: sizeNum,
         entrySpotSol: spot,
@@ -1636,7 +1657,7 @@ function LeveragePanel({
       setMargin("");
       maxPinnedRef.current = false;
       toast.success(
-        `${direction === "long" ? "Long" : "Short"} ${levUsed.toFixed(1)}x opened`
+        `${direction === "long" ? "Long" : "Short"} ${effLev.toFixed(1)}x opened`
       );
       if (primarySig) {
         const solRaw =
@@ -2029,7 +2050,7 @@ function LeveragePanel({
                 />
               </span>
               <span className="text-[10px] tabular-nums text-white/35">
-                {hasSize ? `${lockedLev.toFixed(1)}x` : "—"}
+                {hasSize ? `${displayLev.toFixed(1)}x` : "—"}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -2137,7 +2158,7 @@ function LeveragePanel({
             {!isOneX ? (
               <TalesTradeDetailsRow
                 label={
-                  <LabelWithHint hint="Highest leverage for this deposit size vs pool depth (Omnipair size-based IM). Smaller deposits unlock higher max — up to 10×.">
+                  <LabelWithHint hint="Highest fillable leverage for this deposit (cash headroom + borrow power). Updates when you change the SOL/TOKEN amount.">
                     Max leverage
                   </LabelWithHint>
                 }
@@ -2192,9 +2213,9 @@ function LeveragePanel({
               ? "Opening…"
               : marginRequired > 0
                 ? direction === "long"
-                  ? `Long ${lockedLev.toFixed(1)}x · ${marginRequiredSol.toFixed(4)} SOL`
-                  : `Short ${lockedLev.toFixed(1)}x · ${formatNumberCompact(marginRequiredToken)} ${displayTicker}`
-                : `Open ${lockedLev.toFixed(1)}x ${direction === "long" ? "Long" : "Short"}`}
+                  ? `Long ${displayLev.toFixed(1)}x · ${marginRequiredSol.toFixed(4)} SOL`
+                  : `Short ${displayLev.toFixed(1)}x · ${formatNumberCompact(marginRequiredToken)} ${displayTicker}`
+                : `Open ${displayLev.toFixed(1)}x ${direction === "long" ? "Long" : "Short"}`}
           </button>
         )
       ) : (

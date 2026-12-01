@@ -752,6 +752,7 @@ export async function sendOmnipairLeverageStepTx(params: {
     direction,
     marginUi,
     snapshot,
+    protocol: snapshot.protocol ?? "v1",
   });
   const maxLev = Math.min(sizeBandMax, liquidityMax);
   const lev = clampLeverage(leverage, maxLev);
