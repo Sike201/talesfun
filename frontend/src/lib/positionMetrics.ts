@@ -262,11 +262,18 @@ export function executableTradePnlUsd(params: {
             return equityUsd;
           })();
     marginCostUsd = clampEntryToEquity(marginCostUsd, equityUsd);
-    const pnlUsd = equityUsd - marginCostUsd;
+    // Equity (close residual) must not exceed gross collateral notional.
+    const collMarkUsd =
+      q.collateralSymbol === "SOL"
+        ? q.collateralUi * solUsd
+        : q.collateralUi * spotSol * solUsd;
+    const markUsd =
+      collMarkUsd > 0 ? Math.min(equityUsd, collMarkUsd) : equityUsd;
+    const pnlUsd = markUsd - marginCostUsd;
     const pnlPct = marginCostUsd > 0 ? (pnlUsd / marginCostUsd) * 100 : 0;
     return {
       entryUsd: marginCostUsd,
-      markUsd: equityUsd,
+      markUsd,
       pnlUsd,
       pnlPct,
       exitImpactPct: q.priceImpactPct,

@@ -469,7 +469,7 @@ export default function TokenPositionsList({
     let pnl = 0;
     let exposure = 0;
     for (const p of displayTrades) {
-      const { markUsd, pnlUsd } = executableTradePnlUsd({
+      const exec = executableTradePnlUsd({
         pos: p,
         onChain,
         snapshot: omnipairPoolSnapshot,
@@ -477,20 +477,31 @@ export default function TokenPositionsList({
         solUsd: usd,
         totalSupply: supply,
       });
-      value += markUsd;
-      pnl += pnlUsd;
-      exposure += tradeExposureUsd(p, {
-        collateralUsd: risk?.collateralUsd ?? null,
-      });
+      // Size = gross collateral notional; Value = equity (coll − debt).
+      // Equity can never exceed size.
+      const collUsd =
+        risk?.collateralUsd != null && risk.collateralUsd > 0
+          ? risk.collateralUsd
+          : tradeExposureUsd(p);
+      const debtUsd = risk?.debtUsd != null ? Math.max(0, risk.debtUsd) : 0;
+      const equityUsd =
+        risk != null
+          ? Math.max(0, collUsd - debtUsd)
+          : Math.min(exec.markUsd, collUsd > 0 ? collUsd : exec.markUsd);
+      const sizeUsd = Math.max(collUsd, equityUsd);
+      value += equityUsd;
+      pnl +=
+        risk != null ? equityUsd - exec.entryUsd : exec.pnlUsd;
+      exposure += sizeUsd;
     }
     for (const p of displayLoans) {
-      value +=
+      const coll =
         risk?.collateralUsd ??
         p.marginUi * (p.entrySpotSol || spotSol) * usd;
-      exposure += (p.borrowSolUi ?? 0) * usd;
-    }
-    if (risk && displayTrades.length > 0 && value <= 0) {
-      value = Math.max(0, risk.collateralUsd - risk.debtUsd);
+      const debt = risk?.debtUsd ?? (p.borrowSolUi ?? 0) * usd;
+      const equity = Math.max(0, coll - debt);
+      value += equity;
+      exposure += Math.max(coll, equity);
     }
     return { value, pnl, exposure };
   }, [displayTrades, displayLoans, onChain, omnipairPoolSnapshot, spotSol, risk, usd, supply]);
@@ -692,18 +703,37 @@ export default function TokenPositionsList({
       solUsd: usd,
       totalSupply: supply,
     });
+    // Prefer on-chain equity (coll − debt). Never show equity above collateral size.
+    const collUsd = risk?.collateralUsd ?? 0;
+    const debtUsd = risk?.debtUsd ?? 0;
+    const equityFromRisk =
+      risk != null ? Math.max(0, collUsd - debtUsd) : 0;
     const markUsd =
-      execMark.markUsd > 0
-        ? execMark.markUsd
-        : risk
-          ? Math.max(0, risk.collateralUsd - risk.debtUsd)
+      equityFromRisk > 0
+        ? equityFromRisk
+        : execMark.markUsd > 0
+          ? collUsd > 0
+            ? Math.min(execMark.markUsd, collUsd)
+            : execMark.markUsd
           : 0;
-    const pnlUsd = execMark.markUsd > 0 || execMark.isExecutable ? execMark.pnlUsd : 0;
+    const pnlUsd =
+      equityFromRisk > 0
+        ? markUsd - execMark.entryUsd
+        : execMark.markUsd > 0 || execMark.isExecutable
+          ? execMark.pnlUsd
+          : 0;
     const expanded = expandedId === p.id;
     const busy = busyId === p.id;
     const sideLabel = p.direction === "long" ? "Long" : "Short";
+    // Prefer live leverage from collateral / equity over stale local 10×.
+    const liveLev =
+      equityFromRisk > 0 && collUsd > equityFromRisk
+        ? collUsd / equityFromRisk
+        : debtUsd > 0 && execMark.entryUsd > 0
+          ? (execMark.entryUsd + debtUsd) / execMark.entryUsd
+          : p.leverage;
     const lev =
-      p.leverage > 0 ? `${p.leverage.toFixed(1)}x ` : "";
+      liveLev > 0 ? `${Math.min(liveLev, 50).toFixed(1)}x ` : "";
 
     return (
       <div

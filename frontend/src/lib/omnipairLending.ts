@@ -91,6 +91,33 @@ async function sendTx(
   label: string,
   opts?: { extraSigners?: Keypair[]; computeUnits?: number }
 ): Promise<string> {
+  const built = await buildSignedTx(connection, wallet, ixs, opts);
+  const sig = await connection.sendRawTransaction(built.serialized, {
+    skipPreflight: false,
+    maxRetries: 3,
+  });
+  await connection.confirmTransaction(
+    {
+      signature: sig,
+      blockhash: built.blockhash,
+      lastValidBlockHeight: built.lastValidBlockHeight,
+    },
+    "confirmed"
+  );
+  console.info(`[omnipair:lending] ${label}`, sig);
+  return sig;
+}
+
+async function buildSignedTx(
+  connection: Connection,
+  wallet: AnchorWallet,
+  ixs: Parameters<Transaction["add"]>[0][],
+  opts?: { extraSigners?: Keypair[]; computeUnits?: number }
+): Promise<{
+  serialized: Uint8Array;
+  blockhash: string;
+  lastValidBlockHeight: number;
+}> {
   const tx = new Transaction().add(
     ComputeBudgetProgram.setComputeUnitLimit({
       units: opts?.computeUnits ?? CU,
@@ -105,16 +132,75 @@ async function sendTx(
     tx.partialSign(...opts.extraSigners);
   }
   const signed = await wallet.signTransaction(tx);
-  const sig = await connection.sendRawTransaction(signed.serialize(), {
-    skipPreflight: false,
-    maxRetries: 3,
-  });
-  await connection.confirmTransaction(
-    { signature: sig, blockhash, lastValidBlockHeight },
-    "confirmed"
-  );
-  console.info(`[omnipair:lending] ${label}`, sig);
-  return sig;
+  return {
+    serialized: signed.serialize(),
+    blockhash,
+    lastValidBlockHeight,
+  };
+}
+
+/**
+ * One wallet approval for several txs (Phantom signAllTransactions), then send
+ * sequentially. Used so recursive leverage feels like a single open.
+ */
+async function sendTxBundle(
+  connection: Connection,
+  wallet: AnchorWallet,
+  parts: {
+    ixs: Parameters<Transaction["add"]>[0][];
+    extraSigners?: Keypair[];
+    label: string;
+    computeUnits?: number;
+  }[]
+): Promise<string[]> {
+  if (parts.length === 0) return [];
+  if (parts.length === 1) {
+    const p = parts[0]!;
+    return [
+      await sendTx(connection, wallet, p.ixs, p.label, {
+        extraSigners: p.extraSigners,
+        computeUnits: p.computeUnits,
+      }),
+    ];
+  }
+  const { blockhash, lastValidBlockHeight } =
+    await connection.getLatestBlockhash("confirmed");
+  const txs: Transaction[] = [];
+  for (const p of parts) {
+    const tx = new Transaction().add(
+      ComputeBudgetProgram.setComputeUnitLimit({
+        units: p.computeUnits ?? CU,
+      }),
+      ...p.ixs
+    );
+    tx.feePayer = wallet.publicKey;
+    tx.recentBlockhash = blockhash;
+    if (p.extraSigners?.length) tx.partialSign(...p.extraSigners);
+    txs.push(tx);
+  }
+  const signAll =
+    wallet.signAllTransactions?.bind(wallet) ??
+    (async (batch: Transaction[]) => {
+      const out: Transaction[] = [];
+      for (const t of batch) out.push(await wallet.signTransaction(t));
+      return out;
+    });
+  const signed = await signAll(txs);
+  const sigs: string[] = [];
+  for (let i = 0; i < signed.length; i++) {
+    const raw = signed[i]!.serialize();
+    const sig = await connection.sendRawTransaction(raw, {
+      skipPreflight: false,
+      maxRetries: 3,
+    });
+    await connection.confirmTransaction(
+      { signature: sig, blockhash, lastValidBlockHeight },
+      "confirmed"
+    );
+    console.info(`[omnipair:lending] ${parts[i]!.label}`, sig);
+    sigs.push(sig);
+  }
+  return sigs;
 }
 
 async function buildAddCollateralIxs(params: {
@@ -863,8 +949,7 @@ export async function sendOmnipairLeverageStepTx(params: {
         let totalLongCollRaw = marginColl;
         let totalLongDebtRaw = BigInt(0);
 
-        // First signature: margin + one borrow loop (legacy tx size cap).
-        // Extra leverage is applied as follow-up increase txs below.
+        // Single signature: margin buy + one borrow loop.
         let rSolCursor =
           BigInt(snapshot.reserveSolRaw) + marginSwap.amountIn;
         let rProjCursor =
@@ -950,6 +1035,90 @@ export async function sendOmnipairLeverageStepTx(params: {
         if (preview.err) {
           throw new Error(`Simulation failed: ${preview.err}`);
         }
+
+        // Build follow-up increase legs (separate txs, one wallet approval).
+        type BundlePart = {
+          ixs: TransactionInstruction[];
+          extraSigners?: Keypair[];
+          label: string;
+          computeUnits?: number;
+        };
+        const parts: BundlePart[] = [
+          {
+            ixs,
+            extraSigners,
+            label:
+              totalLongDebtRaw > BigInt(0)
+                ? "leverage_long_open"
+                : "leverage_long_open_1x",
+            computeUnits: 1_400_000,
+          },
+        ];
+
+        // Pre-build increases offline (same blockhash / one signAll). Amounts use
+        // reserve cursors — cannot sim against post-open state before open lands.
+        for (let bump = 0; bump < 5 && remainingBorrow > 0.000_001; bump++) {
+          const power =
+            Math.max(0, collMarkSol * cf - debtSol) * 0.88;
+          const thisBorrow = Math.min(remainingBorrow, power);
+          if (thisBorrow <= 0.000_001) break;
+          const borrowRaw = BigInt(Math.floor(thisBorrow * 1e9));
+          if (borrowRaw <= BigInt(0)) break;
+          const bumpIxs: TransactionInstruction[] = [];
+          const bumpSigners: Keypair[] = [];
+          const borrowIxs = await buildBorrowIxs({
+            connection,
+            wallet,
+            snapshot,
+            borrowMint: NATIVE_MINT,
+            amountRaw: borrowRaw,
+            keepWsolAta: true,
+          });
+          const borrowSwap = await buildOmnipairSwapIxs({
+            connection,
+            wallet,
+            snapshot,
+            side: "buy",
+            amountUi: Number(borrowRaw) / 1e9,
+            slippagePercent: Math.min(40, longSlip + 6 + bump * 3),
+            skipNativeWrap: true,
+            overrideReserves: {
+              reserveSolRaw: rSolCursor,
+              reserveProjectRaw: rProjCursor,
+            },
+          });
+          const collEst =
+            borrowSwap.expectedAmountOut > BigInt(0)
+              ? (borrowSwap.expectedAmountOut * BigInt(96)) / BigInt(100)
+              : borrowSwap.minAmountOut;
+          if (collEst <= BigInt(0)) break;
+          bumpIxs.push(...borrowIxs, ...borrowSwap.ixs);
+          bumpSigners.push(...borrowSwap.signers);
+          bumpIxs.push(
+            ...(await buildAddCollateralIxs({
+              connection,
+              wallet,
+              snapshot,
+              collateralMint: snapshot.projectMint,
+              amountRaw: collEst,
+            }))
+          );
+          parts.push({
+            ixs: bumpIxs,
+            extraSigners: bumpSigners,
+            label: `leverage_long_increase_${bump}`,
+            computeUnits: 1_400_000,
+          });
+          totalLongDebtRaw += borrowRaw;
+          totalLongCollRaw += collEst;
+          debtSol += Number(borrowRaw) / 1e9;
+          remainingBorrow -= thisBorrow;
+          rSolCursor = rSolCursor + borrowRaw;
+          rProjCursor =
+            rProjCursor > collEst ? rProjCursor - collEst : BigInt(1);
+          collMarkSol += thisBorrow * 0.97;
+        }
+
         if (params.dryRun) {
           return {
             sigs: [],
@@ -958,118 +1127,9 @@ export async function sendOmnipairLeverageStepTx(params: {
             debtRaw: totalLongDebtRaw,
           };
         }
-        const sigs: string[] = [];
-        const sig = await sendTx(
-          connection,
-          wallet,
-          ixs,
-          totalLongDebtRaw > BigInt(0)
-            ? "leverage_long_open"
-            : "leverage_long_open_1x",
-          { extraSigners, computeUnits: 1_400_000 }
-        );
-        sigs.push(sig);
 
-        // Follow-up increases — each signature is one borrow+swap+add cycle.
-        for (let bump = 0; bump < 3 && remainingBorrow > 0.000_001; bump++) {
-          const power =
-            Math.max(0, collMarkSol * cf - debtSol) * 0.92;
-          let thisBorrow = Math.min(remainingBorrow, power);
-          if (thisBorrow <= 0.000_001) break;
-          let liveSnap = snapshot;
-          try {
-            const refreshed = await (
-              await import("./omnipairPoolState")
-            ).fetchOmnipairPoolSnapshot(
-              connection,
-              snapshot.pair.toBase58(),
-              snapshot.projectMint.toBase58(),
-              owner
-            );
-            if (refreshed.ok) liveSnap = refreshed.data;
-          } catch {
-            /* keep */
-          }
-          let bumped = false;
-          for (let shrink = 0; shrink < 3 && thisBorrow > 0.000_001; shrink++) {
-            const borrowRaw = BigInt(Math.floor(thisBorrow * 1e9));
-            if (borrowRaw <= BigInt(0)) break;
-            const bumpIxs: TransactionInstruction[] = [];
-            const bumpSigners: Keypair[] = [];
-            const borrowIxs = await buildBorrowIxs({
-              connection,
-              wallet,
-              snapshot: liveSnap,
-              borrowMint: NATIVE_MINT,
-              amountRaw: borrowRaw,
-              keepWsolAta: true,
-            });
-            const borrowSwap = await buildOmnipairSwapIxs({
-              connection,
-              wallet,
-              snapshot: liveSnap,
-              side: "buy",
-              amountUi: Number(borrowRaw) / 1e9,
-              slippagePercent: Math.min(35, longSlip + 4 + bump * 3),
-              skipNativeWrap: true,
-            });
-            bumpIxs.push(...borrowIxs, ...borrowSwap.ixs);
-            bumpSigners.push(...borrowSwap.signers);
-            const simBorrow = await simulateAtaDelta({
-              connection,
-              payer: owner,
-              ixs: bumpIxs,
-              ata: projectAta,
-              extraSigners: bumpSigners,
-            });
-            if (simBorrow == null || simBorrow <= BigInt(0)) {
-              thisBorrow *= 0.55;
-              continue;
-            }
-            bumpIxs.push(
-              ...(await buildAddCollateralIxs({
-                connection,
-                wallet,
-                snapshot: liveSnap,
-                collateralMint: liveSnap.projectMint,
-                amountRaw: simBorrow,
-              }))
-            );
-            const bumpPreview = await previewLeverageWalletEffect({
-              connection,
-              owner,
-              ixs: bumpIxs,
-              extraSigners: bumpSigners,
-              tokenAta: projectAta,
-            });
-            if (bumpPreview.err) {
-              thisBorrow *= 0.55;
-              continue;
-            }
-            const bumpSig = await sendTx(
-              connection,
-              wallet,
-              bumpIxs,
-              "leverage_long_increase",
-              { extraSigners: bumpSigners, computeUnits: 1_400_000 }
-            );
-            console.info("[omnipair:leverage] long increase", {
-              bump,
-              thisBorrow,
-              sig: bumpSig,
-            });
-            sigs.push(bumpSig);
-            totalLongDebtRaw += borrowRaw;
-            totalLongCollRaw += simBorrow;
-            debtSol += Number(borrowRaw) / 1e9;
-            remainingBorrow -= thisBorrow;
-            collMarkSol += thisBorrow * 0.97;
-            bumped = true;
-            break;
-          }
-          if (!bumped) break;
-        }
-
+        // One Phantom approval for open + recursive increases.
+        const sigs = await sendTxBundle(connection, wallet, parts);
         return {
           sigs,
           preview,
@@ -1078,6 +1138,30 @@ export async function sendOmnipairLeverageStepTx(params: {
         };
       } catch (e) {
         lastErr = e;
+        // Never retry a full open if a prior bundle already posted collateral/debt.
+        try {
+          const mid = await fetchOmnipairUserPosition({
+            connection,
+            wallet,
+            snapshot,
+          });
+          if (
+            mid &&
+            (mid.debt0Raw > BigInt(0) ||
+              mid.debt1Raw > BigInt(0) ||
+              mid.collateral0 > BigInt(0) ||
+              mid.collateral1 > BigInt(0))
+          ) {
+            throw e instanceof Error
+              ? e
+              : new Error("Leverage open partially filled — not retrying");
+          }
+        } catch (inner) {
+          if (inner === e || (inner instanceof Error && inner === lastErr)) {
+            throw inner;
+          }
+          /* position fetch failed — fall through to retry rules */
+        }
         if (!isRetryableOpenErr(e)) throw e;
         if (lev <= 1.05 && attempt >= 2) throw e;
         console.warn(
@@ -1263,6 +1347,87 @@ export async function sendOmnipairLeverageStepTx(params: {
       if (preview.err) {
         throw new Error(`Simulation failed: ${preview.err}`);
       }
+
+      type BundlePart = {
+        ixs: TransactionInstruction[];
+        extraSigners?: Keypair[];
+        label: string;
+        computeUnits?: number;
+      };
+      const parts: BundlePart[] = [
+        {
+          ixs,
+          extraSigners,
+          label:
+            totalShortDebtRaw > BigInt(0)
+              ? "leverage_short_open"
+              : "leverage_short_open_1x",
+          computeUnits: 1_400_000,
+        },
+      ];
+
+      for (let bump = 0; bump < 5 && remainingBorrow > 1e-9; bump++) {
+        const power =
+          Math.max(0, collMarkTok * shortCf - debtTok) * 0.88;
+        const thisBorrow = Math.min(remainingBorrow, power);
+        if (thisBorrow <= 1e-9) break;
+        const borrowRaw = BigInt(Math.floor(thisBorrow * 10 ** dec));
+        if (borrowRaw <= BigInt(0)) break;
+        const bumpIxs: TransactionInstruction[] = [];
+        const bumpSigners: Keypair[] = [];
+        const borrowIxs = await buildBorrowIxs({
+          connection,
+          wallet,
+          snapshot,
+          borrowMint: snapshot.projectMint,
+          amountRaw: borrowRaw,
+        });
+        const sellUi = (Number(borrowRaw) / 10 ** dec) * 0.98;
+        const borrowSwap = await buildOmnipairSwapIxs({
+          connection,
+          wallet,
+          snapshot,
+          side: "sell",
+          amountUi: sellUi,
+          slippagePercent: Math.min(45, shortSlip + 6 + bump * 3),
+          keepWsolAta: true,
+          overrideReserves: {
+            reserveSolRaw: rSolCursor,
+            reserveProjectRaw: rProjCursor,
+          },
+        });
+        const collEst =
+          borrowSwap.expectedAmountOut > BigInt(0)
+            ? (borrowSwap.expectedAmountOut * BigInt(96)) / BigInt(100)
+            : borrowSwap.minAmountOut;
+        if (collEst <= BigInt(0)) break;
+        bumpIxs.push(...borrowIxs, ...borrowSwap.ixs);
+        bumpSigners.push(...borrowSwap.signers);
+        bumpIxs.push(
+          ...(await buildAddCollateralIxs({
+            connection,
+            wallet,
+            snapshot,
+            collateralMint: NATIVE_MINT,
+            amountRaw: collEst,
+            wsolAlreadyFunded: true,
+          }))
+        );
+        parts.push({
+          ixs: bumpIxs,
+          extraSigners: bumpSigners,
+          label: `leverage_short_increase_${bump}`,
+          computeUnits: 1_400_000,
+        });
+        totalShortDebtRaw += borrowRaw;
+        debtTok += Number(borrowRaw) / 10 ** dec;
+        remainingBorrow -= thisBorrow;
+        rProjCursor = rProjCursor + borrowRaw;
+        rSolCursor =
+          rSolCursor > collEst ? rSolCursor - collEst : BigInt(1);
+        collMarkTok += thisBorrow * 0.97;
+      }
+
       if (params.dryRun) {
         return {
           sigs: [],
@@ -1270,117 +1435,8 @@ export async function sendOmnipairLeverageStepTx(params: {
           debtRaw: totalShortDebtRaw,
         };
       }
-      const sigs: string[] = [];
-      const sig = await sendTx(
-        connection,
-        wallet,
-        ixs,
-        totalShortDebtRaw > BigInt(0)
-          ? "leverage_short_open"
-          : "leverage_short_open_1x",
-        { extraSigners, computeUnits: 1_400_000 }
-      );
-      sigs.push(sig);
 
-      for (let bump = 0; bump < 3 && remainingBorrow > 1e-9; bump++) {
-        const power =
-          Math.max(0, collMarkTok * shortCf - debtTok) * 0.92;
-        let thisBorrow = Math.min(remainingBorrow, power);
-        if (thisBorrow <= 1e-9) break;
-        let liveSnap = snapshot;
-        try {
-          const refreshed = await (
-            await import("./omnipairPoolState")
-          ).fetchOmnipairPoolSnapshot(
-            connection,
-            snapshot.pair.toBase58(),
-            snapshot.projectMint.toBase58(),
-            shortOwner
-          );
-          if (refreshed.ok) liveSnap = refreshed.data;
-        } catch {
-          /* keep */
-        }
-        let bumped = false;
-        for (let shrink = 0; shrink < 3 && thisBorrow > 1e-9; shrink++) {
-          const borrowRaw = BigInt(Math.floor(thisBorrow * 10 ** dec));
-          if (borrowRaw <= BigInt(0)) break;
-          const bumpIxs: TransactionInstruction[] = [];
-          const bumpSigners: Keypair[] = [];
-          const borrowIxs = await buildBorrowIxs({
-            connection,
-            wallet,
-            snapshot: liveSnap,
-            borrowMint: liveSnap.projectMint,
-            amountRaw: borrowRaw,
-          });
-          const sellUi = (Number(borrowRaw) / 10 ** dec) * 0.98;
-          const borrowSwap = await buildOmnipairSwapIxs({
-            connection,
-            wallet,
-            snapshot: liveSnap,
-            side: "sell",
-            amountUi: sellUi,
-            slippagePercent: Math.min(40, shortSlip + 4 + bump * 3),
-            keepWsolAta: true,
-          });
-          bumpIxs.push(...borrowIxs, ...borrowSwap.ixs);
-          bumpSigners.push(...borrowSwap.signers);
-          const simBorrowSol = await simulateAtaDelta({
-            connection,
-            payer: shortOwner,
-            ixs: bumpIxs,
-            ata: wsolAta,
-            extraSigners: bumpSigners,
-          });
-          if (simBorrowSol == null || simBorrowSol <= BigInt(0)) {
-            thisBorrow *= 0.55;
-            continue;
-          }
-          bumpIxs.push(
-            ...(await buildAddCollateralIxs({
-              connection,
-              wallet,
-              snapshot: liveSnap,
-              collateralMint: NATIVE_MINT,
-              amountRaw: simBorrowSol,
-              wsolAlreadyFunded: true,
-            }))
-          );
-          const bumpPreview = await previewLeverageWalletEffect({
-            connection,
-            owner: shortOwner,
-            ixs: bumpIxs,
-            extraSigners: bumpSigners,
-            tokenAta: projectAta,
-          });
-          if (bumpPreview.err) {
-            thisBorrow *= 0.55;
-            continue;
-          }
-          const bumpSig = await sendTx(
-            connection,
-            wallet,
-            bumpIxs,
-            "leverage_short_increase",
-            { extraSigners: bumpSigners, computeUnits: 1_400_000 }
-          );
-          console.info("[omnipair:leverage] short increase", {
-            bump,
-            thisBorrow,
-            sig: bumpSig,
-          });
-          sigs.push(bumpSig);
-          totalShortDebtRaw += borrowRaw;
-          debtTok += Number(borrowRaw) / 10 ** dec;
-          remainingBorrow -= thisBorrow;
-          collMarkTok += thisBorrow * 0.97;
-          bumped = true;
-          break;
-        }
-        if (!bumped) break;
-      }
-
+      const sigs = await sendTxBundle(connection, wallet, parts);
       return { sigs, preview, debtRaw: totalShortDebtRaw };
     } catch (e) {
       lastErr = e;

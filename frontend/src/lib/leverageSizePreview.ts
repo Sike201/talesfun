@@ -102,22 +102,21 @@ export function recursiveCfLeverageCeiling(cf: number): number {
 }
 
 /**
- * What V1 open + follow-up increase txs can actually reach (matches
- * sendOmnipairLeverageStepTx: 1 open borrow + up to 3 increase bumps).
+ * Simulate N recursive borrow steps (open + increases) against CF.
+ * Tiny deposits → approaches 1/(1−CF); used for preview/fill modeling.
  */
 export function fillableLeverageFromBorrowLoops(params: {
   marginUi: number;
   cf: number;
-  /** Borrow steps (open + increases). */
+  /** Borrow steps (open + follow-ups). Default covers a full recursive climb. */
   loops?: number;
   haircut?: number;
 }): number {
   const m = Math.max(0, params.marginUi);
   if (!(m > 0)) return 1;
   const cf = Math.min(0.95, Math.max(0.05, params.cf));
-  const loops = Math.max(1, params.loops ?? 4);
-  // Conservative vs on-chain CF marks (fees + locked liq CF cause 6010 shrinks).
-  const haircut = params.haircut ?? 0.78;
+  const loops = Math.max(1, params.loops ?? 8);
+  const haircut = params.haircut ?? 0.9;
   let coll = m * 0.97;
   let debt = 0;
   for (let i = 0; i < loops; i++) {
@@ -130,10 +129,10 @@ export function fillableLeverageFromBorrowLoops(params: {
 }
 
 /**
- * Highest leverage that can actually be filled for this deposit.
- * min(cash headroom, recursive CF ceiling ≈ 1/(1−CF)).
- * Size-band IM is applied separately by the UI — this is the fillable cap so
- * the slider never advertises 10× when opens will only reach ~2–3× on V1.
+ * Highest leverage that fits this deposit (Omnipair "Max that fits"):
+ * min(cash headroom, recursive CF ≈ 1/(1−CF)).
+ * Tiny deposits → high max; large deposits → lower (impact CF + cash).
+ * Size-band IM is applied by the UI via poolMaxLeverage.
  */
 export function maxLeverageFromBorrowHeadroom(params: {
   direction: "long" | "short";
@@ -161,11 +160,12 @@ export function maxLeverageFromBorrowHeadroom(params: {
         : params.snapshot.utilizationProject,
     fixedCfBps: params.snapshot.fixedCfBps,
   });
-  // V1: only advertise what open + increase loops can fill (not asymptotic 1/(1−CF)).
+  // V2 size bands (UI) × cash × recursive CF ceiling 1/(1−CF).
+  // Tiny deposits → high CF → higher max; large deposits → impact CF drops.
   const cfFit =
     params.protocol === "dusk"
       ? Number.POSITIVE_INFINITY
-      : fillableLeverageFromBorrowLoops({ marginUi: m, cf });
+      : recursiveCfLeverageCeiling(cf);
 
   if (params.direction === "long") {
     const headroom = longBorrowHeadroomSol(params.snapshot);
@@ -220,9 +220,9 @@ export function estimateLongOpenFlows(params: {
     utilization: params.snapshot.utilizationSol,
     fixedCfBps: params.snapshot.fixedCfBps,
   });
-  // Fillable borrow: cash + what N borrow loops can post (matches open path).
-  const loopLev = fillableLeverageFromBorrowLoops({ marginUi: marginSol, cf });
-  const cfBorrowCap = marginSol * Math.max(0, loopLev - 1);
+  // Recursive climb toward 1/(1−CF), clipped by cash (batched open path).
+  const cfBorrowCap =
+    marginSol * Math.max(0, recursiveCfLeverageCeiling(cf) - 1);
   const wantBorrow = lev <= 1.05 ? 0 : marginSol * (lev - 1);
   const borrowSol = Math.min(wantBorrow, headroom, cfBorrowCap);
   const leverageClippedByLiquidity =
@@ -297,11 +297,8 @@ export function estimateShortOpenFlows(params: {
     utilization: params.snapshot.utilizationProject,
     fixedCfBps: params.snapshot.fixedCfBps,
   });
-  const loopLev = fillableLeverageFromBorrowLoops({
-    marginUi: marginTokenUi,
-    cf,
-  });
-  const cfBorrowCap = marginTokenUi * Math.max(0, loopLev - 1);
+  const cfBorrowCap =
+    marginTokenUi * Math.max(0, recursiveCfLeverageCeiling(cf) - 1);
   const wantBorrow = lev <= 1.05 ? 0 : marginTokenUi * (lev - 1);
   const borrowTokenUi = Math.min(wantBorrow, headroom, cfBorrowCap);
   const leverageClippedByLiquidity =

@@ -1221,8 +1221,8 @@ function LeveragePanel({
       : token.currentPrice;
   const usd = solUsd ?? 140;
   const currentPriceUSD = spot * usd;
-  // Slider max = fillable leverage (cash + recursive CF on V1; IM bands on Dusk).
-  // Recomputed whenever SOL/TOKEN deposit changes so Max never oversells.
+  // V2 max: size-band IM × cash/recursive-CF fit. Tiny deposits → higher max;
+  // recomputed whenever SOL/TOKEN deposit changes.
   const positionNotionalSol =
     direction === "long"
       ? Math.max(0, marginNum)
