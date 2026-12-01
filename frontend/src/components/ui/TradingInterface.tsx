@@ -455,7 +455,7 @@ function LeverageRangeControl({
   return (
     <TalesPoolRangeSlider
       label="Leverage"
-      labelHint="Fillable leverage for this deposit (updates when you change SOL/TOKEN). Never higher than what the open can actually borrow."
+      labelHint="Omnipair V2 max for this deposit: size-band initial margin and pool utilization. Smaller deposits can go higher, up to 10x."
       value={value}
       min={MIN_LEVERAGE}
       max={hi}

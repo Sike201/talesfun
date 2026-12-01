@@ -24,7 +24,6 @@ import {
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
   createAssociatedTokenAccountIdempotentInstruction,
-  createBurnInstruction,
   createCloseAccountInstruction,
   createInitializeAccount3Instruction,
   createSyncNativeInstruction,
@@ -1020,71 +1019,68 @@ export async function sendOmnipairLeverageStepTx(params: {
           BigInt(snapshot.reserveProjectRaw) > marginSwap.expectedAmountOut
             ? BigInt(snapshot.reserveProjectRaw) - marginSwap.expectedAmountOut
             : BigInt(1);
-        const collMarkSol = marginUi * 0.97;
-        const power = Math.max(0, collMarkSol * cf) * 0.92;
-        let thisBorrow = Math.min(totalBorrowBudget, power);
-        for (let shrink = 0; shrink < 4 && thisBorrow > 0.000_001; shrink++) {
-          const borrowRaw = BigInt(Math.floor(thisBorrow * 1e9));
-          if (borrowRaw <= BigInt(0)) break;
-          const borrowIxs = await buildBorrowIxs({
-            connection,
-            wallet,
-            snapshot,
-            borrowMint: NATIVE_MINT,
-            amountRaw: borrowRaw,
-            keepWsolAta: true,
-          });
-          const borrowSwap = await buildOmnipairSwapIxs({
-            connection,
-            wallet,
-            snapshot,
-            side: "buy",
-            amountUi: Number(borrowRaw) / 1e9,
-            slippagePercent: longSlip,
-            skipNativeWrap: true,
-            userTokenOutAccount: eph,
-            skipEnsureProjectAta: true,
-            overrideReserves: {
-              reserveSolRaw: rSolCursor,
-              reserveProjectRaw: rProjCursor,
-            },
-          });
-          const borrowColl = borrowSwap.minAmountOut;
-          const trial = [
-            ...ixs,
-            ...borrowIxs,
-            ...withoutComputeBudget(borrowSwap.ixs),
-            ...(await buildAddCollateralIxs({
-              connection,
-              wallet,
-              snapshot,
-              collateralMint: snapshot.projectMint,
-              amountRaw: borrowColl,
-              userCollateralTokenAccount: eph,
-              skipPlatformFee: true,
-            })),
-          ];
-          const trialOk = await previewLeverageWalletEffect({
-            connection,
-            owner,
-            ixs: trial,
-            extraSigners: [...extraSigners, ...borrowSwap.signers],
-            tokenAta: projectAta,
-            blockhash,
-            replaceRecentBlockhash: false,
-          });
-          if (trialOk.err) {
-            thisBorrow *= 0.55;
-            continue;
+        // Climb CF inside this one signature (V1 has no open_leverage).
+        // Each loop: borrow → buy into ephemeral → post minOut. Stop when the
+        // next loop would exceed the tx size cap or no longer simulates.
+        const postedUi = Number(marginColl) / 10 ** snapshot.projectTokenDecimals;
+        const spotAfter =
+          rProjCursor > BigInt(0)
+            ? Number(rSolCursor) /
+              1e9 /
+              (Number(rProjCursor) / 10 ** snapshot.projectTokenDecimals)
+            : spot;
+        let collMarkSol = Math.max(0, postedUi * spotAfter);
+        let debtSol = 0;
+        const txBytes = (list: TransactionInstruction[]) => {
+          try {
+            const tx = new Transaction().add(
+              ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+              ...list
+            );
+            tx.feePayer = owner;
+            tx.recentBlockhash = blockhash;
+            return tx.serialize({
+              requireAllSignatures: false,
+              verifySignatures: false,
+            }).length;
+          } catch {
+            return 10_000;
           }
-          console.info("[omnipair:leverage] long open borrow (ephemeral)", {
-            thisBorrow,
-            posting: borrowColl.toString(),
-          });
-          ixs.push(
-            ...borrowIxs,
-            ...withoutComputeBudget(borrowSwap.ixs),
-            ...(await buildAddCollateralIxs({
+        };
+        for (let loop = 0; loop < 5 && debtSol + 1e-6 < totalBorrowBudget; loop++) {
+          const power = Math.max(0, collMarkSol * cf - debtSol) * 0.9;
+          let thisBorrow = Math.min(totalBorrowBudget - debtSol, power);
+          let added = false;
+          for (let shrink = 0; shrink < 4 && thisBorrow > 0.000_5; shrink++) {
+            const borrowRaw = BigInt(Math.floor(thisBorrow * 1e9));
+            if (borrowRaw <= BigInt(0)) break;
+            const borrowIxs = await buildBorrowIxs({
+              connection,
+              wallet,
+              snapshot,
+              borrowMint: NATIVE_MINT,
+              amountRaw: borrowRaw,
+              keepWsolAta: true,
+            });
+            const borrowSwap = await buildOmnipairSwapIxs({
+              connection,
+              wallet,
+              snapshot,
+              side: "buy",
+              amountUi: Number(borrowRaw) / 1e9,
+              slippagePercent: longSlip,
+              skipNativeWrap: true,
+              keepWsolAta: true,
+              userTokenOutAccount: eph,
+              skipEnsureProjectAta: true,
+              overrideReserves: {
+                reserveSolRaw: rSolCursor,
+                reserveProjectRaw: rProjCursor,
+              },
+            });
+            const borrowColl = borrowSwap.minAmountOut;
+            if (borrowColl <= BigInt(0)) break;
+            const addIxs = await buildAddCollateralIxs({
               connection,
               wallet,
               snapshot,
@@ -1092,49 +1088,75 @@ export async function sendOmnipairLeverageStepTx(params: {
               amountRaw: borrowColl,
               userCollateralTokenAccount: eph,
               skipPlatformFee: true,
-            }))
-          );
-          extraSigners.push(...borrowSwap.signers);
-          totalLongDebtRaw += borrowRaw;
-          totalLongCollRaw += borrowColl;
-          break;
-        }
-
-        // Burn slip leftover (expected − minOut) so eph closes — one ix, no 2nd addColl.
-        const rem = await simulateAtaDelta({
-          connection,
-          payer: owner,
-          ixs,
-          ata: eph,
-          extraSigners,
-          blockhash,
-          replaceRecentBlockhash: false,
-        });
-        const leftover = rem != null && rem > BigInt(0) ? rem : BigInt(0);
-        if (leftover > BigInt(0)) {
-          console.info("[omnipair:leverage] ephemeral burn leftover", {
-            leftover: leftover.toString(),
-          });
-          ixs.push(
-            createBurnInstruction(
-              eph,
-              snapshot.projectMint,
+            });
+            const nextIxs = [
+              ...ixs,
+              ...borrowIxs,
+              ...withoutComputeBudget(borrowSwap.ixs),
+              ...addIxs,
+            ];
+            const bytes = txBytes(nextIxs);
+            if (bytes > 1200) {
+              console.warn("[omnipair:leverage] borrow leg exceeds tx size", bytes);
+              thisBorrow = 0;
+              break;
+            }
+            const trialOk = await previewLeverageWalletEffect({
+              connection,
               owner,
-              leftover,
-              [],
-              projectTokProg
-            )
-          );
+              ixs: nextIxs,
+              extraSigners: [...extraSigners, ...borrowSwap.signers],
+              tokenAta: projectAta,
+              blockhash,
+              replaceRecentBlockhash: true,
+            });
+            if (trialOk.err) {
+              console.warn(
+                "[omnipair:leverage] borrow leg sim",
+                trialOk.err.slice(0, 180)
+              );
+              thisBorrow *= 0.6;
+              continue;
+            }
+            ixs.push(
+              ...borrowIxs,
+              ...withoutComputeBudget(borrowSwap.ixs),
+              ...addIxs
+            );
+            extraSigners.push(...borrowSwap.signers);
+            totalLongDebtRaw += borrowRaw;
+            totalLongCollRaw += borrowColl;
+            debtSol += Number(borrowRaw) / 1e9;
+            const addedUi =
+              Number(borrowColl) / 10 ** snapshot.projectTokenDecimals;
+            const spotLeg =
+              rProjCursor > borrowSwap.expectedAmountOut
+                ? Number(rSolCursor + borrowRaw) /
+                  1e9 /
+                  (Number(rProjCursor - borrowSwap.expectedAmountOut) /
+                    10 ** snapshot.projectTokenDecimals)
+                : spotAfter;
+            collMarkSol += addedUi * spotLeg;
+            rSolCursor += borrowRaw;
+            rProjCursor =
+              rProjCursor > borrowSwap.expectedAmountOut
+                ? rProjCursor - borrowSwap.expectedAmountOut
+                : BigInt(1);
+            console.info("[omnipair:leverage] long open borrow (ephemeral)", {
+              loop,
+              thisBorrow,
+              debtSol,
+              effective: marginUi > 0 ? 1 + debtSol / marginUi : 1,
+            });
+            added = true;
+            break;
+          }
+          if (!added) break;
         }
-        ixs.push(
-          createCloseAccountInstruction(
-            eph,
-            owner,
-            owner,
-            [],
-            projectTokProg
-          )
-        );
+        // Do not burn/close the ephemeral account here. The slip leftover is
+        // only known after execution; an exact burn amount is what made Phantom
+        // re-simulate the signature as reverted. Rent on the throwaway account
+        // stays in this tx (~0.002 SOL). The user's TESTRUN ATA is never debited.
 
         const preview = await previewLeverageWalletEffect({
           connection,
@@ -1142,8 +1164,7 @@ export async function sendOmnipairLeverageStepTx(params: {
           ixs,
           extraSigners,
           tokenAta: projectAta,
-          blockhash,
-          replaceRecentBlockhash: false,
+          replaceRecentBlockhash: true,
         });
         if (preview.err) {
           throw new Error(`Simulation failed: ${preview.err}`);
@@ -1183,8 +1204,6 @@ export async function sendOmnipairLeverageStepTx(params: {
           {
             extraSigners,
             computeUnits: 1_400_000,
-            blockhash,
-            lastValidBlockHeight,
           }
         );
         return {

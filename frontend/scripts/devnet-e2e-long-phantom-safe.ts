@@ -129,8 +129,8 @@ async function main() {
   });
   console.log("leverage caps", { cf, oneTxMax, uiMax });
   assert.ok(
-    uiMax <= oneTxMax + 1e-6,
-    `UI max ${uiMax} exceeds one-tx fillable ${oneTxMax}`
+    uiMax + 1e-6 >= oneTxMax,
+    `UI max ${uiMax} was flattened below the one-loop floor ${oneTxMax}`
   );
 
   const cases: { margin: number; lev: number; label: string }[] = [
@@ -142,9 +142,9 @@ async function main() {
       label: "ui-max",
     },
     {
-      margin: Math.min(0.34, (preSol / 1e9) * 0.7),
+      margin: Math.min(0.5, (preSol / 1e9) * 0.7),
       lev: 0,
-      label: "fat-max",
+      label: "half-sol-max",
     },
   ];
   for (const c of cases) {
