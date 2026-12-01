@@ -985,17 +985,33 @@ export async function sendOmnipairLeverageStepTx(params: {
 
         // Order matters: margin buy → post collateral → THEN borrow.
         // (Borrowing before AddCollateral is why >~1.5x Phantom-sim failed.)
-        const ixs: TransactionInstruction[] = [
+        const marginBody: TransactionInstruction[] = [
           ...setupIxs,
           ...withoutComputeBudget(marginSwap.ixs),
         ];
+        const ixs: TransactionInstruction[] = [...marginBody];
         const extraSigners: Keypair[] = [ephKp, ...marginSwap.signers];
+        const borrowBody: TransactionInstruction[] = [];
+        const borrowSigners: Keypair[] = [];
 
-        // Post slippage floors only — guaranteed ≤ on-chain swap fill.
-        // Optimistic sim fills caused 6023 when the send-time fill was slightly lower.
-        const marginColl = marginSwap.minAmountOut;
+        // Post the simulated fill, not the slippage floor. A floor leaves TESTRUN
+        // in this user-owned account, which Phantom shows as "+TESTRUN received".
+        const marginBal = await simulateAtaDelta({
+          connection,
+          payer: owner,
+          ixs,
+          ata: eph,
+          extraSigners,
+          blockhash,
+          replaceRecentBlockhash: false,
+        });
+        const marginColl =
+          marginBal != null && marginBal > BigInt(0)
+            ? marginBal
+            : marginSwap.minAmountOut;
         console.info("[omnipair:leverage] long margin fill (ephemeral)", {
           expected: marginSwap.expectedAmountOut.toString(),
+          sim: marginBal?.toString() ?? null,
           posting: marginColl.toString(),
           eph: eph.toBase58(),
         });
@@ -1078,7 +1094,23 @@ export async function sendOmnipairLeverageStepTx(params: {
                 reserveProjectRaw: rProjCursor,
               },
             });
-            const borrowColl = borrowSwap.minAmountOut;
+            const borrowBal = await simulateAtaDelta({
+              connection,
+              payer: owner,
+              ixs: [
+                ...ixs,
+                ...borrowIxs,
+                ...withoutComputeBudget(borrowSwap.ixs),
+              ],
+              ata: eph,
+              extraSigners: [...extraSigners, ...borrowSwap.signers],
+              blockhash,
+              replaceRecentBlockhash: false,
+            });
+            const borrowColl =
+              borrowBal != null && borrowBal > BigInt(0)
+                ? borrowBal
+                : borrowSwap.minAmountOut;
             if (borrowColl <= BigInt(0)) break;
             const addIxs = await buildAddCollateralIxs({
               connection,
@@ -1118,11 +1150,13 @@ export async function sendOmnipairLeverageStepTx(params: {
               thisBorrow *= 0.6;
               continue;
             }
-            ixs.push(
+            const borrowOnly = [
               ...borrowIxs,
               ...withoutComputeBudget(borrowSwap.ixs),
-              ...addIxs
-            );
+            ];
+            ixs.push(...borrowOnly, ...addIxs);
+            borrowBody.push(...borrowOnly);
+            borrowSigners.push(...borrowSwap.signers);
             extraSigners.push(...borrowSwap.signers);
             totalLongDebtRaw += borrowRaw;
             totalLongCollRaw += borrowColl;
@@ -1153,19 +1187,89 @@ export async function sendOmnipairLeverageStepTx(params: {
           }
           if (!added) break;
         }
-        // Do not burn/close the ephemeral account here. The slip leftover is
-        // only known after execution; an exact burn amount is what made Phantom
-        // re-simulate the signature as reverted. Rent on the throwaway account
-        // stays in this tx (~0.002 SOL). The user's TESTRUN ATA is never debited.
-
-        const preview = await previewLeverageWalletEffect({
-          connection,
-          owner,
-          ixs,
-          extraSigners,
-          tokenAta: projectAta,
-          replaceRecentBlockhash: true,
-        });
+        // Rebuild collateral amounts from a fresh sim immediately before the
+        // signature check. Phantom attributes every TESTRUN account this wallet
+        // owns, so the ephemeral account is closed at zero — no "+TESTRUN".
+        const postExact = async (amount: bigint) =>
+          buildAddCollateralIxs({
+            connection,
+            wallet,
+            snapshot,
+            collateralMint: snapshot.projectMint,
+            amountRaw: amount,
+            userCollateralTokenAccount: eph,
+            skipPlatformFee: true,
+          });
+        let sealed: TransactionInstruction[] | null = null;
+        let sealedPreview: LeverageWalletPreview | null = null;
+        for (let seal = 0; seal < 4 && !sealed; seal++) {
+          const { blockhash: bh } = await connection.getLatestBlockhash(
+            "confirmed"
+          );
+          const marginNow = await simulateAtaDelta({
+            connection,
+            payer: owner,
+            ixs: marginBody,
+            ata: eph,
+            extraSigners: [ephKp, ...marginSwap.signers],
+            blockhash: bh,
+            replaceRecentBlockhash: false,
+          });
+          if (marginNow == null || marginNow <= BigInt(0)) continue;
+          const addMargin = await postExact(marginNow);
+          let built = [...marginBody, ...addMargin];
+          let coll = marginNow;
+          if (borrowBody.length) {
+            const borrowNow = await simulateAtaDelta({
+              connection,
+              payer: owner,
+              ixs: [...built, ...borrowBody],
+              ata: eph,
+              extraSigners: [ephKp, ...marginSwap.signers, ...borrowSigners],
+              blockhash: bh,
+              replaceRecentBlockhash: false,
+            });
+            if (borrowNow == null || borrowNow <= BigInt(0)) continue;
+            built = [...built, ...borrowBody, ...(await postExact(borrowNow))];
+            coll += borrowNow;
+          }
+          built = [
+            ...built,
+            createCloseAccountInstruction(
+              eph,
+              owner,
+              owner,
+              [],
+              projectTokProg
+            ),
+          ];
+          const sealedTry = await previewLeverageWalletEffect({
+            connection,
+            owner,
+            ixs: built,
+            extraSigners: [ephKp, ...marginSwap.signers, ...borrowSigners],
+            tokenAta: projectAta,
+            blockhash: bh,
+            replaceRecentBlockhash: false,
+          });
+          if (sealedTry.err) {
+            console.warn(
+              "[omnipair:leverage] seal",
+              seal,
+              sealedTry.err.slice(0, 160)
+            );
+            continue;
+          }
+          sealed = built;
+          sealedPreview = sealedTry;
+          totalLongCollRaw = coll;
+          ixs.length = 0;
+          ixs.push(...built);
+        }
+        if (!sealed || !sealedPreview) {
+          throw new Error("Simulation failed: could not close collateral account");
+        }
+        const preview = sealedPreview;
         if (preview.err) {
           throw new Error(`Simulation failed: ${preview.err}`);
         }
