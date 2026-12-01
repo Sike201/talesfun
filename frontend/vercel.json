@@ -1,0 +1,12 @@
+{
+  "crons": [
+    {
+      "path": "/api/keeper/liquidate",
+      "schedule": "*/2 * * * *"
+    },
+    {
+      "path": "/api/cron/omnipair-trades",
+      "schedule": "*/5 * * * *"
+    }
+  ]
+}

@@ -1,0 +1,255 @@
+/**
+ * Tales Omnipair V1 Liquidation Keeper (dusk-keepers-style scanner + executor).
+ *
+ * Note: `omnipair/dusk-keepers` targets Dusk V2 (`DuskWhsw...`), whereas current
+ * Tales graduated pools run on Omnipair V1 (`GP5yjX24...` / `OMNIPAIR_PROGRAM_ID`).
+ * This module implements the exact same permissionless scan -> health-check ->
+ * liquidate workflow for Omnipair V1 pairs, usable from:
+ *   - Vercel Cron / API route (`/api/keeper/liquidate`) — zero VPS required
+ *   - Standalone CLI / Railway worker (`scripts/tales-liquidation-keeper.ts`)
+ */
+import { AnchorProvider, BN, Program } from "@coral-xyz/anchor";
+import type { AnchorWallet } from "@solana/wallet-adapter-react";
+import { Connection, PublicKey } from "@solana/web3.js";
+import { NATIVE_MINT } from "@solana/spl-token";
+import { IDL as OmnipairIdl } from "@omnipair/program-interface";
+import type { Omnipair } from "@omnipair/program-interface";
+import { OMNIPAIR_PROGRAM_ID } from "@/lib/omnipairProgram";
+import type { OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
+import { sendOmnipairLiquidateTx } from "@/lib/omnipairLending";
+
+export type ScannedPositionHealth = {
+  positionPda: string;
+  owner: string;
+  side: "long_or_borrow" | "short";
+  collateralMint: string;
+  collateralUi: number;
+  debtUi: number;
+  ltvPct: number;
+  liquidationLtvPct: number;
+  healthFactor: number;
+  liquidatableBySpot: boolean;
+};
+
+export type LiquidationPassResult = {
+  pair: string;
+  scannedPositions: number;
+  activeDebtPositions: number;
+  healthReports: ScannedPositionHealth[];
+  liquidated: {
+    owner: string;
+    side: "long_or_borrow" | "short";
+    collateralMint: string;
+    signature: string;
+  }[];
+  skipped: { owner: string; side: string; reason: string }[];
+};
+
+function sharesToDebt(shares: BN, totalDebt: BN, totalShares: BN): bigint {
+  const s = BigInt(shares.toString());
+  const d = BigInt(totalDebt.toString());
+  const ts = BigInt(totalShares.toString());
+  if (s === BigInt(0) || ts === BigInt(0)) return BigInt(0);
+  return (s * d + ts - BigInt(1)) / ts;
+}
+
+export async function scanAndLiquidatePair(params: {
+  connection: Connection;
+  keeperWallet: AnchorWallet;
+  snapshot: OmnipairPoolSnapshot;
+  /** If true, scans and logs health only without submitting liquidate txs. */
+  dryRun?: boolean;
+  /** Max liquidations to execute in a single pass (default 5). */
+  maxLiquidations?: number;
+  /**
+   * Attempt liquidation even if spot LTV is near threshold (e.g. >= 85% of liqLtv)
+   * so EMA/interest accrual edge cases are caught cleanly.
+   */
+  attemptThresholdRatio?: number;
+}): Promise<LiquidationPassResult> {
+  const {
+    connection,
+    keeperWallet,
+    snapshot,
+    dryRun = false,
+    maxLiquidations = 5,
+    attemptThresholdRatio = 0.9,
+  } = params;
+
+  const provider = new AnchorProvider(connection, keeperWallet, {
+    commitment: "confirmed",
+    preflightCommitment: "confirmed",
+  });
+  const idl = { ...OmnipairIdl, address: OMNIPAIR_PROGRAM_ID.toBase58() };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const program = new Program(idl as any, provider) as unknown as Program<Omnipair>;
+
+  const pairPk = snapshot.pair;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const pairAcct = await (program.account as any).pair.fetch(pairPk);
+  const token0 = pairAcct.token0 as PublicKey;
+  const token1 = pairAcct.token1 as PublicKey;
+  const projectIs0 = token0.equals(snapshot.projectMint);
+  const dec = snapshot.projectTokenDecimals || 6;
+  const scale = 10 ** dec;
+  const spotSol = snapshot.spotPriceSol;
+
+  // Fetch all UserPosition accounts for this pair
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const allPositions: { publicKey: PublicKey; account: any }[] = await (
+    program.account as any
+  ).userPosition.all();
+
+  const pairPositions = allPositions.filter(p => {
+    const pairField = p.account.pair as PublicKey | undefined;
+    return pairField != null && pairField.equals(pairPk);
+  });
+
+  const healthReports: ScannedPositionHealth[] = [];
+  const liquidated: LiquidationPassResult["liquidated"] = [];
+  const skipped: LiquidationPassResult["skipped"] = [];
+  let activeDebtPositions = 0;
+
+  for (const entry of pairPositions) {
+    const pos = entry.account;
+    const owner = pos.owner as PublicKey;
+    const debt0 = sharesToDebt(
+      pos.debt0Shares as BN,
+      pairAcct.totalDebt0 as BN,
+      pairAcct.totalDebt0Shares as BN
+    );
+    const debt1 = sharesToDebt(
+      pos.debt1Shares as BN,
+      pairAcct.totalDebt1 as BN,
+      pairAcct.totalDebt1Shares as BN
+    );
+    const coll0 = BigInt((pos.collateral0 as BN).toString());
+    const coll1 = BigInt((pos.collateral1 as BN).toString());
+
+    const debtSol = NATIVE_MINT.equals(token0) ? debt0 : debt1;
+    const debtProj = projectIs0 ? debt0 : debt1;
+    const collSol = NATIVE_MINT.equals(token0) ? coll0 : coll1;
+    const collProj = projectIs0 ? coll0 : coll1;
+
+    const liqCfProjBps = Number(
+      projectIs0
+        ? (pos.collateral0LiquidationCfBps ?? pos.collateral0_liquidation_cf_bps ?? 0)
+        : (pos.collateral1LiquidationCfBps ?? pos.collateral1_liquidation_cf_bps ?? 0)
+    );
+    const liqCfSolBps = Number(
+      NATIVE_MINT.equals(token0)
+        ? (pos.collateral0LiquidationCfBps ?? pos.collateral0_liquidation_cf_bps ?? 0)
+        : (pos.collateral1LiquidationCfBps ?? pos.collateral1_liquidation_cf_bps ?? 0)
+    );
+
+    const legs: {
+      side: "long_or_borrow" | "short";
+      collateralMint: PublicKey;
+      collUi: number;
+      debtUi: number;
+      collValueInDebt: number;
+      liqLtv: number;
+    }[] = [];
+
+    if (debtSol > BigInt(0) && collProj > BigInt(0)) {
+      const collUi = Number(collProj) / scale;
+      const debtUi = Number(debtSol) / 1e9;
+      legs.push({
+        side: "long_or_borrow",
+        collateralMint: snapshot.projectMint,
+        collUi,
+        debtUi,
+        collValueInDebt: collUi * spotSol,
+        liqLtv: liqCfProjBps > 0 ? liqCfProjBps / 10_000 : 0.75,
+      });
+    }
+
+    if (debtProj > BigInt(0) && collSol > BigInt(0)) {
+      const collUi = Number(collSol) / 1e9;
+      const debtUi = Number(debtProj) / scale;
+      legs.push({
+        side: "short",
+        collateralMint: NATIVE_MINT,
+        collUi,
+        debtUi,
+        collValueInDebt: spotSol > 0 ? collUi / spotSol : 0,
+        liqLtv: liqCfSolBps > 0 ? liqCfSolBps / 10_000 : 0.75,
+      });
+    }
+
+    if (legs.length === 0) continue;
+    activeDebtPositions++;
+
+    for (const leg of legs) {
+      const ltv =
+        leg.collValueInDebt > 0 ? leg.debtUi / leg.collValueInDebt : 999;
+      const healthFactor =
+        leg.debtUi > 0 ? (leg.collValueInDebt * leg.liqLtv) / leg.debtUi : 999;
+      const liquidatableBySpot = healthFactor <= 1.0;
+
+      healthReports.push({
+        positionPda: entry.publicKey.toBase58(),
+        owner: owner.toBase58(),
+        side: leg.side,
+        collateralMint: leg.collateralMint.toBase58(),
+        collateralUi: leg.collUi,
+        debtUi: leg.debtUi,
+        ltvPct: ltv * 100,
+        liquidationLtvPct: leg.liqLtv * 100,
+        healthFactor,
+        liquidatableBySpot,
+      });
+
+      if (ltv < leg.liqLtv * attemptThresholdRatio) continue;
+      if (dryRun) {
+        skipped.push({
+          owner: owner.toBase58(),
+          side: leg.side,
+          reason: `dryRun (HF=${healthFactor.toFixed(3)})`,
+        });
+        continue;
+      }
+      if (liquidated.length >= maxLiquidations) {
+        skipped.push({
+          owner: owner.toBase58(),
+          side: leg.side,
+          reason: "maxLiquidations cap reached",
+        });
+        continue;
+      }
+
+      try {
+        const res = await sendOmnipairLiquidateTx({
+          connection,
+          wallet: keeperWallet,
+          snapshot,
+          positionOwner: owner,
+          collateralMint: leg.collateralMint,
+        });
+        liquidated.push({
+          owner: owner.toBase58(),
+          side: leg.side,
+          collateralMint: leg.collateralMint.toBase58(),
+          signature: res.signature,
+        });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        // Position may still be healthy under on-chain EMA price even if spot crossed.
+        skipped.push({
+          owner: owner.toBase58(),
+          side: leg.side,
+          reason: msg.slice(0, 180),
+        });
+      }
+    }
+  }
+
+  return {
+    pair: pairPk.toBase58(),
+    scannedPositions: pairPositions.length,
+    activeDebtPositions,
+    healthReports,
+    liquidated,
+    skipped,
+  };
+}
