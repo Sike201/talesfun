@@ -260,7 +260,7 @@ export function poolMaxLeverage(
   return sizeBasedMaxLeverage({
     positionNotionalSol: opts?.positionNotionalSol ?? 0,
     referenceDepthSol: L,
-    sideBookCollateralSol: opts.sideBookCollateralSol,
+    sideBookCollateralSol: opts?.sideBookCollateralSol,
   });
 }
 
