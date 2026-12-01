@@ -135,6 +135,43 @@ export function riskFromOnChainPosition(params: {
   };
 }
 
+/**
+ * Long `marginUi` must be SOL. Stale/corrupt local rows sometimes store token
+ * notional (~1e5–1e9), which blows PnL/exposure into billions when treated as SOL.
+ */
+export function longMarginSolUi(
+  pos: Pick<OpenLeveragePosition, "marginUi" | "entrySpotSol">
+): number {
+  const raw = pos.marginUi;
+  if (!(raw > 0) || !Number.isFinite(raw)) return 0;
+  // Plausible retail / stress SOL margin. Anything larger is almost certainly tokens.
+  if (raw <= 1_000) return raw;
+  if (pos.entrySpotSol > 0 && pos.entrySpotSol < 1) {
+    const asSol = raw * pos.entrySpotSol;
+    if (asSol > 0 && asSol <= 1_000) return asSol;
+  }
+  return 0;
+}
+
+function shortMarginTokenUi(
+  pos: Pick<OpenLeveragePosition, "marginUi">
+): number {
+  const raw = pos.marginUi;
+  if (!(raw > 0) || !Number.isFinite(raw)) return 0;
+  return raw;
+}
+
+/** Guard absurd PnL when local entry cost disagrees with live equity. */
+function clampEntryToEquity(entryUsd: number, equityUsd: number): number {
+  if (!(entryUsd > 0) || !Number.isFinite(entryUsd)) {
+    return Math.max(0, equityUsd);
+  }
+  const absPnl = Math.abs(equityUsd - entryUsd);
+  const cap = Math.max(equityUsd, 1) * 25 + 100;
+  if (absPnl > cap) return Math.max(0, equityUsd);
+  return entryUsd;
+}
+
 export function tradePnlUsd(
   pos: Pick<
     OpenLeveragePosition,
@@ -142,10 +179,15 @@ export function tradePnlUsd(
   >,
   spotSol: number
 ): { entryUsd: number; markUsd: number; pnlUsd: number; pnlPct: number } {
-  const { entryUsd, markUsd } = markPositionValueUsd(pos, spotSol);
-  const pnlUsd = markUsd - entryUsd;
-  const pnlPct = entryUsd > 0 ? (pnlUsd / entryUsd) * 100 : 0;
-  return { entryUsd, markUsd, pnlUsd, pnlPct };
+  const sanitized =
+    pos.direction === "long"
+      ? { ...pos, marginUi: longMarginSolUi(pos) }
+      : pos;
+  const { entryUsd, markUsd } = markPositionValueUsd(sanitized, spotSol);
+  const safeEntry = clampEntryToEquity(entryUsd, markUsd);
+  const pnlUsd = markUsd - safeEntry;
+  const pnlPct = safeEntry > 0 ? (pnlUsd / safeEntry) * 100 : 0;
+  return { entryUsd: safeEntry, markUsd, pnlUsd, pnlPct };
 }
 
 /**
@@ -185,14 +227,19 @@ export function executableTradePnlUsd(params: {
     });
     const equityUsd = q.receiveUi * solUsd;
     const entrySolUsd = pos.entrySolUsd > 0 ? pos.entrySolUsd : solUsd;
-    const marginCostUsd =
+    let marginCostUsd =
       pos.direction === "long"
-        ? pos.marginUi > 0
-          ? pos.marginUi * solUsd
-          : equityUsd
-        : pos.marginUi > 0 && pos.entrySpotSol > 0
-          ? pos.marginUi * pos.entrySpotSol * entrySolUsd
-          : equityUsd;
+        ? (() => {
+            const sol = longMarginSolUi(pos);
+            return sol > 0 ? sol * solUsd : equityUsd;
+          })()
+        : (() => {
+            const tok = shortMarginTokenUi(pos);
+            return tok > 0 && pos.entrySpotSol > 0
+              ? tok * pos.entrySpotSol * entrySolUsd
+              : equityUsd;
+          })();
+    marginCostUsd = clampEntryToEquity(marginCostUsd, equityUsd);
     const pnlUsd = equityUsd - marginCostUsd;
     const pnlPct = marginCostUsd > 0 ? (pnlUsd / marginCostUsd) * 100 : 0;
     return {
@@ -214,11 +261,24 @@ export function executableTradePnlUsd(params: {
   };
 }
 
-/** Exposure ≈ margin × leverage in USD (entry). Long margin=SOL, short margin=TOKEN. */
-export function tradeExposureUsd(pos: OpenLeveragePosition): number {
+/**
+ * Exposure ≈ notional at risk in USD.
+ * Prefer live collateral USD when available; else margin × leverage (sanitized).
+ */
+export function tradeExposureUsd(
+  pos: OpenLeveragePosition,
+  opts?: { collateralUsd?: number | null }
+): number {
+  if (opts?.collateralUsd != null && opts.collateralUsd > 0) {
+    return opts.collateralUsd;
+  }
   if (!(pos.leverage > 0) || !(pos.entrySolUsd > 0)) return 0;
   if (pos.direction === "long") {
-    return pos.marginUi * pos.entrySolUsd * pos.leverage;
+    const sol = longMarginSolUi(pos);
+    return sol > 0 ? sol * pos.entrySolUsd * pos.leverage : 0;
   }
-  return pos.marginUi * pos.entrySpotSol * pos.entrySolUsd * pos.leverage;
+  const tok = shortMarginTokenUi(pos);
+  return tok > 0
+    ? tok * pos.entrySpotSol * pos.entrySolUsd * pos.leverage
+    : 0;
 }

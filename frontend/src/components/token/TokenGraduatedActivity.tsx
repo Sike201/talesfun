@@ -1,11 +1,22 @@
 "use client";
 
+import { useMemo } from "react";
 import { ArrowUpRight } from "lucide-react";
 import type { Trade, TradeActivityType } from "@/types";
 import { cn, formatNumber, shortenAddress } from "@/lib/utils";
 
+function tradeTimeMs(d: Date | string | number): number {
+  const n = d instanceof Date ? d.getTime() : new Date(d).getTime();
+  return Number.isFinite(n) ? n : 0;
+}
+
 function formatActivityTime(d: Date): string {
-  return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  const safe = d instanceof Date && Number.isFinite(d.getTime()) ? d : new Date(d);
+  return safe.toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 function activityLabel(trade: Trade): string {
@@ -88,6 +99,14 @@ export default function TokenGraduatedActivity({
   solUsd,
   loading = false,
 }: Props) {
+  const sorted = useMemo(
+    () =>
+      [...trades].sort(
+        (a, b) => tradeTimeMs(b.timestamp) - tradeTimeMs(a.timestamp)
+      ),
+    [trades]
+  );
+
   return (
     <div className="token-activity-table-wrap">
         <div className="token-activity-cols hidden sm:grid">
@@ -99,8 +118,8 @@ export default function TokenGraduatedActivity({
         </div>
 
         <div className="max-h-[420px] overflow-y-auto scrollbar-hide">
-          {trades.length > 0 ? (
-            trades.map(trade => {
+          {sorted.length > 0 ? (
+            sorted.map(trade => {
               const valueUsd =
                 solUsd != null && solUsd > 0 && trade.solAmount > 0
                   ? trade.solAmount * solUsd

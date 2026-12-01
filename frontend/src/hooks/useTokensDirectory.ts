@@ -148,6 +148,8 @@ export function useTokensDirectory() {
   const [lastTradeByMint, setLastTradeByMint] = useState<
     Record<string, { timestamp: string; signature?: string; side?: string }>
   >({});
+  /** False until recent-activity (or a cache that includes it) is ready — avoids mcap flash. */
+  const [rankingReady, setRankingReady] = useState(false);
 
   useEffect(() => {
     const cached = takeExploreListCacheIfFresh();
@@ -156,6 +158,8 @@ export function useTokensDirectory() {
       setTokens(cleaned);
       setSolUsd(cached.solUsd);
       setVol24hLamportsByMint(cached.vol24hLamportsByMint);
+      setLastTradeByMint(cached.lastTradeByMint);
+      setRankingReady(true);
     }
   }, []);
 
@@ -229,6 +233,7 @@ export function useTokensDirectory() {
           }
         }
         setLastTradeByMint(mergedRecent);
+        setRankingReady(true);
 
         const chainList = chainRaw.filter(t => !isDemoMarketMint(t.mint));
         const chainBacked = chainList.length > 0;
@@ -247,13 +252,19 @@ export function useTokensDirectory() {
           t.phase === "graduated" ? stripGraduatedCurvePricing(t) : t
         );
         let merged = applySpotMapToTokens(unioned, serverSpotByMint, su);
+        let volCache: Record<string, string> = {};
+        const writeCache = (toks: Token[], vol?: Record<string, string>) => {
+          if (vol) volCache = vol;
+          setExploreListCache({
+            tokens: toks,
+            vol24hLamportsByMint: volCache,
+            lastTradeByMint: mergedRecent,
+            solUsd: su ?? null,
+            chainBacked,
+          });
+        };
         setTokens(merged);
-        setExploreListCache({
-          tokens: merged,
-          vol24hLamportsByMint: {},
-          solUsd: su ?? null,
-          chainBacked,
-        });
+        writeCache(merged);
 
         // Client-side spot fill for any graduated mint the server missed
         // (runs in parallel with metadata — never gated on IPFS).
@@ -270,13 +281,8 @@ export function useTokensDirectory() {
           setTokens(prev => {
             const base = prev?.length ? prev : merged;
             merged = applySpotMapToTokens(base, combined, su);
+            writeCache(merged);
             return merged;
-          });
-          setExploreListCache({
-            tokens: merged,
-            vol24hLamportsByMint: {},
-            solUsd: su ?? null,
-            chainBacked,
           });
         })();
 
@@ -307,13 +313,8 @@ export function useTokensDirectory() {
                   website: e.website || t.website,
                 };
               });
+              writeCache(merged);
               return merged;
-            });
-            setExploreListCache({
-              tokens: merged,
-              vol24hLamportsByMint: {},
-              solUsd: su ?? null,
-              chainBacked,
             });
           })
           .catch(() => {});
@@ -326,16 +327,14 @@ export function useTokensDirectory() {
             const vj = volJson as { byMint?: Record<string, string> };
             const by = vj.byMint && typeof vj.byMint === "object" ? vj.byMint : {};
             setVol24hLamportsByMint(by);
-            setExploreListCache({
-              tokens: merged,
-              vol24hLamportsByMint: by,
-              solUsd: su ?? null,
-              chainBacked,
-            });
+            writeCache(merged, by);
           })
           .catch(() => {});
       } catch {
-        if (!cancelled) setTokens(prev => prev ?? []);
+        if (!cancelled) {
+          setTokens(prev => prev ?? []);
+          setRankingReady(true);
+        }
       }
     })();
 
@@ -452,6 +451,7 @@ export function useTokensDirectory() {
     sortedNew,
     sortedByMcap,
     filterByTab,
-    loading: tokens === null,
+    loading: tokens === null || !rankingReady,
+    rankingReady,
   };
 }

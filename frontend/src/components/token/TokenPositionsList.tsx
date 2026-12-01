@@ -18,6 +18,7 @@ import { OmnipairSideCoin } from "@/components/ui/OmnipairSideIcons";
 import {
   dismissOpenPosition,
   listOpenPositions,
+  upsertOpenPosition,
   type OpenLeveragePosition,
 } from "@/lib/openPositions";
 import type { OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
@@ -30,6 +31,7 @@ import {
 } from "@/lib/omnipairLending";
 import {
   executableTradePnlUsd,
+  longMarginSolUi,
   riskFromOnChainPosition,
   tradeExposureUsd,
 } from "@/lib/positionMetrics";
@@ -235,7 +237,14 @@ export default function TokenPositionsList({
     const mine = listOpenPositions(mint).filter(
       p => p.wallet.toLowerCase() === connectedWallet.toLowerCase()
     );
-    setLocal(mine);
+    // Repair corrupt long rows that stored token notional as SOL margin.
+    const repaired = mine.map(p => {
+      if (p.direction !== "long" || !(p.marginUi > 1_000)) return p;
+      const sol = longMarginSolUi(p);
+      if (!(sol > 0) || sol === p.marginUi) return p;
+      return upsertOpenPosition({ ...p, marginUi: sol });
+    });
+    setLocal(repaired);
 
     if (
       omnipairPoolSnapshot &&
@@ -438,7 +447,9 @@ export default function TokenPositionsList({
       });
       value += markUsd;
       pnl += pnlUsd;
-      exposure += tradeExposureUsd(p);
+      exposure += tradeExposureUsd(p, {
+        collateralUsd: risk?.collateralUsd ?? null,
+      });
     }
     for (const p of displayLoans) {
       value +=
@@ -655,7 +666,6 @@ export default function TokenPositionsList({
           ? Math.max(0, risk.collateralUsd - risk.debtUsd)
           : 0;
     const pnlUsd = execMark.markUsd > 0 || execMark.isExecutable ? execMark.pnlUsd : 0;
-    const toLiq = risk?.toLiquidationPct ?? 100;
     const expanded = expandedId === p.id;
     const busy = busyId === p.id;
     const sideLabel = p.direction === "long" ? "Long" : "Short";
@@ -699,7 +709,11 @@ export default function TokenPositionsList({
                     {pnlUsd >= 0 ? "+" : ""}
                     {formatUSD(pnlUsd)}
                   </span>
-                  <span className="text-white/35">· {Math.round(toLiq)}% safe</span>
+                  {risk ? (
+                    <span className="text-white/35">
+                      · {Math.round(risk.toLiquidationPct)}% buffer
+                    </span>
+                  ) : null}
                 </span>
               </span>
             </span>
@@ -873,7 +887,6 @@ export default function TokenPositionsList({
   };
 
   const renderLoanRow = (p: OpenLeveragePosition) => {
-    const toLiq = risk?.toLiquidationPct ?? 100;
     const owes = risk?.debtUsd ?? (p.borrowSolUi ?? 0) * usd;
     const value =
       risk?.collateralUsd ?? p.marginUi * (p.entrySpotSol || spotSol) * usd;
@@ -901,7 +914,11 @@ export default function TokenPositionsList({
                 <span className="flex items-center gap-2 text-[11px] tabular-nums">
                   <span className="text-white/55">Owes {formatUSD(owes)}</span>
                   <span className="text-white/35">· {formatUSD(value)} coll.</span>
-                  <span className="text-white/35">· {Math.round(toLiq)}% safe</span>
+                  {risk ? (
+                    <span className="text-white/35">
+                      · {Math.round(risk.toLiquidationPct)}% buffer
+                    </span>
+                  ) : null}
                 </span>
               </span>
             </span>
@@ -945,7 +962,7 @@ export default function TokenPositionsList({
                             : "text-emerald-400"
                       )}
                     >
-                      {risk?.riskLabel ?? "Low risk"}
+                      {risk?.riskLabel ?? "—"}
                     </span>
                     {liqMcapUsd != null ? (
                       <span
@@ -1057,31 +1074,37 @@ export default function TokenPositionsList({
         >
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <span className="text-[15px] font-semibold text-white">Trades</span>
+              <span className="text-[15px] font-semibold text-white">
+                Positions
+              </span>
               <span className="text-[12px] tabular-nums text-white/35">
                 {openCount}
               </span>
-              <FieldHint text="Open leverage longs/shorts from the Leverage tab. Market close unwinds debt + collateral in one flow; repay/withdraw are advanced." />
+              <FieldHint text="Open leverage longs/shorts from the Leverage tab. Market close unwinds debt + collateral in one flow." />
             </div>
-            <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[12px]">
-              <span className="text-[20px] font-semibold tabular-nums text-white">
-                {formatUSD(tradesSummary.value)}
-              </span>
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1 tabular-nums",
-                  tradesSummary.pnl >= 0 ? "text-emerald-400" : "text-red-400"
-                )}
-              >
-                PnL {tradesSummary.pnl >= 0 ? "+" : ""}
-                {formatUSD(tradesSummary.pnl)}
-                <FieldHint text="Realizable PnL if market-closed now — includes live GAMM exit price impact, swap fees, and accrued borrow interest." />
-              </span>
-              <span className="inline-flex items-center gap-1 text-white/40">
-                Exposure {formatUSD(tradesSummary.exposure)}
-                <FieldHint text="Notional size at risk — margin × leverage for trades, or outstanding SOL debt for borrows." />
-              </span>
-            </div>
+            {openCount > 0 ? (
+              <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[12px]">
+                <span className="text-[20px] font-semibold tabular-nums text-white">
+                  {formatUSD(tradesSummary.value)}
+                </span>
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1 tabular-nums",
+                    tradesSummary.pnl >= 0 ? "text-emerald-400" : "text-red-400"
+                  )}
+                >
+                  {tradesSummary.pnl >= 0 ? "+" : ""}
+                  {formatUSD(tradesSummary.pnl)}
+                  <FieldHint text="Realizable PnL if market-closed now — includes live GAMM exit impact, fees, and borrow interest." />
+                </span>
+                {tradesSummary.exposure > 0 ? (
+                  <span className="inline-flex items-center gap-1 text-white/40">
+                    Size {formatUSD(tradesSummary.exposure)}
+                    <FieldHint text="Collateral notional at risk (live on-chain when available)." />
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
           </div>
           <ChevronDown
             size={16}

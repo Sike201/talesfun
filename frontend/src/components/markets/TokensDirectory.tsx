@@ -82,11 +82,26 @@ export default function TokensDirectory({ initialQuery = "" }: { initialQuery?: 
           </Link>
         </div>
 
-        {topTokens.length > 0 ? (
-          <section className="mt-12">
-            <h2 className="mb-4 text-[12px] font-medium uppercase tracking-[0.14em] text-white/35">
-              Top tokens
-            </h2>
+        <section className="mt-12">
+          <h2 className="mb-4 text-[12px] font-medium uppercase tracking-[0.14em] text-white/35">
+            Top tokens
+          </h2>
+          {loading ? (
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="animate-pulse overflow-hidden rounded-xl border border-white/[0.06]"
+                >
+                  <div className="aspect-[4/3] bg-white/[0.04]" />
+                  <div className="space-y-2 border-t border-white/[0.05] px-3 py-2.5">
+                    <div className="h-3 w-2/3 rounded-sm bg-white/[0.06]" />
+                    <div className="h-3 w-1/3 rounded-sm bg-white/[0.04]" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : topTokens.length > 0 ? (
             <LayoutGroup id="top-tokens">
               <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
                 {topTokens.map(t => (
@@ -102,8 +117,8 @@ export default function TokensDirectory({ initialQuery = "" }: { initialQuery?: 
                 ))}
               </div>
             </LayoutGroup>
-          </section>
-        ) : null}
+          ) : null}
+        </section>
 
         <section id="markets" className="mt-12">
           <div className="flex flex-wrap gap-1">
@@ -124,7 +139,7 @@ export default function TokensDirectory({ initialQuery = "" }: { initialQuery?: 
             ))}
           </div>
 
-          {loading && list.length === 0 ? (
+          {loading ? (
             <div className="mt-6 grid grid-cols-2 gap-x-3 gap-y-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
               {Array.from({ length: 10 }).map((_, i) => (
                 <div

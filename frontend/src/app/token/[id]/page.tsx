@@ -132,9 +132,17 @@ function mergeApiAndLocalTrades(apiRows: Trade[], mint: string): Trade[] {
       bySig.set(key, t);
     }
   }
-  return [...bySig.values()].sort(
-    (a, b) => b.timestamp.getTime() - a.timestamp.getTime()
-  );
+  return [...bySig.values()].sort((a, b) => {
+    const ta =
+      a.timestamp instanceof Date
+        ? a.timestamp.getTime()
+        : new Date(a.timestamp).getTime();
+    const tb =
+      b.timestamp instanceof Date
+        ? b.timestamp.getTime()
+        : new Date(b.timestamp).getTime();
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+  });
 }
 
 function mapTradeHistoryRow(row: TradeHistoryRow): Trade {
