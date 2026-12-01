@@ -73,17 +73,17 @@ function activityTone(type: TradeActivityType): string {
     case "buy":
     case "long":
     case "close_long":
-      return "bg-emerald-500/15 text-emerald-300";
+      return "bg-emerald-400/20 text-emerald-300";
     case "sell":
     case "short":
     case "close_short":
-      return "bg-red-500/15 text-red-300";
+      return "bg-red-400/20 text-red-300";
     case "borrow":
     case "close_borrow":
     case "repay":
-      return "bg-sky-500/15 text-sky-300";
+      return "bg-sky-400/20 text-sky-300";
     case "liquidate":
-      return "bg-amber-500/15 text-amber-300";
+      return "bg-amber-400/20 text-amber-300";
     default:
       return "bg-white/10 text-white/70";
   }
@@ -176,7 +176,12 @@ export default function TokenGraduatedActivity({
                 <span className="tabular-nums text-white/60">
                   {trade.tokenAmount > 0 ? (
                     <>
-                      {formatNumber(trade.tokenAmount)}{" "}
+                      {formatNumber(
+                        // Guard absurd raw-vs-UI scale mistakes (e.g. 300000M).
+                        trade.tokenAmount > 1e12
+                          ? trade.tokenAmount / 1e6
+                          : trade.tokenAmount
+                      )}{" "}
                       <span className="text-white/40">{ticker}</span>
                     </>
                   ) : (

@@ -3,9 +3,16 @@
  * - Long: margin in quote (SOL), borrow quote, swap margin+borrow → base collateral.
  * - Short: margin in base (TOKEN), borrow base, swap margin+borrow → quote collateral.
  * Close settles residual back in the debt/funding token.
+ *
+ * Borrow size is m×(L−1), capped by available reserve cash (InsufficientBorrowHeadroom) —
+ * NOT by public-borrow CF × margin (that flattened the UI at ~1.5× on thin pools).
  */
 import type { OmnipairPoolSnapshot } from "./omnipairPoolState";
-import { poolSafeCf } from "./poolMaxLeverage";
+import {
+  BORROW_CASH_FRAC,
+  MAX_BORROW_CF,
+  poolSafeCf,
+} from "./poolMaxLeverage";
 
 /** Constant-product token out for SOL in (matches omnipairSwap quoteBuyTokenOutCpmm). */
 function quoteBuyTokenOutUi(
@@ -38,9 +45,93 @@ function quoteSellSolOutUi(
   const denom = reserveProjectRaw + amountIn;
   if (denom <= BigInt(0)) return 0;
   const outRaw = (reserveSolRaw * amountIn) / denom;
-  const afterUtil = (outRaw * BigInt(18)) / BigInt(100);
-  const afterFee = (afterUtil * BigInt(9700)) / BigInt(10_000);
+  const afterFee = (outRaw * BigInt(9700)) / BigInt(10_000);
   return Number(afterFee) / 1e9;
+}
+
+/** Available SOL that can be borrowed for an isolated long open. */
+export function longBorrowHeadroomSol(snapshot: OmnipairPoolSnapshot): number {
+  const cash =
+    Number(snapshot.cashReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
+  if (!(cash > 0)) return 0;
+  // Leave a small buffer so the pool isn't emptied in one open.
+  return Math.max(0, cash * Math.min(0.9, BORROW_CASH_FRAC * 3.2));
+}
+
+/** Available project tokens that can be borrowed for an isolated short open. */
+export function shortBorrowHeadroomTokenUi(
+  snapshot: OmnipairPoolSnapshot
+): number {
+  const dec = snapshot.projectTokenDecimals || 6;
+  const cash =
+    Number(snapshot.cashReserveProjectRaw ?? snapshot.reserveProjectRaw) /
+    10 ** dec;
+  if (!(cash > 0)) return 0;
+  return Math.max(0, cash * Math.min(0.9, BORROW_CASH_FRAC * 3.2));
+}
+
+/**
+ * Size-aware borrow CF: tiny collateral vs depth approaches MAX_BORROW_CF
+ * (higher max lev); large collateral falls toward the pool depth CF.
+ */
+export function impactAwareBorrowCf(params: {
+  reserveSol: number;
+  collateralSol: number;
+  utilization?: number;
+  fixedCfBps?: number | null;
+}): number {
+  const base = poolSafeCf(params.reserveSol, {
+    utilization: params.utilization,
+    fixedCfBps: params.fixedCfBps,
+  });
+  const R = Math.max(1e-9, params.reserveSol);
+  const c = Math.max(0, params.collateralSol);
+  // 0 → use max CF; 1 → use thin-pool base CF
+  const frac = c / (0.2 * R + c);
+  const cf = MAX_BORROW_CF * (1 - frac) + base * frac;
+  return Math.min(MAX_BORROW_CF, Math.max(0.08, cf));
+}
+
+/**
+ * Highest leverage that still fits this deposit
+ * (Omnipair "Max — the highest leverage that fits"):
+ * min(cash headroom, impact-aware CF recursive ceiling).
+ */
+export function maxLeverageFromBorrowHeadroom(params: {
+  direction: "long" | "short";
+  marginUi: number;
+  snapshot: OmnipairPoolSnapshot;
+}): number {
+  const m = Math.max(0, params.marginUi);
+  if (!(m > 0)) return 1;
+  const reserveSol =
+    Number(
+      params.snapshot.virtualReserveSolRaw ?? params.snapshot.reserveSolRaw
+    ) / 1e9;
+  const spot = params.snapshot.spotPriceSol;
+  const collateralSol =
+    params.direction === "long" ? m : m * Math.max(spot, 0);
+  const cf = impactAwareBorrowCf({
+    reserveSol,
+    collateralSol,
+    utilization:
+      params.direction === "long"
+        ? params.snapshot.utilizationSol
+        : params.snapshot.utilizationProject,
+    fixedCfBps: params.snapshot.fixedCfBps,
+  });
+  // V1 single-loop open: borrow ≤ margin×CF, so size stops growing at 1+CF.
+  // Slider max must match that (Omnipair "highest leverage that fits").
+  const cfFit = 1 + cf;
+
+  if (params.direction === "long") {
+    const headroom = longBorrowHeadroomSol(params.snapshot);
+    const cashFit = 1 + headroom / m;
+    return Math.max(1, Math.min(cashFit, cfFit));
+  }
+  const headroom = shortBorrowHeadroomTokenUi(params.snapshot);
+  const cashFit = 1 + headroom / m;
+  return Math.max(1, Math.min(cashFit, cfFit));
 }
 
 export type LongOpenFlows = {
@@ -56,6 +147,10 @@ export type LongOpenFlows = {
   netWalletDebitSol: number;
   /** Effective avg SOL per token after CPMM impact (for USD preview). */
   execSpotSol: number;
+  /** True when requested lev was clipped by borrow cash. */
+  leverageClippedByLiquidity: boolean;
+  /** Effective leverage after liquidity clip (spend/margin). */
+  effectiveLeverage: number;
 };
 
 export function estimateLongOpenFlows(params: {
@@ -73,23 +168,29 @@ export function estimateLongOpenFlows(params: {
     params.snapshot.virtualReserveProjectRaw ??
       params.snapshot.reserveProjectRaw
   );
-  const reserveSol = Number(rSol) / 1e9;
   const dec = params.snapshot.projectTokenDecimals || 6;
-  const safeCf = poolSafeCf(reserveSol, {
+  const headroom = longBorrowHeadroomSol(params.snapshot);
+  const reserveSol = Number(rSol) / 1e9;
+  const cf = impactAwareBorrowCf({
+    reserveSol,
+    collateralSol: marginSol,
     utilization: params.snapshot.utilizationSol,
     fixedCfBps: params.snapshot.fixedCfBps,
   });
-  const cf = Math.min(safeCf, 0.8075);
-  const maxBorrow = marginSol * cf * 0.92;
+  // V1 borrow power after posting margin ≈ margin × CF (one recursive step).
+  const cfBorrowCap = marginSol * cf;
   const wantBorrow = lev <= 1.05 ? 0 : marginSol * (lev - 1);
-  const borrowSol = Math.min(wantBorrow, maxBorrow);
+  const borrowSol = Math.min(wantBorrow, headroom, cfBorrowCap);
+  const leverageClippedByLiquidity =
+    wantBorrow > Math.min(headroom, cfBorrowCap) + 1e-12;
   const spendSol = marginSol + borrowSol;
+  const effectiveLeverage =
+    marginSol > 0 ? spendSol / marginSol : 1;
   // Sequential CPMM legs (margin buy then borrow buy) — matches open tx + Phantom fill.
   const marginTok = quoteBuyTokenOutUi(rSol, rProj, marginSol, dec);
   const rSolAfter = rSol + BigInt(Math.floor(marginSol * 1e9));
   const rProjAfter =
-    rProj -
-    BigInt(Math.max(0, Math.floor(marginTok * 10 ** dec)));
+    rProj - BigInt(Math.max(0, Math.floor(marginTok * 10 ** dec)));
   const borrowTok =
     borrowSol > 0
       ? quoteBuyTokenOutUi(
@@ -109,6 +210,66 @@ export function estimateLongOpenFlows(params: {
     spendSol,
     netWalletDebitSol: marginSol,
     execSpotSol,
+    leverageClippedByLiquidity,
+    effectiveLeverage,
+  };
+}
+
+export type ShortOpenFlows = {
+  marginTokenUi: number;
+  positionTokenUi: number;
+  borrowTokenUi: number;
+  spendTokenUi: number;
+  collateralSolUi: number;
+  execSpotSol: number;
+  leverageClippedByLiquidity: boolean;
+  effectiveLeverage: number;
+};
+
+export function estimateShortOpenFlows(params: {
+  snapshot: OmnipairPoolSnapshot;
+  marginTokenUi: number;
+  leverage: number;
+}): ShortOpenFlows {
+  const marginTokenUi = Math.max(0, params.marginTokenUi);
+  const lev = Math.max(1, params.leverage);
+  const spot = params.snapshot.spotPriceSol;
+  const rSol = BigInt(
+    params.snapshot.virtualReserveSolRaw ?? params.snapshot.reserveSolRaw
+  );
+  const rProj = BigInt(
+    params.snapshot.virtualReserveProjectRaw ??
+      params.snapshot.reserveProjectRaw
+  );
+  const dec = params.snapshot.projectTokenDecimals || 6;
+  const headroom = shortBorrowHeadroomTokenUi(params.snapshot);
+  const wantBorrow = lev <= 1.05 ? 0 : marginTokenUi * (lev - 1);
+  const borrowTokenUi = Math.min(wantBorrow, headroom);
+  const leverageClippedByLiquidity = wantBorrow > headroom + 1e-9;
+  const spendTokenUi = marginTokenUi + borrowTokenUi;
+  const effectiveLeverage =
+    marginTokenUi > 0 ? spendTokenUi / marginTokenUi : 1;
+  const collateralSolUi = quoteSellSolOutUi(
+    rProj,
+    rSol,
+    spendTokenUi,
+    dec
+  );
+  const execSpotSol =
+    spendTokenUi > 0 && collateralSolUi > 0
+      ? collateralSolUi / spendTokenUi
+      : spot > 0
+        ? spot
+        : 0;
+  return {
+    marginTokenUi,
+    positionTokenUi: spendTokenUi,
+    borrowTokenUi,
+    spendTokenUi,
+    collateralSolUi,
+    execSpotSol,
+    leverageClippedByLiquidity,
+    effectiveLeverage,
   };
 }
 

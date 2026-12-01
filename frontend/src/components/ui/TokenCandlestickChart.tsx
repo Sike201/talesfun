@@ -187,21 +187,31 @@ export default function TokenCandlestickChart({
     const supplyUi = supplyRef.current;
     const first = raw[0]!;
     const last = raw[raw.length - 1]!;
-    const lastScaled = scalePoint(last.close, metricMode, rate, supplyUi);
+    let lastScaled = scalePoint(last.close, metricMode, rate, supplyUi);
     const firstScaled = scalePoint(first.close, metricMode, rate, supplyUi);
+    // Pin tip to the same FDV as the token header (avoids stale candle tip ≠ mcap strip).
+    if (
+      metricMode === "mcap" &&
+      liveMarketCapUsd != null &&
+      liveMarketCapUsd > 0
+    ) {
+      lastScaled = liveMarketCapUsd;
+    }
     setLastClose(lastScaled);
     if (firstScaled > 0) {
       setChangePct(((lastScaled - firstScaled) / firstScaled) * 100);
     }
 
     if (!areaRef.current) return;
-    areaRef.current.setData(
-      raw.map(({ time, close }) => ({
-        time: time as UTCTimestamp,
-        value: scalePoint(close, metricMode, rate, supplyUi),
-      }))
-    );
-  }, [scalePoint]);
+    const points = raw.map(({ time, close }, i) => ({
+      time: time as UTCTimestamp,
+      value:
+        i === raw.length - 1 && metricMode === "mcap" && liveMarketCapUsd != null && liveMarketCapUsd > 0
+          ? liveMarketCapUsd
+          : scalePoint(close, metricMode, rate, supplyUi),
+    }));
+    areaRef.current.setData(points);
+  }, [scalePoint, liveMarketCapUsd]);
 
   const load = useCallback(
     async (mode: "manual" | "auto", opts?: { silent?: boolean }) => {

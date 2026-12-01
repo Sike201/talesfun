@@ -44,6 +44,12 @@ import {
   poolMaxLeverage,
   poolSafeCf,
 } from "./poolMaxLeverage";
+import {
+  impactAwareBorrowCf,
+  longBorrowHeadroomSol,
+  maxLeverageFromBorrowHeadroom,
+  shortBorrowHeadroomTokenUi,
+} from "./leverageSizePreview";
 import { buildPlatformFeeTransferIx, PLATFORM_FEE_BPS } from "./platformFee";
 
 const CU = 900_000;
@@ -735,19 +741,23 @@ export async function sendOmnipairLeverageStepTx(params: {
     cashReserveSol,
     utilization: borrowedUtil,
   });
-  const maxLev = poolMaxLeverage(reserveSol, {
+  const sizeBandMax = poolMaxLeverage(reserveSol, {
     utilization: borrowedUtil,
     fixedCfBps: snapshot.fixedCfBps,
     positionNotionalSol,
     referenceDepthSol,
     cashReserveSol,
   });
-  const lev = clampLeverage(leverage, maxLev);
-  const safeCf = poolSafeCf(reserveSol, {
-    utilization: borrowedUtil,
-    fixedCfBps: snapshot.fixedCfBps,
+  const liquidityMax = maxLeverageFromBorrowHeadroom({
+    direction,
+    marginUi,
+    snapshot,
   });
+  const maxLev = Math.min(sizeBandMax, liquidityMax);
+  const lev = clampLeverage(leverage, maxLev);
   const dec = snapshot.projectTokenDecimals;
+  const longHeadroomSol = longBorrowHeadroomSol(snapshot);
+  const shortHeadroomTok = shortBorrowHeadroomTokenUi(snapshot);
 
   const isBorrowPowerErr = (e: unknown) => {
     const msg = e instanceof Error ? e.message : String(e);
@@ -792,10 +802,17 @@ export async function sendOmnipairLeverageStepTx(params: {
 
     let lastErr: unknown;
     for (let attempt = 0; attempt < 6; attempt++) {
-      const maxBorrow = marginUi * Math.min(safeCf, 0.84) * 0.9;
+      // Borrow from cash headroom and V1 borrow-power (margin × impact CF).
       const wantBorrow = lev <= 1.05 ? 0 : marginUi * (lev - 1);
+      const cf = impactAwareBorrowCf({
+        reserveSol,
+        collateralSol: marginUi,
+        utilization: borrowedUtil,
+        fixedCfBps: snapshot.fixedCfBps,
+      });
       const borrowSol =
-        Math.min(wantBorrow, maxBorrow) * Math.pow(0.55, attempt);
+        Math.min(wantBorrow, longHeadroomSol, marginUi * cf) *
+        Math.pow(0.55, attempt);
       const longSlip = Math.max(slippagePercent, 8) + attempt * 4;
 
       try {
@@ -957,8 +974,7 @@ export async function sendOmnipairLeverageStepTx(params: {
   }
 
   // Short: single signature — Phantom shows −TOKEN only (sell leaves WSOL → post as coll).
-  // Utilization- & depth-aware CF (no hardcoded 0.14 cap) so deeper pools allow higher short lev.
-  const shortCf = Math.min(safeCf * 0.85, 0.8075);
+  // Borrow project tokens from cash headroom (not CF × margin).
   const shortOwner = wallet.publicKey;
   if (!shortOwner) throw new Error("Wallet not connected");
   const wsolAta = getAssociatedTokenAddressSync(
@@ -969,10 +985,16 @@ export async function sendOmnipairLeverageStepTx(params: {
   );
   let lastErr: unknown;
   for (let attempt = 0; attempt < 6; attempt++) {
-    const maxBorrowTok = marginUi * shortCf * 0.9;
     const wantBorrow = lev <= 1.05 ? 0 : marginUi * (lev - 1);
+    const shortCf = impactAwareBorrowCf({
+      reserveSol,
+      collateralSol: marginUi * Math.max(spot, 0),
+      utilization: borrowedUtil,
+      fixedCfBps: snapshot.fixedCfBps,
+    });
     const borrowTok =
-      Math.min(wantBorrow, maxBorrowTok) * Math.pow(0.55, attempt);
+      Math.min(wantBorrow, shortHeadroomTok, marginUi * shortCf) *
+      Math.pow(0.55, attempt);
     const shortSlip = Math.max(slippagePercent, 12) + attempt * 5;
 
     try {

@@ -159,7 +159,19 @@ function mapTradeHistoryRow(row: TradeHistoryRow, tokenDecimals = 6): Trade {
   const dec = Math.max(0, Math.min(12, tokenDecimals || 6));
   const scale = 10 ** dec;
   let solAmount = Number.isFinite(solRaw) ? solRaw / 1e9 : 0;
-  const tokenAmount = Number.isFinite(tokenRaw) ? tokenRaw / scale : 0;
+  let tokenAmount = Number.isFinite(tokenRaw) ? tokenRaw / scale : 0;
+  // If raw looks like it was already UI-scaled (absurd vs sol notional), rescaling once.
+  if (
+    tokenAmount > 1e11 &&
+    solAmount >= 1e-6 &&
+    Number.isFinite(Number(row.price_sol)) &&
+    Number(row.price_sol) > 0
+  ) {
+    const implied = solAmount / Number(row.price_sol);
+    if (implied > 0 && tokenAmount / implied > 1e5) {
+      tokenAmount = implied;
+    }
+  }
   let priceSol =
     typeof row.price_sol === "number" && Number.isFinite(row.price_sol)
       ? row.price_sol

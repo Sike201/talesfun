@@ -44,7 +44,11 @@ import {
   poolMaxMarginUi,
   poolSafeCf,
 } from "@/lib/poolMaxLeverage";
-import { estimateLongOpenFlows } from "@/lib/leverageSizePreview";
+import {
+  estimateLongOpenFlows,
+  estimateShortOpenFlows,
+  maxLeverageFromBorrowHeadroom,
+} from "@/lib/leverageSizePreview";
 import {
   dismissOpenPosition,
   listOpenPositions,
@@ -454,13 +458,13 @@ function LeverageRangeControl({
       ariaLabel="Leverage"
       onChange={onChange}
       footerLeft={`${MIN_LEVERAGE.toFixed(1)}x`}
-      footerCenter={
+          footerCenter={
         <span className="inline-flex items-center gap-1">
-          Size max{" "}
+          Max that fits{" "}
           <span className="font-semibold text-white/80">{hi.toFixed(1)}x</span>
           {depthSol > 0 ? (
             <FieldHint
-              text={`Max leverage follows Omnipair size bands vs depth L≈${depthSol.toFixed(2)} SOL. Deposit ${positionNotionalSol > 0 ? positionNotionalSol.toFixed(4) : "—"} SOL notional — smaller size → higher max (up to 10×).`}
+              text={`Highest leverage that fits this deposit vs pool borrow cash and size bands (L≈${depthSol.toFixed(2)} SOL). Larger deposits lower the max — same as Omnipair "Max".`}
             />
           ) : null}
         </span>
@@ -1212,7 +1216,8 @@ function LeveragePanel({
       : token.currentPrice;
   const usd = solUsd ?? 140;
   const currentPriceUSD = spot * usd;
-  // V2 isolated leverage: max lev falls as size grows vs reference depth L.
+  // V2 isolated leverage: size bands + Omnipair "highest leverage that fits"
+  // (borrow headroom). Slider must stop where long/short size stops growing.
   const positionNotionalSol =
     direction === "long"
       ? Math.max(0, marginNum)
@@ -1222,27 +1227,38 @@ function LeveragePanel({
     cashReserveSol,
     utilization: borrowedSideUtil,
   });
-  const maxLev = poolMaxLeverage(reserveSol, {
+  const sizeBandMaxLev = poolMaxLeverage(reserveSol, {
     utilization: borrowedSideUtil,
     fixedCfBps: omnipairPoolSnapshot?.fixedCfBps,
     positionNotionalSol,
     referenceDepthSol,
     cashReserveSol,
   });
+  const liquidityMaxLev =
+    omnipairPoolSnapshot && marginNum > 0
+      ? maxLeverageFromBorrowHeadroom({
+          direction,
+          marginUi: marginNum,
+          snapshot: omnipairPoolSnapshot,
+        })
+      : sizeBandMaxLev;
+  const maxLev = clampLeverage(
+    Math.min(sizeBandMaxLev, liquidityMaxLev),
+    sizeBandMaxLev
+  );
   const [leverage, setLeverage] = useState(() =>
     clampLeverage(Math.min(3, maxLev), maxLev)
   );
   const lockedLev = clampLeverage(leverage, maxLev);
   /**
    * Borrow-style sizing: user enters deposit (SOL long / TOKEN short).
-   * Size (TOKEN exposure) = margin × lev [/ spot for long].
+   * Size grows with leverage until borrow cash runs out.
    */
   const marginRequiredSol = direction === "long" ? Math.max(0, marginNum) : 0;
   const marginRequiredToken =
     direction === "short" ? Math.max(0, marginNum) : 0;
   const marginRequired =
     direction === "long" ? marginRequiredSol : marginRequiredToken;
-  // Long size uses CPMM impact (matches Phantom fill) — mid×lev overstates on thin pools.
   const longFlows =
     direction === "long" &&
     marginRequiredSol > 0 &&
@@ -1254,6 +1270,17 @@ function LeveragePanel({
           leverage: lockedLev,
         })
       : null;
+  const shortFlows =
+    direction === "short" &&
+    marginRequiredToken > 0 &&
+    lockedLev > 0 &&
+    omnipairPoolSnapshot
+      ? estimateShortOpenFlows({
+          snapshot: omnipairPoolSnapshot,
+          marginTokenUi: marginRequiredToken,
+          leverage: lockedLev,
+        })
+      : null;
   const sizeNum =
     marginRequired > 0 && lockedLev > 0
       ? direction === "long"
@@ -1262,14 +1289,18 @@ function LeveragePanel({
           : spot > 0
             ? (marginRequiredSol * lockedLev) / spot
             : 0
-        : marginRequiredToken * lockedLev
+        : shortFlows && shortFlows.positionTokenUi > 0
+          ? shortFlows.positionTokenUi
+          : marginRequiredToken * lockedLev
       : 0;
   const notionalToken = sizeNum > 0 ? sizeNum : 0;
   const previewPosValueUsd =
     notionalToken > 0
-      ? direction === "long" && longFlows && longFlows.execSpotSol > 0
-        ? notionalToken * longFlows.execSpotSol * usd
-        : notionalToken * currentPriceUSD
+      ? direction === "long" && longFlows
+        ? longFlows.spendSol * usd
+        : direction === "short" && shortFlows && shortFlows.collateralSolUi > 0
+          ? shortFlows.collateralSolUi * usd
+          : notionalToken * currentPriceUSD
       : 0;
   const hasSize = sizeNum > 0;
   const marginValueUsd =
