@@ -1,8 +1,9 @@
 /**
  * HTTP endpoint for Tales Omnipair V1 liquidations.
  *
- * Primary schedule: GitHub Actions (`.github/workflows/tales-keepers.yml`) every ~5m
- * — Vercel Hobby only allows daily crons, so `vercel.json` keeps a daily backup only.
+ * Primary schedule: GitHub Actions curls this route every ~5m
+ * (`.github/workflows/tales-keepers.yml`). Vercel Hobby only allows daily crons,
+ * so `vercel.json` keeps a daily backup only.
  *
  * Manual / backup:
  *   GET /api/keeper/liquidate?pair=<pair>&mint=<mint>&dryRun=1

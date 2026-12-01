@@ -1,5 +1,5 @@
-# Hobby Vercel only allows daily crons. These Actions replace the old */2 and */5
-# schedules so liquidations + Omnipair trade indexing keep running without Pro/VPS.
+# Hobby Vercel only allows daily crons. This workflow hits the live API every ~5m
+# so liquidations + Omnipair trade indexing keep running without Pro/VPS/npm installs.
 name: Tales keepers
 
 on:
@@ -16,50 +16,65 @@ jobs:
   liquidate:
     name: Liquidation keeper
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: frontend
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - name: Install
-        run: npm ci
       - name: Scan & liquidate graduated pools
         env:
-          OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON: ${{ secrets.OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON }}
-          NEXT_PUBLIC_SOLANA_RPC_URL: ${{ secrets.NEXT_PUBLIC_SOLANA_RPC_URL }}
-          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          NEXT_PUBLIC_OMNIPAIR_PROGRAM_ID: ${{ secrets.NEXT_PUBLIC_OMNIPAIR_PROGRAM_ID }}
-          NEXT_PUBLIC_PROGRAM_ID: ${{ secrets.NEXT_PUBLIC_PROGRAM_ID }}
-        run: npx tsx scripts/tales-liquidation-keeper.ts --all --once
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+        run: |
+          set -euo pipefail
+          BASE="${APP_BASE_URL:-https://www.tales.fun}"
+          BASE="${BASE%/}"
+          if [ -z "${CRON_SECRET:-}" ]; then
+            echo "CRON_SECRET secret is missing"
+            exit 1
+          fi
+          curl -fsS --max-time 540 \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Accept: application/json" \
+            "${BASE}/api/keeper/liquidate" \
+            | tee /tmp/liquidate.json
+          python3 - <<'PY'
+          import json, sys
+          d = json.load(open("/tmp/liquidate.json"))
+          if d.get("error"):
+              print("keeper error:", d["error"])
+              sys.exit(1)
+          print(
+              f"ok keeper={d.get('keeper')} poolsChecked={d.get('poolsChecked')} results={len(d.get('results') or [])}"
+          )
+          PY
 
   index-omnipair-trades:
     name: Omnipair trade indexer
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: frontend
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - name: Install
-        run: npm ci
       - name: Index Omnipair swaps into trades
         env:
-          NEXT_PUBLIC_SOLANA_RPC_URL: ${{ secrets.NEXT_PUBLIC_SOLANA_RPC_URL }}
-          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          NEXT_PUBLIC_OMNIPAIR_PROGRAM_ID: ${{ secrets.NEXT_PUBLIC_OMNIPAIR_PROGRAM_ID }}
-          NEXT_PUBLIC_PROGRAM_ID: ${{ secrets.NEXT_PUBLIC_PROGRAM_ID }}
-        run: npx tsx scripts/devnet-index-omnipair-trades.ts
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+        run: |
+          set -euo pipefail
+          BASE="${APP_BASE_URL:-https://www.tales.fun}"
+          BASE="${BASE%/}"
+          if [ -z "${CRON_SECRET:-}" ]; then
+            echo "CRON_SECRET secret is missing"
+            exit 1
+          fi
+          curl -fsS --max-time 540 \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Accept: application/json" \
+            "${BASE}/api/cron/omnipair-trades" \
+            | tee /tmp/index.json
+          python3 - <<'PY'
+          import json, sys
+          d = json.load(open("/tmp/index.json"))
+          if d.get("error"):
+              print("indexer error:", d["error"])
+              sys.exit(1)
+          print(
+              f"ok tokensScanned={d.get('tokensScanned')} swapsIndexed={d.get('swapsIndexed')} ms={d.get('ms')}"
+          )
+          PY
