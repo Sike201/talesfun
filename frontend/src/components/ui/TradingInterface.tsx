@@ -38,6 +38,7 @@ import { BN } from "@coral-xyz/anchor";
 import { useSolUsd } from "@/hooks/useSolUsd";
 import {
   clampLeverage,
+  leverageReferenceDepthSol,
   MIN_LEVERAGE,
   poolMaxLeverage,
   poolMaxMarginUi,
@@ -432,17 +433,19 @@ function LeverageRangeControl({
   onChange,
   maxLev,
   depthSol,
+  positionNotionalSol,
 }: {
   value: number;
   onChange: (v: number) => void;
   maxLev: number;
   depthSol: number;
+  positionNotionalSol: number;
 }) {
   const hi = Math.max(MIN_LEVERAGE + 0.05, maxLev);
   return (
     <TalesPoolRangeSlider
       label="Leverage"
-      labelHint="How much borrowed size vs your margin. Higher leverage amplifies gains and losses and moves you closer to liquidation."
+      labelHint="How much borrowed size vs your margin. Smaller deposits vs pool depth unlock higher max leverage (Omnipair size-based IM)."
       value={value}
       min={MIN_LEVERAGE}
       max={hi}
@@ -453,11 +456,11 @@ function LeverageRangeControl({
       footerLeft={`${MIN_LEVERAGE.toFixed(1)}x`}
       footerCenter={
         <span className="inline-flex items-center gap-1">
-          Pool max{" "}
+          Size max{" "}
           <span className="font-semibold text-white/80">{hi.toFixed(1)}x</span>
           {depthSol > 0 ? (
             <FieldHint
-              text={`Dynamic max leverage scales with pool depth (${depthSol.toFixed(2)} SOL) and live utilization.`}
+              text={`Max leverage follows Omnipair size bands vs depth L≈${depthSol.toFixed(2)} SOL. Deposit ${positionNotionalSol > 0 ? positionNotionalSol.toFixed(4) : "—"} SOL notional — smaller size → higher max (up to 10×).`}
             />
           ) : null}
         </span>
@@ -1214,14 +1217,20 @@ function LeveragePanel({
     direction === "long"
       ? Math.max(0, marginNum)
       : Math.max(0, marginNum) * Math.max(spot, 0);
+  const referenceDepthSol = leverageReferenceDepthSol({
+    reserveSol,
+    cashReserveSol,
+    utilization: borrowedSideUtil,
+  });
   const maxLev = poolMaxLeverage(reserveSol, {
     utilization: borrowedSideUtil,
     fixedCfBps: omnipairPoolSnapshot?.fixedCfBps,
     positionNotionalSol,
-    referenceDepthSol: Math.max(reserveSol, cashReserveSol),
+    referenceDepthSol,
+    cashReserveSol,
   });
   const [leverage, setLeverage] = useState(() =>
-    clampLeverage(Math.min(2, maxLev), maxLev)
+    clampLeverage(Math.min(3, maxLev), maxLev)
   );
   const lockedLev = clampLeverage(leverage, maxLev);
   /**
@@ -2020,7 +2029,8 @@ function LeveragePanel({
           <LeverageRangeControl
             value={lockedLev}
             maxLev={maxLev}
-            depthSol={reserveSol}
+            depthSol={referenceDepthSol}
+            positionNotionalSol={positionNotionalSol}
             onChange={v => setLeverage(clampLeverage(v, maxLev))}
           />
 
@@ -2040,7 +2050,7 @@ function LeveragePanel({
             {!isOneX ? (
               <TalesTradeDetailsRow
                 label={
-                  <LabelWithHint hint="Highest leverage this pool’s current depth safely supports (Omnipair dynamic CF).">
+                  <LabelWithHint hint="Highest leverage for this deposit size vs pool depth (Omnipair size-based IM). Smaller deposits unlock higher max — up to 10×.">
                     Max leverage
                   </LabelWithHint>
                 }

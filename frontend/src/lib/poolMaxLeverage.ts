@@ -5,11 +5,10 @@
  * https://beta.omnipair.fi/docs/concepts/dynamic-collateral-factor
  *
  * Constraints:
- * - Max lev ≈ 1 / (1 − CF); CF scales with AMM depth AND shrinks with pool utilization
- *   (totalDebt / virtualReserve on the borrowed side).
- * - Omnipair V1 caps liquidation CF at 85% and borrow CF at 85% × 0.95 = 80.75%.
- * - V2 isolated leverage: smaller positions vs reference depth L get higher IM
- *   headroom (up to 10× when IM floors at 10%). Large size → lower max lev.
+ * - V2 isolated leverage: max multiple is set by size-based IM bands vs
+ *   reference depth L (up to 10× when IM floors at 10%). Smaller size → higher max.
+ * - V1 public-borrow CF (poolSafeCf) still gates borrow / LTV UIs — it must NOT
+ *   flatten the leverage slider for tiny deposits on thin pools.
  * - Available cash reserve (R_cash = R_virtual - R_debt) caps what can be borrowed.
  */
 
@@ -33,9 +32,9 @@ export type PoolDynamicCfOptions = {
 };
 
 /**
- * Utilization-aware & depth-aware borrow CF.
- * Grows smoothly with pool SOL depth (higher depth → less liquidation slippage → higher CF)
- * and contracts as utilization increases (existing debt consumes borrow capacity).
+ * Utilization-aware & depth-aware borrow CF (public borrow / LTV).
+ * Grows smoothly with pool SOL depth and contracts as utilization rises.
+ * Do NOT use this alone to cap the isolated-leverage slider.
  */
 export function poolSafeCf(
   reserveSol: number,
@@ -91,28 +90,54 @@ export function sizeBasedMaxLeverage(params: {
   return Math.round(capped * 10) / 10;
 }
 
-/** Max selectable leverage: min(CF-depth cap, V2 size-based IM cap). */
+/**
+ * Conservative reference depth L for isolated leverage.
+ * Prefer cash reserve when present; shrink with borrowed-side utilization.
+ */
+export function leverageReferenceDepthSol(params: {
+  reserveSol: number;
+  cashReserveSol?: number | null;
+  utilization?: number;
+}): number {
+  const virtual = Math.max(0, params.reserveSol);
+  const cash =
+    params.cashReserveSol != null && params.cashReserveSol > 0
+      ? params.cashReserveSol
+      : virtual;
+  const base = Math.min(virtual > 0 ? virtual : cash, cash > 0 ? cash : virtual);
+  const util = Math.min(1, Math.max(0, params.utilization ?? 0));
+  // Crowding / util softens L (docs: L shrinks when debt-side cash is thin).
+  const utilScale = Math.max(0.25, 1 - util * 0.55);
+  return Math.max(1e-9, base * utilScale);
+}
+
+/**
+ * Max selectable isolated leverage for the UI slider.
+ * Driven by V2 size-based IM bands — tiny deposits on thin pools can still
+ * reach ~10×. Public-borrow CF is NOT applied as a hard ceiling here.
+ */
 export function poolMaxLeverage(
   reserveSol: number,
   opts?: PoolDynamicCfOptions & {
     /** Optional size for V2 isolated IM bands (SOL notional). */
     positionNotionalSol?: number;
-    /** Optional L; defaults to reserveSol. */
+    /** Optional L; defaults to utilization-adjusted reserve. */
     referenceDepthSol?: number;
+    cashReserveSol?: number | null;
   }
 ): number {
-  const cf = poolSafeCf(reserveSol, opts);
-  const cfRaw = 1 / (1 - Math.min(MAX_BORROW_CF, cf));
-  const cfCap = Math.min(PROTOCOL_MAX_LEVERAGE, Math.max(MIN_LEVERAGE, cfRaw));
-  const sizeCap = sizeBasedMaxLeverage({
+  const L =
+    opts?.referenceDepthSol != null && opts.referenceDepthSol > 0
+      ? opts.referenceDepthSol
+      : leverageReferenceDepthSol({
+          reserveSol,
+          cashReserveSol: opts?.cashReserveSol,
+          utilization: opts?.utilization,
+        });
+  return sizeBasedMaxLeverage({
     positionNotionalSol: opts?.positionNotionalSol ?? 0,
-    referenceDepthSol:
-      opts?.referenceDepthSol != null && opts.referenceDepthSol > 0
-        ? opts.referenceDepthSol
-        : Math.max(reserveSol, 1e-9),
+    referenceDepthSol: L,
   });
-  const capped = Math.min(cfCap, sizeCap);
-  return Math.round(capped * 10) / 10;
 }
 
 export function clampLeverage(lev: number, maxLev: number): number {

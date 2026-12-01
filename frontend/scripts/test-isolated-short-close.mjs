@@ -61,12 +61,19 @@ async function tokBal(connection, mint, owner) {
   assert.ok(mid >= large, "mid size must allow >= leverage than large");
   assert.ok(tiny >= 9.5 && tiny <= 10, `tiny≈10× got ${tiny}`);
   assert.ok(large <= 6.1 && large >= 5.5, `large≈6× got ${large}`);
+  // Tiny deposit vs thin pool must still unlock high size-based max (not CF-flattened).
+  const tinyThin = poolMaxLeverage(2.5, {
+    positionNotionalSol: 0.01,
+    referenceDepthSol: 2.5,
+    utilization: 0.3,
+  });
+  assert.ok(tinyThin >= 9.5, `0.01 SOL on 2.5 SOL depth → ~10× got ${tinyThin}`);
   const mixed = poolMaxLeverage(5, {
     positionNotionalSol: 300,
     referenceDepthSol: L,
   });
-  assert.ok(mixed <= tiny, "pool CF cap must not exceed size cap");
-  console.log("[size-lev] OK", { mixed });
+  assert.equal(mixed, tiny, "poolMaxLeverage follows size bands (no CF flatten)");
+  console.log("[size-lev] OK", { mixed, tinyThin });
 }
 
 const exc = Keypair.fromSecretKey(
