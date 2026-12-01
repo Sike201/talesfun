@@ -65,16 +65,25 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
       phaseRaw === "graduated" || phaseRaw === "ready_to_graduate"
         ? phaseRaw
         : "bonding";
-    // Headline mcap uses launch supply (1B) so it stays continuous across burns.
+    // Graduated: prefer post-burn circulating supply for headline mcap (~4–8× liq).
+    // Bonding: 1B launch supply (pump-style FDV).
+    const postGradRaw = Number(r.post_graduation_supply_raw ?? 0);
     const totalSupplyRaw = Number(r.total_supply ?? 0);
+    const rawToUi = (raw: number) => {
+      if (!(Number.isFinite(raw) && raw > 0)) return null;
+      if (raw >= FIXED_SUPPLY * 1e6 * 0.5) return raw / 1e6;
+      if (raw >= FIXED_SUPPLY * 0.5 && raw < 1e12) return raw;
+      if (raw > 1e6) return raw / 1e6;
+      return raw;
+    };
+    const circulatingUi =
+      phase === "graduated"
+        ? rawToUi(postGradRaw) ?? rawToUi(totalSupplyRaw)
+        : null;
     const totalSupply =
-      Number.isFinite(totalSupplyRaw) && totalSupplyRaw >= FIXED_SUPPLY * 1e6 * 0.99
-        ? totalSupplyRaw / 1e6
-        : Number.isFinite(totalSupplyRaw) &&
-            totalSupplyRaw >= FIXED_SUPPLY * 0.99 &&
-            totalSupplyRaw < 1e12
-          ? totalSupplyRaw
-          : FIXED_SUPPLY;
+      circulatingUi != null && circulatingUi > 0
+        ? circulatingUi
+        : rawToUi(totalSupplyRaw) ?? FIXED_SUPPLY;
     let currentPrice =
       typeof r.current_price === "number" &&
       Number.isFinite(r.current_price) &&
@@ -92,9 +101,10 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
       storedMcap > 0 &&
       su != null &&
       Number.isFinite(su) &&
-      su > 0
+      su > 0 &&
+      totalSupply > 0
     ) {
-      currentPrice = storedMcap / (FIXED_SUPPLY * su);
+      currentPrice = storedMcap / (totalSupply * su);
     }
 
     const stub: Token = {

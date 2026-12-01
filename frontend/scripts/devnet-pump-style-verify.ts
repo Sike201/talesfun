@@ -105,18 +105,19 @@ async function main() {
       tokensInPoolPctOfMint:
         mintSupplyUi > 0 ? (100 * poolTok) / mintSupplyUi : null,
     },
-    statsLiveSupply: {
+    statsCirculatingMcap: {
       mcapUsd: Math.round(mcapLive),
       liqUsd: Math.round(liq),
       mcapToLiq: ratio != null ? Number(ratio.toFixed(2)) : null,
       thinBadge: isThinLiquidity(mcapLive, liq),
       liqPctOfMcap:
         mcapLive > 0 ? Number(((100 * liq) / mcapLive).toFixed(1)) + "%" : null,
+      note: "headline after economic fix (spot × circulating)",
     },
     statsIfWrong1B: {
       mcapUsd: Math.round(mcapIf1B),
       mcapToLiq: ratio1B != null ? Number(ratio1B.toFixed(2)) : null,
-      note: "what the buggy UI used to show",
+      note: "old bug: spot × 1B after burn → inflated mcap/liq",
     },
     pumpReferenceAt85: {
       poolSol: pump.poolSol,

@@ -164,10 +164,12 @@ export function tokenStateToToken(
     tokensSold: state.tokensSold.toNumber() / 1e6,
     totalSupply: state.totalSupply.toNumber() / 1e6,
     currentPrice,
-    // FDV: spot × 1B launch supply — continuous across graduation burns.
+    // Bonding FDV uses 1B; graduated pages enrich with live circulating supply.
     marketCap: launchpadMarketCapUsd({
       spotSol: currentPrice,
       solUsd: usdMult,
+      phase,
+      totalSupply: state.totalSupply.toNumber() / 1e6,
     }),
     launchPrice: 30_000_000_000 / (1_073_000_191_000_000 * 1000),
     funders: 0,
@@ -247,8 +249,8 @@ export async function fetchMintRecordsNeedingOmnipairBootstrap(
 }
 
 /**
- * Recompute USD market cap as continuous FDV: spot × 1B launch supply × SOL/USD.
- * Post-burn mint supply must not drive this — holders' USD value tracks spot only.
+ * Recompute USD market cap.
+ * Bonding: spot × 1B. Graduated: spot × circulating `token.totalSupply` when set.
  */
 export function applyTokenMarketCapUsd(
   token: Token,
@@ -263,7 +265,10 @@ export function applyTokenMarketCapUsd(
     marketCap: launchpadMarketCapUsd({
       spotSol: token.currentPrice,
       solUsd: usdMult,
+      phase: token.phase,
       totalSupply: token.totalSupply,
+      circulatingSupplyUi:
+        token.phase === "graduated" ? token.totalSupply : null,
     }),
   };
 }

@@ -54,6 +54,7 @@ import {
   launchpadMarketCapUsd,
   launchpadMcapSupplyUi,
 } from "@/lib/marketStats";
+import { getTokenSupplyCached } from "@/lib/rpcClientCache";
 import { readLocalTradeHistory } from "@/lib/recentActivityLocal";
 
 /** Row shape from Supabase / GET /api/tokens/[mint]/trades */
@@ -269,6 +270,54 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
   const walletLogRef = useRef<string | null>(null);
   walletLogRef.current = connectedWallet?.toBase58() ?? null;
   const [token, setToken] = useState<Token | null>(null);
+  /** Live SPL mint supply (UI) — drives graduated circulating mcap. */
+  const [circulatingSupplyUi, setCirculatingSupplyUi] = useState<number | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (!token?.mint || token.phase !== "graduated") {
+      setCirculatingSupplyUi(null);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const supply = await getTokenSupplyCached(
+          connection,
+          new PublicKey(token.mint)
+        );
+        if (cancelled) return;
+        const ui =
+          supply.value.uiAmount != null && Number.isFinite(supply.value.uiAmount)
+            ? supply.value.uiAmount
+            : Number(supply.value.amount) / 10 ** supply.value.decimals;
+        if (ui > 0) {
+          setCirculatingSupplyUi(ui);
+          setToken(prev =>
+            prev && prev.mint === token.mint
+              ? {
+                  ...prev,
+                  totalSupply: ui,
+                  marketCap: launchpadMarketCapUsd({
+                    spotSol: prev.currentPrice,
+                    solUsd: solUsdRef.current ?? 140,
+                    phase: "graduated",
+                    circulatingSupplyUi: ui,
+                    totalSupply: ui,
+                  }),
+                }
+              : prev
+          );
+        }
+      } catch {
+        /* keep prior */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [connection, token?.mint, token?.phase]);
 
   useEffect(() => {
     const mintKey = token?.mint;
@@ -794,14 +843,19 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     ? omnipairSnapshot!.spotPriceSol
     : token.currentPrice;
   const priceUSD = solUsd != null ? displayPriceSol * solUsd : null;
-  // Continuous FDV: spot × 1B launch supply. Burn only removes unsold vault
-  // inventory — holder balances and USD value track spot, so mcap must too.
-  const displaySupplyUi = launchpadMcapSupplyUi(token.totalSupply);
+  // Bonding: 1B FDV. Graduated: circulating (post-burn) for ~4–8× mcap/liq.
+  const displaySupplyUi = launchpadMcapSupplyUi(
+    token.phase,
+    circulatingSupplyUi ??
+      (token.phase === "graduated" ? token.totalSupply : null)
+  );
   const displayMarketCapUsd =
     solUsd != null && displayPriceSol > 0
       ? launchpadMarketCapUsd({
           spotSol: displayPriceSol,
           solUsd,
+          phase: token.phase,
+          circulatingSupplyUi: displaySupplyUi,
           totalSupply: displaySupplyUi,
         })
       : 0;
@@ -1252,7 +1306,10 @@ function BondingPhasePage({
       ? launchpadMarketCapUsd({
           spotSol: token.currentPrice,
           solUsd,
-          totalSupply: launchpadMcapSupplyUi(token.totalSupply),
+          phase: token.phase,
+          circulatingSupplyUi:
+            token.phase === "graduated" ? token.totalSupply : null,
+          totalSupply: token.totalSupply,
         })
       : token.marketCap;
   const priceUSD =

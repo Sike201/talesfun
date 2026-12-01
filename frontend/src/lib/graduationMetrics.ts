@@ -59,13 +59,14 @@ export async function syncGraduationMetricsForMint(params: {
   const preSupplyRaw = toBigIntSafe(state.totalSupply);
   const burned = preSupplyRaw > postSupplyRaw ? preSupplyRaw - postSupplyRaw : BigInt(0);
 
-  // Keep `total_supply` at launch (pre-burn) so headline mcap = spot × 1B stays
-  // continuous across bootstrap. Burn amounts live in dedicated columns only.
+  // Persist circulating (post-burn) as `total_supply` so headline mcap =
+  // spot × circulating lands in the ~4–8× mcap/liq band. Launch/pre-burn
+  // and burn amounts stay in dedicated columns.
   const update: Record<string, unknown> = {
     pre_graduation_supply_raw: preSupplyRaw.toString(),
     post_graduation_supply_raw: postSupplyRaw.toString(),
     tokens_burned_raw: burned.toString(),
-    total_supply: preSupplyRaw.toString(),
+    total_supply: postSupplyRaw.toString(),
     graduation_synced_at: new Date().toISOString(),
   };
   if (bootstrapSignature && bootstrapSignature.trim()) {
