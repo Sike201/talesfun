@@ -535,19 +535,23 @@ export default function TokenPositionsList({
             10 ** dec
         )
       ).toString();
-      if (p.kind !== "loan") {
-        void persistLaunchpadTrade({
-          mint,
-          signature: primarySig,
-          side: isShort ? "close_short" : "close_long",
-          sol_amount_raw: solRaw,
-          token_amount_raw: tokRaw,
-          timestamp: new Date().toISOString(),
-          wallet: wallet.publicKey.toBase58(),
-          price_sol: spot,
-          source: "omnipair",
-        });
-      }
+      const closeSide =
+        p.kind === "loan"
+          ? "close_borrow"
+          : isShort
+            ? "close_short"
+            : "close_long";
+      void persistLaunchpadTrade({
+        mint,
+        signature: primarySig,
+        side: closeSide,
+        sol_amount_raw: solRaw,
+        token_amount_raw: tokRaw,
+        timestamp: new Date().toISOString(),
+        wallet: wallet.publicKey.toBase58(),
+        price_sol: spot,
+        source: "omnipair",
+      });
       toast.success(
         result.sigs.length === 1
           ? "Closed (1 signature)"
@@ -557,8 +561,11 @@ export default function TokenPositionsList({
         new CustomEvent("higher:trade-complete", {
           detail: {
             mint,
-            source: "omnipair-leverage-close",
-            side: isShort ? "close_short" : "close_long",
+            source:
+              p.kind === "loan"
+                ? "omnipair-borrow-close"
+                : "omnipair-leverage-close",
+            side: closeSide,
             signature: primarySig,
           },
         })

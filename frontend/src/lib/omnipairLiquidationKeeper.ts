@@ -24,6 +24,7 @@ import type { Omnipair } from "@omnipair/program-interface";
 import { OMNIPAIR_PROGRAM_ID } from "@/lib/omnipairProgram";
 import type { OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { sendOmnipairLiquidateTx } from "@/lib/omnipairLending";
+import { persistOmnipairActivity } from "@/lib/persistCanonicalTrade";
 
 export type ScannedPositionHealth = {
   positionPda: string;
@@ -281,6 +282,26 @@ export async function scanAndLiquidatePair(params: {
           side: leg.side,
           collateralMint: leg.collateralMint.toBase58(),
           signature: res.signature,
+        });
+        // Activity feed: record every successful liquidation.
+        const solRaw =
+          leg.side === "short"
+            ? BigInt(Math.max(0, Math.floor(leg.collUi * 1e9)))
+            : BigInt(Math.max(0, Math.floor(leg.debtUi * 1e9)));
+        const tokRaw =
+          leg.side === "short"
+            ? BigInt(Math.max(0, Math.floor(leg.debtUi * scale)))
+            : BigInt(Math.max(0, Math.floor(leg.collUi * scale)));
+        void persistOmnipairActivity({
+          mint: snapshot.projectMint.toBase58(),
+          signature: res.signature,
+          side: "liquidate",
+          sol_amount_raw: solRaw.toString(),
+          token_amount_raw: tokRaw.toString(),
+          timestamp: new Date().toISOString(),
+          wallet: keeperWallet.publicKey.toBase58(),
+          price_sol: spotSol,
+          source: "omnipair",
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);

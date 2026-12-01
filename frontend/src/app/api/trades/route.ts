@@ -1,6 +1,9 @@
 import { NextRequest } from "next/server";
 import { priceSolFromRaw } from "@/lib/utils";
-import { upsertCanonicalTrade } from "@/lib/persistCanonicalTrade";
+import {
+  isCanonicalTradeSide,
+  upsertCanonicalTrade,
+} from "@/lib/persistCanonicalTrade";
 
 type TradeBody = {
   mint?: string;
@@ -28,16 +31,7 @@ export async function POST(request: NextRequest) {
     const mint = typeof body.mint === "string" ? body.mint.trim() : "";
     const signature = typeof body.signature === "string" ? body.signature.trim() : "";
     const sideRaw = typeof body.side === "string" ? body.side.trim() : "";
-    const side =
-      sideRaw === "buy" ||
-      sideRaw === "sell" ||
-      sideRaw === "long" ||
-      sideRaw === "short" ||
-      sideRaw === "borrow" ||
-      sideRaw === "close_long" ||
-      sideRaw === "close_short"
-        ? sideRaw
-        : "";
+    const side = isCanonicalTradeSide(sideRaw) ? sideRaw : "";
     const sol_amount_raw =
       typeof body.sol_amount_raw === "string" ? body.sol_amount_raw.trim() : "";
     const token_amount_raw =

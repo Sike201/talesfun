@@ -9,7 +9,37 @@ export type CanonicalTradeSide =
   | "short"
   | "borrow"
   | "close_long"
-  | "close_short";
+  | "close_short"
+  | "close_borrow"
+  | "repay"
+  | "liquidate";
+
+export const CANONICAL_TRADE_SIDES: readonly CanonicalTradeSide[] = [
+  "buy",
+  "sell",
+  "long",
+  "short",
+  "borrow",
+  "close_long",
+  "close_short",
+  "close_borrow",
+  "repay",
+  "liquidate",
+] as const;
+
+export function isCanonicalTradeSide(side: string): side is CanonicalTradeSide {
+  return (CANONICAL_TRADE_SIDES as readonly string[]).includes(side);
+}
+
+/** Persist any Omnipair Activity row (swaps, borrow, leverage, close, liquidate). */
+export async function persistOmnipairActivity(
+  row: Omit<CanonicalTradeRow, "source"> & { source?: "bonding" | "omnipair" }
+): Promise<{ ok: true; id?: string } | { ok: false; error: string }> {
+  return upsertCanonicalTrade({
+    ...row,
+    source: row.source ?? "omnipair",
+  });
+}
 
 export type CanonicalTradeRow = {
   mint: string;

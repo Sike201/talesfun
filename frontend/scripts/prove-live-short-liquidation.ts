@@ -30,7 +30,10 @@ import {
   sendOmnipairLiquidateTx,
 } from "../src/lib/omnipairLending";
 import { scanAndLiquidatePair } from "../src/lib/omnipairLiquidationKeeper";
-import { upsertCanonicalTrade } from "../src/lib/persistCanonicalTrade";
+import {
+  persistOmnipairActivity,
+  upsertCanonicalTrade,
+} from "../src/lib/persistCanonicalTrade";
 
 const ROOT = path.resolve(__dirname, "..");
 const META = path.join(ROOT, ".e2e-tmp/liq-test-mint.json");
@@ -145,7 +148,7 @@ async function main() {
         victim.publicKey
       );
       if (!s2.ok) throw new Error(s2.message);
-      await sendOmnipairBorrowTx({
+      const shortSig = await sendOmnipairBorrowTx({
         connection,
         wallet: victimW,
         snapshot: s2.data,
@@ -154,6 +157,18 @@ async function main() {
       });
       borrowed = raw;
       console.log(`[1] borrowed ${(Number(raw) / 1e6).toFixed(0)} tokens frac=${frac}`);
+      await persistOmnipairActivity({
+        mint: mint.toBase58(),
+        signature: shortSig,
+        side: "short",
+        sol_amount_raw: "100000000",
+        token_amount_raw: raw.toString(),
+        timestamp: new Date().toISOString(),
+        wallet: victim.publicKey.toBase58(),
+        price_sol: s2.data.spotPriceSol,
+        source: "omnipair",
+      });
+      console.log(`[activity] short ${shortSig.slice(0, 12)}…`);
       break;
     } catch (e) {
       console.warn(`[1] frac=${frac} ${e instanceof Error ? e.message.slice(0, 100) : e}`);
@@ -238,6 +253,18 @@ async function main() {
       });
       liq = r.signature;
       console.log(`\n🔥 SHORT LIQUIDATED pass ${i}: ${r.signature}`);
+      await persistOmnipairActivity({
+        mint: mint.toBase58(),
+        signature: r.signature,
+        side: "liquidate",
+        sol_amount_raw: "100000000",
+        token_amount_raw: borrowed.toString(),
+        timestamp: new Date().toISOString(),
+        wallet: keeper.publicKey.toBase58(),
+        price_sol: s.data.spotPriceSol,
+        source: "omnipair",
+      });
+      console.log(`[activity] liquidate ${r.signature.slice(0, 12)}…`);
       break;
     } catch (e: unknown) {
       const err = e as { message?: string; logs?: string[] };

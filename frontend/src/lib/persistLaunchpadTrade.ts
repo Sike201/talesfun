@@ -1,7 +1,10 @@
+import type { CanonicalTradeSide } from "@/lib/persistCanonicalTrade";
+import { recordLocalTradeActivity } from "@/lib/recentActivityLocal";
+
 export type LaunchpadTradePayload = {
   mint: string;
   signature: string;
-  side: "buy" | "sell" | "long" | "short" | "borrow" | "close_long" | "close_short";
+  side: CanonicalTradeSide;
   sol_amount_raw: string;
   token_amount_raw: string;
   timestamp: string;
@@ -12,7 +15,6 @@ export type LaunchpadTradePayload = {
 };
 
 /** Fire-and-forget: record a confirmed bonding-curve trade in Supabase via API. */
-import { recordLocalTradeActivity } from "@/lib/recentActivityLocal";
 
 export async function persistLaunchpadTrade(payload: LaunchpadTradePayload): Promise<void> {
   recordLocalTradeActivity({

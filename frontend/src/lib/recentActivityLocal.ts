@@ -4,7 +4,17 @@ export type LocalTradeActivity = {
   mint: string;
   timestamp: string;
   signature: string;
-  side: "buy" | "sell" | "long" | "short" | "borrow" | "close_long" | "close_short";
+  side:
+    | "buy"
+    | "sell"
+    | "long"
+    | "short"
+    | "borrow"
+    | "close_long"
+    | "close_short"
+    | "close_borrow"
+    | "repay"
+    | "liquidate";
   sol_amount_raw?: string;
   token_amount_raw?: string;
   wallet?: string;

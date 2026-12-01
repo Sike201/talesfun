@@ -41,7 +41,7 @@ export interface Token {
   volume24h?: number;
 }
 
-/** Activity row kind shown in token feed (swaps + lending). */
+/** Activity row kind shown in token feed (swaps + lending + liquidations). */
 export type TradeActivityType =
   | "buy"
   | "sell"
@@ -49,7 +49,10 @@ export type TradeActivityType =
   | "short"
   | "borrow"
   | "close_long"
-  | "close_short";
+  | "close_short"
+  | "close_borrow"
+  | "repay"
+  | "liquidate";
 
 export interface Trade {
   id: string;

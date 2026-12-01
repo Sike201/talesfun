@@ -20,6 +20,12 @@ function activityLabel(trade: Trade): string {
       return "Close short";
     case "borrow":
       return "Borrow";
+    case "close_borrow":
+      return "Close borrow";
+    case "repay":
+      return "Repay";
+    case "liquidate":
+      return "Liquidate";
     case "buy":
       return trade.source === "omnipair" ? "Swap buy" : "Buy";
     case "sell":
@@ -32,11 +38,14 @@ function activityLabel(trade: Trade): string {
 function activityIconSrc(type: TradeActivityType): string {
   switch (type) {
     case "borrow":
+    case "close_borrow":
+    case "repay":
       return "/icons/omnipair/tab-borrow.svg";
     case "long":
     case "short":
     case "close_long":
     case "close_short":
+    case "liquidate":
       return "/icons/omnipair/tab-leverage.svg";
     default:
       return "/icons/omnipair/tab-swap.svg";
@@ -56,7 +65,11 @@ function activityTone(type: TradeActivityType): string {
     case "close_short":
       return "bg-red-500/10 text-red-300/90";
     case "borrow":
+    case "close_borrow":
+    case "repay":
       return "bg-sky-500/15 text-sky-300";
+    case "liquidate":
+      return "bg-amber-500/15 text-amber-300";
     default:
       return "bg-white/10 text-white/70";
   }

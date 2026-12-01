@@ -66,7 +66,10 @@ import {
   sendOmnipairLiquidateTx,
 } from "../src/lib/omnipairLending";
 import { scanAndLiquidatePair } from "../src/lib/omnipairLiquidationKeeper";
-import { upsertCanonicalTrade } from "../src/lib/persistCanonicalTrade";
+import {
+  persistOmnipairActivity,
+  upsertCanonicalTrade,
+} from "../src/lib/persistCanonicalTrade";
 
 const ROOT = path.resolve(__dirname, "..");
 const OUT = path.join(ROOT, ".e2e-tmp/live-liquidation-proof.json");
@@ -549,6 +552,20 @@ async function main() {
       console.log(
         `[4] borrow opened frac=${frac} borrowedSol=${r.borrowedSolUi.toFixed(6)} sig=${r.borrowSig.slice(0, 12)}…`
       );
+      await persistOmnipairActivity({
+        mint: mintPk.toBase58(),
+        signature: r.borrowSig,
+        side: "borrow",
+        sol_amount_raw: BigInt(
+          Math.floor(r.borrowedSolUi * 1e9)
+        ).toString(),
+        token_amount_raw: r.addedCollateralRaw.toString(),
+        timestamp: new Date().toISOString(),
+        wallet: victim.publicKey.toBase58(),
+        price_sol: snap.data.spotPriceSol,
+        source: "omnipair",
+      });
+      console.log(`[activity] borrow ${r.borrowSig.slice(0, 12)}…`);
       borrowed = true;
       break;
     } catch (e) {
@@ -652,6 +669,18 @@ async function main() {
       });
       liquidatedSig = r.signature;
       console.log(`\n🔥 LIQUIDATED on attempt ${attempt}: ${r.signature}`);
+      await persistOmnipairActivity({
+        mint: mintPk.toBase58(),
+        signature: r.signature,
+        side: "liquidate",
+        sol_amount_raw: "0",
+        token_amount_raw: "0",
+        timestamp: new Date().toISOString(),
+        wallet: keeper.publicKey.toBase58(),
+        price_sol: snap.data.spotPriceSol,
+        source: "omnipair",
+      });
+      console.log(`[activity] liquidate ${r.signature.slice(0, 12)}…`);
       break;
     } catch (e: unknown) {
       const err = e as { message?: string; logs?: string[] };

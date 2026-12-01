@@ -77,7 +77,10 @@ function activityTypeFromSide(side: string | null | undefined): Trade["type"] {
     side === "short" ||
     side === "borrow" ||
     side === "close_long" ||
-    side === "close_short"
+    side === "close_short" ||
+    side === "close_borrow" ||
+    side === "repay" ||
+    side === "liquidate"
   ) {
     return side;
   }
