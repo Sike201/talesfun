@@ -24,6 +24,8 @@ import {
   type OmnipairUserPositionView,
 } from "@/lib/omnipairLending";
 import {
+  sendDuskBorrowTx,
+  sendDuskCloseBorrowTx,
   sendDuskCloseLeverageTx,
   sendDuskOpenLeverageTx,
 } from "@/lib/duskMarket";
@@ -1597,7 +1599,7 @@ function LeveragePanel({
           direction,
           marginUi,
           leverage: levUsed,
-          slippagePercent: 8,
+          slippagePercent: 15,
         });
         sigs = opened.sigs;
         debtRaw = opened.debtRaw;
@@ -1610,7 +1612,7 @@ function LeveragePanel({
           direction,
           marginUi,
           leverage: levUsed,
-          slippagePercent: 8,
+          slippagePercent: 15,
         });
         sigs = opened.sigs;
         collateralRaw = opened.collateralRaw;
@@ -1748,7 +1750,6 @@ function LeveragePanel({
       const sliceColl = stored?.collateralRaw;
       const sliceDebt = stored?.debtRaw;
       const useDuskClose =
-        !isLoan &&
         (stored?.protocol === "dusk" ||
           omnipairPoolSnapshot.protocol === "dusk") &&
         !!stored?.positionId;
@@ -1759,18 +1760,33 @@ function LeveragePanel({
         receivedUi?: number;
       };
       if (useDuskClose && stored?.positionId) {
-        const closed = await sendDuskCloseLeverageTx({
-          connection,
-          wallet,
-          snapshot: omnipairPoolSnapshot,
-          direction: closing.direction,
-          positionId: new PublicKey(stored.positionId),
-          slippagePercent: 8,
-        });
-        result = {
-          sigs: [closed.signature],
-          receivedSymbol: closing.direction === "short" ? "TOKEN" : "SOL",
-        };
+        if (isLoan) {
+          const closed = await sendDuskCloseBorrowTx({
+            connection,
+            wallet,
+            snapshot: omnipairPoolSnapshot,
+            positionId: new PublicKey(stored.positionId),
+            debtSolUi: stored.borrowSolUi ?? closing.marginUi * spot,
+          });
+          result = {
+            sigs: [closed.signature],
+            receivedSymbol: "TOKEN",
+            receivedUi: closing.marginUi,
+          };
+        } else {
+          const closed = await sendDuskCloseLeverageTx({
+            connection,
+            wallet,
+            snapshot: omnipairPoolSnapshot,
+            direction: closing.direction,
+            positionId: new PublicKey(stored.positionId),
+            slippagePercent: 8,
+          });
+          result = {
+            sigs: [closed.signature],
+            receivedSymbol: closing.direction === "short" ? "TOKEN" : "SOL",
+          };
+        }
       } else {
         result = await sendOmnipairClosePositionTx({
           connection,
@@ -1870,10 +1886,15 @@ function LeveragePanel({
         receivedSymbol === "SOL"
           ? BigInt(Math.max(0, Math.floor(sizeTok * 10 ** dec))).toString()
           : BigInt(Math.max(0, Math.floor(receivedUi * 10 ** dec))).toString();
+      const closeSide = isLoan
+        ? "close_borrow"
+        : closing.direction === "long"
+          ? "close_long"
+          : "close_short";
       void persistLaunchpadTrade({
         mint: token.mint,
         signature: primarySig,
-        side: closing.direction === "long" ? "close_long" : "close_short",
+        side: closeSide,
         sol_amount_raw: solRaw,
         token_amount_raw: tokRaw,
         timestamp: new Date().toISOString(),
@@ -1882,7 +1903,9 @@ function LeveragePanel({
         source: "omnipair",
       });
       toast.success(
-        `Closed ${closing.direction === "long" ? "long" : "short"} · +${
+        `Closed ${
+          isLoan ? "borrow" : closing.direction === "long" ? "long" : "short"
+        } · +${
           receivedSymbol === "SOL"
             ? receivedUi.toFixed(4)
             : formatNumberCompact(receivedUi)
@@ -1892,9 +1915,10 @@ function LeveragePanel({
         new CustomEvent("higher:trade-complete", {
           detail: {
             mint: token.mint,
-            source: "omnipair-leverage-close",
-            side:
-              closing.direction === "long" ? "close_long" : "close_short",
+            source: isLoan
+              ? "omnipair-borrow-close"
+              : "omnipair-leverage-close",
+            side: closeSide,
             signature: primarySig,
             signatures: result.sigs,
           },
@@ -2412,28 +2436,45 @@ function BorrowPanel({
         signTransaction: walletAdapter.signTransaction!.bind(walletAdapter),
         signAllTransactions: walletAdapter.signAllTransactions!.bind(walletAdapter),
       } as AnchorWallet;
-      const {
-        collateralSig,
-        borrowSig,
-        addedCollateralRaw,
-        borrowedSolUi,
-      } = await sendOmnipairBorrowAgainstProjectTx({
-        connection,
-        wallet,
-        snapshot: omnipairPoolSnapshot,
-        collateralTokenUi: coll,
-        borrowSolUi: borrowSol,
-      });
+      const useDusk = omnipairPoolSnapshot.protocol === "dusk";
+      let borrowSig: string;
+      let addedCollateralRaw: bigint;
+      let borrowedSolUi: number;
+      let duskPositionId: string | undefined;
+      if (useDusk) {
+        const opened = await sendDuskBorrowTx({
+          connection,
+          wallet,
+          snapshot: omnipairPoolSnapshot,
+          collateralTokenUi: coll,
+          borrowSolUi: borrowSol,
+        });
+        borrowSig = opened.signature;
+        addedCollateralRaw = opened.addedCollateralRaw;
+        borrowedSolUi = opened.borrowedSolUi;
+        duskPositionId = opened.positionId;
+      } else {
+        const opened = await sendOmnipairBorrowAgainstProjectTx({
+          connection,
+          wallet,
+          snapshot: omnipairPoolSnapshot,
+          collateralTokenUi: coll,
+          borrowSolUi: borrowSol,
+        });
+        borrowSig = opened.borrowSig;
+        addedCollateralRaw = opened.addedCollateralRaw;
+        borrowedSolUi = opened.borrowedSolUi;
+      }
       const dec = omnipairPoolSnapshot.projectTokenDecimals ?? 6;
       const addedUi = Number(addedCollateralRaw) / 10 ** dec;
       toast.success(
         `Deposited ${formatNumberCompact(addedUi)} ${displayTicker}, borrowed ${borrowedSolUi.toFixed(4)} SOL`
       );
       console.info("[borrow]", {
-        collateralSig,
         borrowSig,
         ltvPct,
         borrowSol: borrowedSolUi,
+        protocol: useDusk ? "dusk" : "v1",
         addedCollateralRaw: addedCollateralRaw.toString(),
       });
       if (walletAdapter.publicKey) {
@@ -2450,6 +2491,8 @@ function BorrowPanel({
           borrowSolUi: borrowedSolUi,
           collateralRaw: addedCollateralRaw.toString(),
           debtRaw: BigInt(Math.floor(borrowedSolUi * 1e9)).toString(),
+          positionId: duskPositionId,
+          protocol: useDusk ? "dusk" : "v1",
         });
         window.dispatchEvent(new Event("tales:positions-updated"));
         void persistLaunchpadTrade({

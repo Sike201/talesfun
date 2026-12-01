@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
-import type { Transaction } from "@solana/web3.js";
+import { PublicKey, type Transaction } from "@solana/web3.js";
 import { NATIVE_MINT } from "@solana/spl-token";
 import { ChevronDown } from "lucide-react";
 import toast from "react-hot-toast";
@@ -29,6 +29,10 @@ import {
   sendOmnipairClosePositionTx,
   type OmnipairUserPositionView,
 } from "@/lib/omnipairLending";
+import {
+  sendDuskCloseBorrowTx,
+  sendDuskCloseLeverageTx,
+} from "@/lib/duskMarket";
 import {
   executableTradePnlUsd,
   longMarginSolUi,
@@ -57,6 +61,9 @@ type Props = {
   connectedWallet?: string | null;
   omnipairPoolSnapshot?: OmnipairPoolSnapshot | null;
   onCountChange?: (count: number) => void;
+  /** From Activity close — open the Close modal for this local position id. */
+  pendingClosePositionId?: string | null;
+  onPendingCloseConsumed?: () => void;
 };
 
 const SOL_ICON = "/icons/sol.svg?v=3";
@@ -213,6 +220,8 @@ export default function TokenPositionsList({
   connectedWallet,
   omnipairPoolSnapshot = null,
   onCountChange,
+  pendingClosePositionId = null,
+  onPendingCloseConsumed,
 }: Props) {
   const { connection } = useConnection();
   const walletAdapter = useWallet();
@@ -227,6 +236,20 @@ export default function TokenPositionsList({
     null
   );
   const [closeSlippage, setCloseSlippage] = useState(8);
+
+  useEffect(() => {
+    if (!pendingClosePositionId) return;
+    const match =
+      local.find(p => p.id === pendingClosePositionId) ??
+      listOpenPositions(mint).find(p => p.id === pendingClosePositionId) ??
+      null;
+    if (match) {
+      setCloseTarget(match);
+      setTradesOpen(true);
+      setExpandedId(match.id);
+    }
+    onPendingCloseConsumed?.();
+  }, [pendingClosePositionId, local, mint, onPendingCloseConsumed]);
 
   const usd = solUsd ?? 140;
   const supply = totalSupply > 0 ? totalSupply : 1_000_000_000;
@@ -464,6 +487,37 @@ export default function TokenPositionsList({
       .slice(0, 50);
   }, [trades, connectedWallet]);
 
+  /** Match a history open row to a still-open local position for Close. */
+  const closableFromHistory = useCallback(
+    (t: Trade): OpenLeveragePosition | null => {
+      if (!connectedWallet) return null;
+      const wallet = connectedWallet.toLowerCase();
+      const open = [...displayTrades, ...displayLoans].filter(
+        p => p.wallet.toLowerCase() === wallet
+      );
+      if (open.length === 0) return null;
+      const bySig = t.txSignature
+        ? open.find(p => p.signature && p.signature === t.txSignature)
+        : undefined;
+      if (bySig) return bySig;
+      if (t.type === "long") {
+        return (
+          open.find(p => p.kind === "trade" && p.direction === "long") ?? null
+        );
+      }
+      if (t.type === "short") {
+        return (
+          open.find(p => p.kind === "trade" && p.direction === "short") ?? null
+        );
+      }
+      if (t.type === "borrow") {
+        return open.find(p => p.kind === "loan") ?? null;
+      }
+      return null;
+    },
+    [connectedWallet, displayTrades, displayLoans]
+  );
+
   const tradesSummary = useMemo(() => {
     let value = 0;
     let pnl = 0;
@@ -546,16 +600,57 @@ export default function TokenPositionsList({
       const targetDebtRaw =
         sharesLongLeg && p.debtRaw ? BigInt(p.debtRaw) : undefined;
 
-      const result = await sendOmnipairClosePositionTx({
-        connection,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        wallet: wallet as any,
-        snapshot: omnipairPoolSnapshot,
-        direction: p.kind === "loan" ? "borrow" : p.direction,
-        slippagePercent,
-        targetCollateralRaw,
-        targetDebtRaw,
-      });
+      const useDuskClose =
+        (p.protocol === "dusk" || omnipairPoolSnapshot.protocol === "dusk") &&
+        !!p.positionId;
+      let result: {
+        sigs: string[];
+        alreadyClosed?: boolean;
+        receivedSymbol?: "SOL" | "TOKEN";
+        receivedUi?: number;
+      };
+      if (useDuskClose && p.positionId) {
+        if (p.kind === "loan") {
+          const closed = await sendDuskCloseBorrowTx({
+            connection,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            wallet: wallet as any,
+            snapshot: omnipairPoolSnapshot,
+            positionId: new PublicKey(p.positionId),
+            debtSolUi: p.borrowSolUi ?? 0,
+          });
+          result = {
+            sigs: [closed.signature],
+            receivedSymbol: "TOKEN",
+            receivedUi: p.marginUi,
+          };
+        } else {
+          const closed = await sendDuskCloseLeverageTx({
+            connection,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            wallet: wallet as any,
+            snapshot: omnipairPoolSnapshot,
+            direction: p.direction,
+            positionId: new PublicKey(p.positionId),
+            slippagePercent,
+          });
+          result = {
+            sigs: [closed.signature],
+            receivedSymbol: p.direction === "short" ? "TOKEN" : "SOL",
+          };
+        }
+      } else {
+        result = await sendOmnipairClosePositionTx({
+          connection,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          wallet: wallet as any,
+          snapshot: omnipairPoolSnapshot,
+          direction: p.kind === "loan" ? "borrow" : p.direction,
+          slippagePercent,
+          targetCollateralRaw,
+          targetDebtRaw,
+        });
+      }
       if (result.alreadyClosed && result.sigs.length === 0) {
         // Stale local/UI row — nothing to sign on-chain.
         dismissOpenPosition(p.id);
@@ -1221,10 +1316,12 @@ export default function TokenPositionsList({
                   : t.type === "sell" || t.type === "short"
                     ? "text-red-400"
                     : "text-sky-300";
+              const closable = closableFromHistory(t);
+              const closeBusy = closable != null && busyId === closable.id;
               return (
                 <div
                   key={t.id || t.txSignature}
-                  className="grid grid-cols-[3.2rem_1fr_auto] items-center gap-2 rounded-lg px-1 py-2.5 text-[12px] hover:bg-white/[0.03] sm:grid-cols-[3.5rem_minmax(0,1fr)_5.5rem_5rem_4.5rem]"
+                  className="grid grid-cols-[3.2rem_1fr_auto] items-center gap-2 rounded-lg px-1 py-2.5 text-[12px] hover:bg-white/[0.03] sm:grid-cols-[3.5rem_minmax(0,1fr)_5.5rem_5rem_auto_4.5rem]"
                 >
                   <span className={cn("font-semibold", actionTone)}>
                     {historyLabel(t)}
@@ -1254,7 +1351,22 @@ export default function TokenPositionsList({
                         : `$${usdVal.toFixed(4)}`
                       : "—"}
                   </span>
-                  {t.txSignature ? (
+                  {closable ? (
+                    <button
+                      type="button"
+                      disabled={closeBusy || !omnipairPoolSnapshot}
+                      onClick={() => setCloseTarget(closable)}
+                      className="justify-self-end rounded-md bg-white px-2 py-1 text-[10px] font-semibold text-black hover:brightness-95 disabled:opacity-40"
+                    >
+                      {closeBusy
+                        ? "…"
+                        : closable.kind === "loan"
+                          ? "Close borrow"
+                          : closable.direction === "short"
+                            ? "Close short"
+                            : "Close long"}
+                    </button>
+                  ) : t.txSignature ? (
                     <a
                       href={`https://solscan.io/tx/${t.txSignature}?cluster=devnet`}
                       target="_blank"

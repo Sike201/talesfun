@@ -677,6 +677,58 @@ async function readAtaRaw(connection: Connection, ata: PublicKey): Promise<bigin
  * Absolute post-balance is wrong: it includes tokens the wallet already held,
  * and AddCollateral(that) makes Phantom debit the user's existing bag.
  */
+/** Slight under-post so AddCollateral never debits more than the ATA holds (fee dust). */
+function postCollateralHaircut(amount: bigint): bigint {
+  if (amount <= BigInt(0)) return amount;
+  const cut = amount / BigInt(5000); // 2 bps
+  const min = BigInt(1024);
+  const h = cut > min ? cut : min;
+  return amount > h ? amount - h : amount;
+}
+
+async function simulateAtaEndBalance(params: {
+  connection: Connection;
+  payer: PublicKey;
+  ixs: TransactionInstruction[];
+  ata: PublicKey;
+  extraSigners?: Keypair[];
+  blockhash?: string;
+  replaceRecentBlockhash?: boolean;
+}): Promise<bigint | null> {
+  const { connection, payer, ixs, ata, extraSigners = [] } = params;
+  try {
+    const blockhash =
+      params.blockhash ??
+      (await connection.getLatestBlockhash("confirmed")).blockhash;
+    const msg = new TransactionMessage({
+      payerKey: payer,
+      recentBlockhash: blockhash,
+      instructions: [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+        ...ixs,
+      ],
+    }).compileToV0Message();
+    const vtx = new VersionedTransaction(msg);
+    if (extraSigners.length) vtx.sign(extraSigners);
+    const sim = await connection.simulateTransaction(vtx, {
+      sigVerify: false,
+      replaceRecentBlockhash: params.replaceRecentBlockhash ?? !params.blockhash,
+      commitment: "confirmed",
+      accounts: { encoding: "base64", addresses: [ata.toBase58()] },
+    });
+    if (sim.value.err) return null;
+    const acct = sim.value.accounts?.[0];
+    if (!acct?.data) return null;
+    const b64 = Array.isArray(acct.data) ? acct.data[0] : acct.data;
+    if (typeof b64 !== "string") return null;
+    const buf = Buffer.from(b64, "base64");
+    if (buf.length < AccountLayout.span) return null;
+    return AccountLayout.decode(buf).amount;
+  } catch {
+    return null;
+  }
+}
+
 async function simulateAtaDelta(params: {
   connection: Connection;
   payer: PublicKey;
@@ -1005,10 +1057,11 @@ export async function sendOmnipairLeverageStepTx(params: {
           blockhash,
           replaceRecentBlockhash: false,
         });
-        const marginColl =
+        const marginCollRaw =
           marginBal != null && marginBal > BigInt(0)
             ? marginBal
             : marginSwap.minAmountOut;
+        const marginColl = postCollateralHaircut(marginCollRaw);
         console.info("[omnipair:leverage] long margin fill (ephemeral)", {
           expected: marginSwap.expectedAmountOut.toString(),
           sim: marginBal?.toString() ?? null,
@@ -1063,7 +1116,13 @@ export async function sendOmnipairLeverageStepTx(params: {
             return 10_000;
           }
         };
-        for (let loop = 0; loop < 5 && debtSol + 1e-6 < totalBorrowBudget; loop++) {
+        const maxBorrowLoops =
+          marginUi > 0.15 ? 1 : marginUi > 0.04 ? 2 : 4;
+        for (
+          let loop = 0;
+          loop < maxBorrowLoops && debtSol + 1e-6 < totalBorrowBudget;
+          loop++
+        ) {
           const power = Math.max(0, collMarkSol * cf - debtSol) * 0.9;
           let thisBorrow = Math.min(totalBorrowBudget - debtSol, power);
           let added = false;
@@ -1094,7 +1153,7 @@ export async function sendOmnipairLeverageStepTx(params: {
                 reserveProjectRaw: rProjCursor,
               },
             });
-            const borrowBal = await simulateAtaDelta({
+            const borrowEnd = await simulateAtaEndBalance({
               connection,
               payer: owner,
               ixs: [
@@ -1108,9 +1167,9 @@ export async function sendOmnipairLeverageStepTx(params: {
               replaceRecentBlockhash: false,
             });
             const borrowColl =
-              borrowBal != null && borrowBal > BigInt(0)
-                ? borrowBal
-                : borrowSwap.minAmountOut;
+              borrowEnd != null && borrowEnd > BigInt(0)
+                ? postCollateralHaircut(borrowEnd)
+                : postCollateralHaircut(borrowSwap.minAmountOut);
             if (borrowColl <= BigInt(0)) break;
             const addIxs = await buildAddCollateralIxs({
               connection,
@@ -1202,10 +1261,11 @@ export async function sendOmnipairLeverageStepTx(params: {
           });
         let sealed: TransactionInstruction[] | null = null;
         let sealedPreview: LeverageWalletPreview | null = null;
+        let sealedBlockhash = "";
+        let sealedLastValid = 0;
         for (let seal = 0; seal < 4 && !sealed; seal++) {
-          const { blockhash: bh } = await connection.getLatestBlockhash(
-            "confirmed"
-          );
+          const { blockhash: bh, lastValidBlockHeight: lvbh } =
+            await connection.getLatestBlockhash("confirmed");
           const marginNow = await simulateAtaDelta({
             connection,
             payer: owner,
@@ -1216,11 +1276,13 @@ export async function sendOmnipairLeverageStepTx(params: {
             replaceRecentBlockhash: false,
           });
           if (marginNow == null || marginNow <= BigInt(0)) continue;
-          const addMargin = await postExact(marginNow);
+          const addMargin = await postExact(
+            postCollateralHaircut(marginNow)
+          );
           let built = [...marginBody, ...addMargin];
-          let coll = marginNow;
+          let coll = postCollateralHaircut(marginNow);
           if (borrowBody.length) {
-            const borrowNow = await simulateAtaDelta({
+            const borrowEnd = await simulateAtaEndBalance({
               connection,
               payer: owner,
               ixs: [...built, ...borrowBody],
@@ -1229,20 +1291,36 @@ export async function sendOmnipairLeverageStepTx(params: {
               blockhash: bh,
               replaceRecentBlockhash: false,
             });
-            if (borrowNow == null || borrowNow <= BigInt(0)) continue;
-            built = [...built, ...borrowBody, ...(await postExact(borrowNow))];
-            coll += borrowNow;
+            if (borrowEnd == null || borrowEnd <= BigInt(0)) continue;
+            const borrowPost = postCollateralHaircut(borrowEnd);
+            built = [...built, ...borrowBody, ...(await postExact(borrowPost))];
+            coll += borrowPost;
           }
-          built = [
-            ...built,
-            createCloseAccountInstruction(
-              eph,
-              owner,
-              owner,
-              [],
-              projectTokProg
-            ),
-          ];
+          const sealedBytes = txBytes(built);
+          // Borrow leg fills the legacy tx cap — skip ephemeral close (saves an ix).
+          if (sealedBytes < 1100) {
+            const ephLeft = await simulateAtaEndBalance({
+              connection,
+              payer: owner,
+              ixs: built,
+              ata: eph,
+              extraSigners: [ephKp, ...marginSwap.signers, ...borrowSigners],
+              blockhash: bh,
+              replaceRecentBlockhash: false,
+            });
+            if (ephLeft == null || ephLeft <= BigInt(512)) {
+              built = [
+                ...built,
+                createCloseAccountInstruction(
+                  eph,
+                  owner,
+                  owner,
+                  [],
+                  projectTokProg
+                ),
+              ];
+            }
+          }
           const sealedTry = await previewLeverageWalletEffect({
             connection,
             owner,
@@ -1262,6 +1340,8 @@ export async function sendOmnipairLeverageStepTx(params: {
           }
           sealed = built;
           sealedPreview = sealedTry;
+          sealedBlockhash = bh;
+          sealedLastValid = lvbh;
           totalLongCollRaw = coll;
           ixs.length = 0;
           ixs.push(...built);
@@ -1308,6 +1388,9 @@ export async function sendOmnipairLeverageStepTx(params: {
           {
             extraSigners,
             computeUnits: 1_400_000,
+            blockhash: sealedBlockhash || undefined,
+            lastValidBlockHeight:
+              sealedLastValid > 0 ? sealedLastValid : undefined,
           }
         );
         return {
@@ -1406,6 +1489,21 @@ export async function sendOmnipairLeverageStepTx(params: {
 
       const { blockhash, lastValidBlockHeight } =
         await connection.getLatestBlockhash("confirmed");
+      const shortOwner2 = wallet.publicKey!;
+      const wsolEnd = await simulateAtaEndBalance({
+        connection,
+        payer: shortOwner2,
+        ixs: withoutComputeBudget(marginSwap.ixs),
+        ata: wsolAta,
+        extraSigners: marginSwap.signers,
+        blockhash,
+        replaceRecentBlockhash: false,
+      });
+      const marginSolPost = postCollateralHaircut(
+        wsolEnd != null && wsolEnd > BigInt(0)
+          ? wsolEnd
+          : marginSolRaw
+      );
       const ixs: TransactionInstruction[] = [
         ...withoutComputeBudget(marginSwap.ixs),
         ...(await buildAddCollateralIxs({
@@ -1413,7 +1511,7 @@ export async function sendOmnipairLeverageStepTx(params: {
           wallet,
           snapshot,
           collateralMint: NATIVE_MINT,
-          amountRaw: marginSolRaw,
+          amountRaw: marginSolPost,
           wsolAlreadyFunded: true,
         })),
       ];
@@ -1454,7 +1552,24 @@ export async function sendOmnipairLeverageStepTx(params: {
             reserveProjectRaw: rProjCursor,
           },
         });
-        const borrowColl = borrowSwap.minAmountOut;
+        const borrowWsolEnd = await simulateAtaEndBalance({
+          connection,
+          payer: shortOwner,
+          ixs: [
+            ...ixs,
+            ...borrowIxs,
+            ...withoutComputeBudget(borrowSwap.ixs),
+          ],
+          ata: wsolAta,
+          extraSigners: [...extraSigners, ...borrowSwap.signers],
+          blockhash,
+          replaceRecentBlockhash: false,
+        });
+        const borrowColl = postCollateralHaircut(
+          borrowWsolEnd != null && borrowWsolEnd > BigInt(0)
+            ? borrowWsolEnd
+            : borrowSwap.minAmountOut
+        );
         const trial = [
           ...ixs,
           ...borrowIxs,

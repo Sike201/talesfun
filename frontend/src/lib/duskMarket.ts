@@ -5,6 +5,7 @@
  * this module opens a Dusk market with the SDK, seeds it, then links the address.
  */
 import { AnchorProvider, BN } from "@coral-xyz/anchor";
+import { ComputeBudgetProgram } from "@solana/web3.js";
 import {
   NATIVE_MINT,
   TOKEN_PROGRAM_ID,
@@ -29,6 +30,7 @@ import {
   DUSK_PROGRAM_ID,
   createHookedLpMintInstructions,
   defaultMarketLaunchConfig,
+  deriveBorrowPositionAddress,
   deriveLeveragePositionAddress,
   deriveMarketAddress,
   deriveMarketReserveVaultAddress,
@@ -843,7 +845,7 @@ export async function sendDuskOpenLeverageTx(params: {
         );
   if (marginRaw <= BigInt(0)) throw new Error("Margin too small");
 
-  const multiplierBps = BigInt(Math.round(lev * 10_000));
+  const multiplierBps = BigInt(Math.max(10_001, Math.round(lev * 10_000)));
   const positionId = Keypair.generate().publicKey;
   const [leveragePosition] = deriveLeveragePositionAddress(
     snapshot.pair,
@@ -853,26 +855,42 @@ export async function sendDuskOpenLeverageTx(params: {
     new PublicKey(DUSK_PROGRAM_ID_STR)
   );
 
-  // Conservative floor: (margin × lev) × (1 − slip) against spot.
-  const notionalDebt =
-    direction === "long"
-      ? marginUi * lev
-      : marginUi * lev * Math.max(snapshot.spotPriceSol, 0);
-  const collUiApprox =
-    direction === "long"
-      ? snapshot.spotPriceSol > 0
-        ? notionalDebt / snapshot.spotPriceSol
-        : 0
-      : notionalDebt;
+  const borrowRaw =
+    (marginRaw * (multiplierBps - BigInt(10_000))) / BigInt(10_000);
+  const swapInRaw = marginRaw + borrowRaw;
+  const slipBps = BigInt(
+    Math.min(5000, Math.max(50, Math.round(slippagePercent * 100)))
+  );
+  let minCollateralOut = BigInt(0);
+  try {
+    const quote = await dusk.get.previewSwap({
+      market: snapshot.pair,
+      assetInMint: debtMint,
+      assetOutMint: collateralMint,
+      exactAssetIn: new BN(swapInRaw.toString()),
+    });
+    const netOut = bn(quote.netAmountOut);
+    minCollateralOut = (netOut * (BigInt(10000) - slipBps)) / BigInt(10000);
+  } catch {
   const slip = Math.min(0.5, Math.max(0.01, slippagePercent / 100));
-  const minCollateralOut =
-    collateralMint.equals(NATIVE_MINT)
+    const notionalDebt =
+      direction === "long"
+        ? marginUi * lev
+        : marginUi * lev * Math.max(snapshot.spotPriceSol, 0);
+    const collUiApprox =
+      direction === "long"
+        ? snapshot.spotPriceSol > 0
+          ? notionalDebt / snapshot.spotPriceSol
+          : 0
+        : notionalDebt;
+    minCollateralOut = collateralMint.equals(NATIVE_MINT)
       ? BigInt(Math.floor(collUiApprox * (1 - slip) * 1e9))
       : BigInt(
           Math.floor(
             collUiApprox * (1 - slip) * 10 ** snapshot.projectTokenDecimals
           )
         );
+  }
 
   const setup: TransactionInstruction[] = [];
   const debtTokProg = debtMint.equals(NATIVE_MINT)
@@ -932,6 +950,7 @@ export async function sendDuskOpenLeverageTx(params: {
   });
 
   const signature = await sendLegacy(connection, wallet, [
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
     ...setup,
     ...openTx.instructions,
   ]);
@@ -1023,6 +1042,250 @@ export async function sendDuskCloseLeverageTx(params: {
   const signature = await sendLegacy(connection, wallet, [
     ...setup,
     ...closeTx.instructions,
+  ]);
+  return { signature };
+}
+
+/**
+ * Dusk V2 public borrow — isolated from leverage.
+ * Posts project-token collateral, borrows quote (SOL) into the wallet.
+ * One Phantom signature: depositCollateral + borrow.
+ */
+export async function sendDuskBorrowTx(params: {
+  connection: Connection;
+  wallet: AnchorWallet;
+  snapshot: OmnipairPoolSnapshot;
+  collateralTokenUi: number;
+  borrowSolUi: number;
+}): Promise<{
+  signature: string;
+  positionId: string;
+  borrowPosition: string;
+  addedCollateralRaw: bigint;
+  borrowedSolUi: number;
+}> {
+  const { connection, wallet, snapshot, collateralTokenUi, borrowSolUi } =
+    params;
+  const owner = wallet.publicKey;
+  if (!(collateralTokenUi > 0)) throw new Error("Enter collateral amount");
+  if (!(borrowSolUi > 0)) throw new Error("Borrow amount too small");
+
+  const dusk = duskFor(connection, wallet);
+  const market = await dusk.get.market(snapshot.pair);
+  const baseMint = asPubkey(market.baseSide.assetMint);
+  const quoteMint = asPubkey(market.quoteSide.assetMint);
+  const projectMint = snapshot.projectMint;
+  const projectIsBase = baseMint.equals(projectMint);
+  const collateralMint = projectMint;
+  const debtMint = projectIsBase ? quoteMint : baseMint;
+  if (!debtMint.equals(NATIVE_MINT)) {
+    throw new Error("Borrow SOL only is supported (quote/base must be wSOL)");
+  }
+
+  const collRaw = BigInt(
+    Math.floor(collateralTokenUi * 10 ** snapshot.projectTokenDecimals)
+  );
+  const borrowRaw = BigInt(Math.floor(borrowSolUi * 1e9));
+  if (collRaw <= BigInt(0) || borrowRaw <= BigInt(0)) {
+    throw new Error("Amounts too small");
+  }
+
+  const positionId = Keypair.generate().publicKey;
+  const [borrowPosition] = deriveBorrowPositionAddress(
+    snapshot.pair,
+    owner,
+    positionId,
+    new PublicKey(DUSK_PROGRAM_ID_STR)
+  );
+
+  const setup: TransactionInstruction[] = [];
+  const ownerCollAta = getAssociatedTokenAddressSync(
+    collateralMint,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  const ownerDebtAta = getAssociatedTokenAddressSync(
+    debtMint,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  if (!(await connection.getAccountInfo(ownerDebtAta))) {
+    setup.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerDebtAta,
+        owner,
+        debtMint,
+        TOKEN_PROGRAM_ID
+      )
+    );
+  }
+
+  const depositIx = await dusk.write.depositCollateralInstruction({
+    market: snapshot.pair,
+    owner,
+    positionId,
+    borrowPosition,
+    assetMint: collateralMint,
+    ownerAssetAccount: ownerCollAta,
+    depositAmount: collRaw.toString(),
+  });
+  const borrowIx = await dusk.write.buildBorrowInstruction({
+    market: snapshot.pair,
+    owner,
+    positionId,
+    borrowPosition,
+    debtAssetMint: debtMint,
+    collateralAssetMint: collateralMint,
+    borrowAmount: borrowRaw.toString(),
+    minDebtAmountOut: "1",
+    ownerDebtAccount: ownerDebtAta,
+  });
+
+  const signature = await sendLegacy(connection, wallet, [
+    ...setup,
+    depositIx,
+    borrowIx,
+  ]);
+
+  return {
+    signature,
+    positionId: positionId.toBase58(),
+    borrowPosition: borrowPosition.toBase58(),
+    addedCollateralRaw: collRaw,
+    borrowedSolUi: Number(borrowRaw) / 1e9,
+  };
+}
+
+/**
+ * Close a Dusk borrow: repay SOL debt, then withdraw all collateral.
+ * One Phantom signature when wallet has enough wSOL/SOL for the repay.
+ */
+export async function sendDuskCloseBorrowTx(params: {
+  connection: Connection;
+  wallet: AnchorWallet;
+  snapshot: OmnipairPoolSnapshot;
+  positionId: PublicKey;
+  /** Indexed debt in SOL UI — used to size the repay wrap. */
+  debtSolUi: number;
+}): Promise<{ signature: string }> {
+  const { connection, wallet, snapshot, positionId, debtSolUi } = params;
+  const owner = wallet.publicKey;
+  const dusk = duskFor(connection, wallet);
+  const market = await dusk.get.market(snapshot.pair);
+  const baseMint = asPubkey(market.baseSide.assetMint);
+  const quoteMint = asPubkey(market.quoteSide.assetMint);
+  const projectMint = snapshot.projectMint;
+  const projectIsBase = baseMint.equals(projectMint);
+  const collateralMint = projectMint;
+  const debtMint = projectIsBase ? quoteMint : baseMint;
+
+  const [borrowPosition] = deriveBorrowPositionAddress(
+    snapshot.pair,
+    owner,
+    positionId,
+    new PublicKey(DUSK_PROGRAM_ID_STR)
+  );
+
+  const ownerDebtAta = getAssociatedTokenAddressSync(
+    debtMint,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  const ownerCollAta = getAssociatedTokenAddressSync(
+    collateralMint,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  const ownerBaseAta = getAssociatedTokenAddressSync(
+    baseMint,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  const ownerQuoteAta = getAssociatedTokenAddressSync(
+    quoteMint,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+
+  const setup: TransactionInstruction[] = [];
+  for (const [mint, ata] of [
+    [debtMint, ownerDebtAta],
+    [collateralMint, ownerCollAta],
+    [baseMint, ownerBaseAta],
+    [quoteMint, ownerQuoteAta],
+  ] as const) {
+    if (!(await connection.getAccountInfo(ata))) {
+      setup.push(
+        createAssociatedTokenAccountIdempotentInstruction(
+          owner,
+          ata,
+          owner,
+          mint,
+          TOKEN_PROGRAM_ID
+        )
+      );
+    }
+  }
+
+  // Pad repay slightly for interest accrual between quote and land.
+  const repayUi = Math.max(debtSolUi * 1.002, debtSolUi + 0.00001);
+  const repayRaw = BigInt(Math.floor(repayUi * 1e9));
+  if (debtMint.equals(NATIVE_MINT) && repayRaw > BigInt(0)) {
+    let existing = BigInt(0);
+    try {
+      existing = BigInt(
+        (await connection.getTokenAccountBalance(ownerDebtAta)).value.amount
+      );
+    } catch {
+      existing = BigInt(0);
+    }
+    const need = repayRaw > existing ? repayRaw - existing : BigInt(0);
+    if (need > BigInt(0)) {
+      setup.push(
+        SystemProgram.transfer({
+          fromPubkey: owner,
+          toPubkey: ownerDebtAta,
+          lamports: Number(need),
+        })
+      );
+      setup.push(createSyncNativeInstruction(ownerDebtAta));
+    }
+  }
+
+  const repayIx = await dusk.write.repayInstruction({
+    market: snapshot.pair,
+    owner,
+    positionId,
+    borrowPosition,
+    debtAssetMint: debtMint,
+    collateralAssetMint: collateralMint,
+    ownerDebtAccount: ownerDebtAta,
+    repayAmount: repayRaw.toString(),
+  });
+  const withdrawIx = await dusk.write.withdrawAllCollateralInstruction({
+    market: snapshot.pair,
+    owner,
+    positionId,
+    borrowPosition,
+    baseMint,
+    quoteMint,
+    ownerBaseAccount: ownerBaseAta,
+    ownerQuoteAccount: ownerQuoteAta,
+    minBaseOut: "0",
+    minQuoteOut: "0",
+  });
+
+  const signature = await sendLegacy(connection, wallet, [
+    ...setup,
+    repayIx,
+    withdrawIx,
   ]);
   return { signature };
 }

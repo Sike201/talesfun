@@ -1,14 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useWallet } from "@solana/wallet-adapter-react";
 import type { Token, Trade } from "@/types";
 import { cn, formatNumber } from "@/lib/utils";
 import TokenGraduatedActivity from "@/components/token/TokenGraduatedActivity";
 import TokenHoldersList from "@/components/token/TokenHoldersList";
-import TokenPositionsList from "@/components/token/TokenPositionsList";
 import { useMintHolders } from "@/hooks/useMintHolders";
-import { listOpenPositions } from "@/lib/openPositions";
+import {
+  listOpenPositions,
+  type OpenLeveragePosition,
+} from "@/lib/openPositions";
 import type { OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 
 export type GraduatedFeedSection = "activity" | "holders" | "positions";
@@ -35,6 +37,7 @@ export default function TokenGraduatedFeed({
   holderLoading,
   tradesLoading = false,
   omnipairPoolSnapshot = null,
+  poolReady = false,
   initialSection = "activity",
   hidePositions = false,
 }: Props) {
@@ -46,29 +49,43 @@ export default function TokenGraduatedFeed({
     }
     return "activity";
   });
-  const [myPositionCount, setMyPositionCount] = useState(0);
+  const [myPositions, setMyPositions] = useState<OpenLeveragePosition[]>([]);
   const walletKey = publicKey?.toBase58() ?? null;
 
   useEffect(() => {
     if (!walletKey) {
-      setMyPositionCount(0);
+      setMyPositions([]);
       return;
     }
     const syncLocal = () => {
-      const n = listOpenPositions(token.mint).filter(
-        p => p.wallet.toLowerCase() === walletKey.toLowerCase()
-      ).length;
-      setMyPositionCount(n);
+      setMyPositions(
+        listOpenPositions(token.mint).filter(
+          p => p.wallet.toLowerCase() === walletKey.toLowerCase()
+        )
+      );
     };
     syncLocal();
     const onChange = () => syncLocal();
     window.addEventListener("higher:positions-changed", onChange);
+    window.addEventListener("tales:positions-updated", onChange);
     window.addEventListener("storage", onChange);
     return () => {
       window.removeEventListener("higher:positions-changed", onChange);
+      window.removeEventListener("tales:positions-updated", onChange);
       window.removeEventListener("storage", onChange);
     };
   }, [walletKey, token.mint]);
+
+  const requestClose = useMemo(
+    () => (position: OpenLeveragePosition) => {
+      window.dispatchEvent(
+        new CustomEvent("higher:request-close-position", {
+          detail: { mint: token.mint, positionId: position.id, position },
+        })
+      );
+    },
+    [token.mint]
+  );
 
   // Always fetch the list so count matches the Holders table (excludes pool vault).
   const { holders, loading: holdersListLoading, count: listCount } = useMintHolders(
@@ -135,6 +152,11 @@ export default function TokenGraduatedFeed({
             solUsd={solUsd}
             spotSol={spotSol}
             loading={tradesLoading}
+            connectedWallet={walletKey}
+            openPositions={myPositions}
+            onClosePosition={
+              poolReady && omnipairPoolSnapshot ? requestClose : undefined
+            }
           />
         ) : (
           <TokenHoldersList

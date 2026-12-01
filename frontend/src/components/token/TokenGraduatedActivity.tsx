@@ -9,6 +9,7 @@ import {
   tradeValueSol,
   tradeValueUsd,
 } from "@/lib/tradeActivityValue";
+import type { OpenLeveragePosition } from "@/lib/openPositions";
 
 function tradeTimeMs(d: Date | string | number): number {
   const n = d instanceof Date ? d.getTime() : new Date(d).getTime();
@@ -116,7 +117,42 @@ type Props = {
   /** Live mid (SOL per token) for value fallback when sol_amount is missing. */
   spotSol?: number | null;
   loading?: boolean;
+  /** Connected wallet — enables Close on matching open long/short/borrow rows. */
+  connectedWallet?: string | null;
+  /** Still-open leverage / borrow positions for this mint + wallet. */
+  openPositions?: OpenLeveragePosition[];
+  /** Opens the close flow for an open position (Positions rail / modal). */
+  onClosePosition?: (position: OpenLeveragePosition) => void;
+  closingId?: string | null;
 };
+
+function matchOpenPosition(
+  trade: Trade,
+  open: OpenLeveragePosition[]
+): OpenLeveragePosition | null {
+  if (open.length === 0) return null;
+  if (trade.txSignature) {
+    const bySig = open.find(
+      p => p.signature && p.signature === trade.txSignature
+    );
+    if (bySig) return bySig;
+  }
+  if (trade.type === "long") {
+    return open.find(p => p.kind === "trade" && p.direction === "long") ?? null;
+  }
+  if (trade.type === "short") {
+    return open.find(p => p.kind === "trade" && p.direction === "short") ?? null;
+  }
+  if (trade.type === "borrow") {
+    return open.find(p => p.kind === "loan") ?? null;
+  }
+  return null;
+}
+
+function closeLabel(p: OpenLeveragePosition): string {
+  if (p.kind === "loan") return "Close borrow";
+  return p.direction === "short" ? "Close short" : "Close long";
+}
 
 export default function TokenGraduatedActivity({
   ticker,
@@ -124,6 +160,10 @@ export default function TokenGraduatedActivity({
   solUsd,
   spotSol = null,
   loading = false,
+  connectedWallet = null,
+  openPositions = [],
+  onClosePosition,
+  closingId = null,
 }: Props) {
   const sorted = useMemo(
     () =>
@@ -133,8 +173,53 @@ export default function TokenGraduatedActivity({
     [trades]
   );
 
+  const myOpen = useMemo(() => {
+    if (!connectedWallet) return [];
+    const w = connectedWallet.toLowerCase();
+    return openPositions.filter(p => p.wallet.toLowerCase() === w);
+  }, [openPositions, connectedWallet]);
+
   return (
     <div className="token-activity-table-wrap">
+      {myOpen.length > 0 && onClosePosition ? (
+        <div className="mb-3 space-y-1.5 rounded-xl border border-white/[0.06] bg-white/[0.025] px-2.5 py-2">
+          <p className="px-0.5 text-[11px] font-medium text-white/45">
+            Your open positions
+          </p>
+          {myOpen.map(p => (
+            <div
+              key={p.id}
+              className="flex items-center justify-between gap-2 rounded-lg px-1 py-1.5"
+            >
+              <span
+                className={cn(
+                  "text-[12px] font-semibold",
+                  p.kind === "loan"
+                    ? "text-sky-300"
+                    : p.direction === "long"
+                      ? "text-emerald-400"
+                      : "text-red-400"
+                )}
+              >
+                {p.kind === "loan"
+                  ? `Borrow ${(p.borrowSolUi ?? 0).toFixed(3)} SOL`
+                  : `${p.leverage > 0 ? `${p.leverage.toFixed(1)}× ` : ""}${
+                      p.direction === "long" ? "Long" : "Short"
+                    } ${ticker}`}
+              </span>
+              <button
+                type="button"
+                disabled={closingId === p.id}
+                onClick={() => onClosePosition(p)}
+                className="shrink-0 rounded-md bg-white px-2.5 py-1 text-[10px] font-semibold text-black hover:brightness-95 disabled:opacity-40"
+              >
+                {closingId === p.id ? "Closing…" : closeLabel(p)}
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
       <div className="token-activity-cols hidden sm:grid">
         <span>Time</span>
         <span>Action</span>
@@ -148,6 +233,13 @@ export default function TokenGraduatedActivity({
           sorted.map(trade => {
             const valueUsd = tradeValueUsd(trade, solUsd, spotSol);
             const valueSol = tradeValueSol(trade, spotSol);
+            const mine =
+              connectedWallet &&
+              trade.trader?.toLowerCase() === connectedWallet.toLowerCase();
+            const closable =
+              mine && onClosePosition
+                ? matchOpenPosition(trade, myOpen)
+                : null;
             return (
               <div key={trade.id} className="token-activity-row sm:grid">
                 <span className="tabular-nums text-white/45">
@@ -189,6 +281,18 @@ export default function TokenGraduatedActivity({
                   )}
                 </span>
                 <span className="flex items-center justify-end gap-2">
+                  {closable ? (
+                    <button
+                      type="button"
+                      disabled={closingId === closable.id}
+                      onClick={() => onClosePosition?.(closable)}
+                      className="shrink-0 rounded-md bg-white px-2 py-0.5 text-[10px] font-semibold text-black hover:brightness-95 disabled:opacity-40"
+                    >
+                      {closingId === closable.id
+                        ? "…"
+                        : closeLabel(closable)}
+                    </button>
+                  ) : null}
                   <span
                     className="truncate font-mono text-[11px] text-white/40"
                     title={trade.trader}

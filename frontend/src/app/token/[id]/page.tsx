@@ -255,6 +255,27 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     feedSectionParam === "positions" ? "positions" : "trade"
   );
   const [openPositionsCount, setOpenPositionsCount] = useState(0);
+  /** Activity → Positions close handoff (position id from higher:request-close-position). */
+  const [pendingClosePositionId, setPendingClosePositionId] = useState<
+    string | null
+  >(null);
+
+  useEffect(() => {
+    const onRequestClose = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ mint?: string; positionId?: string }>)
+        .detail;
+      if (!detail?.positionId) return;
+      if (detail.mint && token?.mint && detail.mint !== token.mint) return;
+      setPendingClosePositionId(detail.positionId);
+      setRailView("positions");
+    };
+    window.addEventListener("higher:request-close-position", onRequestClose);
+    return () =>
+      window.removeEventListener(
+        "higher:request-close-position",
+        onRequestClose
+      );
+  }, [token?.mint]);
   const tradingInitialMode =
     leverageParam === "long" || leverageParam === "short" ? ("leverage" as const) : undefined;
   const tradingLeverageDir =
@@ -1169,6 +1190,8 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                     omnipairPoolLive ? omnipairSnapshot ?? null : null
                   }
                   onCountChange={setOpenPositionsCount}
+                  pendingClosePositionId={pendingClosePositionId}
+                  onPendingCloseConsumed={() => setPendingClosePositionId(null)}
                 />
               </div>
             )}
