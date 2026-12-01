@@ -133,61 +133,63 @@ async function main() {
     `UI max ${uiMax} exceeds one-tx fillable ${oneTxMax}`
   );
 
+  const cases: { margin: number; lev: number; label: string }[] = [
+    { margin: MARGIN_UI, lev: 1.5, label: "1.5x" },
+    { margin: MARGIN_UI, lev: Math.min(2.4, uiMax), label: "2.4x-or-max" },
+    {
+      margin: MARGIN_UI,
+      lev: uiMax,
+      label: "ui-max",
+    },
+    {
+      margin: Math.min(0.34, (preSol / 1e9) * 0.7),
+      lev: 0,
+      label: "fat-max",
+    },
+  ];
+  for (const c of cases) {
+    const maxL = maxLeverageFromBorrowHeadroom({
+      direction: "long",
+      marginUi: c.margin,
+      snapshot,
+      protocol: snapshot.protocol ?? "v1",
+    });
+    const lev = c.lev > 0 ? Math.min(c.lev, maxL) : maxL;
+    console.log(
+      `dry-run long ${c.margin} SOL @ ${lev.toFixed(2)}x (${c.label})`
+    );
+    const dry = await sendOmnipairLeverageStepTx({
+      connection,
+      wallet,
+      snapshot,
+      direction: "long",
+      marginUi: c.margin,
+      leverage: lev,
+      dryRun: true,
+    });
+    assert.ok(dry.preview, `missing preview ${c.label}`);
+    assert.equal(
+      dry.preview.err,
+      null,
+      `${c.label}: ${dry.preview.err || ""}`
+    );
+    console.log(`phantom preview ${c.label}`, {
+      tokenDelta: dry.preview.tokenDelta.toString(),
+      solDelta: dry.preview.solDelta.toString(),
+      debt: dry.debtRaw?.toString(),
+      coll: dry.collateralRaw?.toString(),
+    });
+    assert.ok(
+      dry.preview.tokenDelta >= BigInt(-100_000) &&
+        dry.preview.tokenDelta <= BigInt(100_000),
+      `${c.label}: project ATA moved ${dry.preview.tokenDelta}`
+    );
+    assert.ok(
+      dry.preview.solDelta < BigInt(-1_000_000),
+      `${c.label}: expected SOL debit`
+    );
+  }
   const lev = Math.min(WANT_LEV, uiMax);
-  console.log(`dry-run long ${MARGIN_UI} SOL @ ${lev.toFixed(2)}x (UI max)`);
-  const dry = await sendOmnipairLeverageStepTx({
-    connection,
-    wallet,
-    snapshot,
-    direction: "long",
-    marginUi: MARGIN_UI,
-    leverage: lev,
-    dryRun: true,
-  });
-  assert.ok(dry.preview, "missing preview");
-  assert.equal(dry.preview.err, null, dry.preview.err || undefined);
-  console.log("phantom preview", {
-    tokenDelta: dry.preview.tokenDelta.toString(),
-    solDelta: dry.preview.solDelta.toString(),
-    debt: dry.debtRaw?.toString(),
-    coll: dry.collateralRaw?.toString(),
-  });
-  assert.ok(
-    dry.preview.tokenDelta >= BigInt(-100_000),
-    `would steal bag: tokenDelta=${dry.preview.tokenDelta}`
-  );
-  assert.ok(
-    dry.preview.solDelta < BigInt(-1_000_000),
-    `expected SOL debit, got ${dry.preview.solDelta}`
-  );
-
-  // Also dry-run the previously-broken max+max shape (0.34 @ UI max).
-  const fatMargin = Math.min(0.34, (preSol / 1e9) * 0.7);
-  const fatMax = maxLeverageFromBorrowHeadroom({
-    direction: "long",
-    marginUi: fatMargin,
-    snapshot,
-    protocol: snapshot.protocol ?? "v1",
-  });
-  console.log(`dry-run fat long ${fatMargin.toFixed(4)} SOL @ ${fatMax.toFixed(2)}x`);
-  const fat = await sendOmnipairLeverageStepTx({
-    connection,
-    wallet,
-    snapshot,
-    direction: "long",
-    marginUi: fatMargin,
-    leverage: fatMax,
-    dryRun: true,
-  });
-  assert.ok(fat.preview && !fat.preview.err, fat.preview?.err || "fat sim failed");
-  assert.ok(
-    fat.preview!.tokenDelta >= BigInt(-100_000),
-    `fat would steal bag: ${fat.preview!.tokenDelta}`
-  );
-  console.log("fat preview ok", {
-    tokenDelta: fat.preview!.tokenDelta.toString(),
-    solDelta: fat.preview!.solDelta.toString(),
-  });
 
   // Liquidation scan (no force unless positions are actually underwater).
   console.log("liquidation scan…");

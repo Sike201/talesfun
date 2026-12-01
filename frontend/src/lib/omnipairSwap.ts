@@ -560,6 +560,13 @@ export type SendOmnipairSwapTxParams = {
    * moved pool reserves), so leg-2 minAmountOut doesn't hit SlippageExceeded.
    */
   overrideReserves?: { reserveSolRaw: bigint; reserveProjectRaw: bigint };
+  /**
+   * Override the token-out account (e.g. ephemeral project account for leverage
+   * long so Phantom never touches the user's existing TESTRUN ATA).
+   */
+  userTokenOutAccount?: PublicKey;
+  /** When true, do not idempotent-create the user's project ATA. */
+  skipEnsureProjectAta?: boolean;
 };
 
 export type BuildOmnipairSwapIxsResult = {
@@ -595,6 +602,8 @@ export async function buildOmnipairSwapIxs(
     skipNativeWrap = false,
     keepWsolAta = false,
     overrideReserves,
+    userTokenOutAccount: userTokenOutOverride,
+    skipEnsureProjectAta = false,
   } = params;
   const owner = wallet.publicKey;
   if (!owner) throw new Error("Wallet not connected");
@@ -643,7 +652,9 @@ export async function buildOmnipairSwapIxs(
   const userWsolAccount = tempWsolKp ? tempWsolKp.publicKey : userWsolAta;
 
   const userTokenIn = side === "buy" ? userWsolAccount : userProjectAta;
-  const userTokenOut = side === "buy" ? userProjectAta : userWsolAccount;
+  const userTokenOut =
+    userTokenOutOverride ??
+    (side === "buy" ? userProjectAta : userWsolAccount);
 
   const program = getOmnipairProgram(connection, wallet);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -833,23 +844,30 @@ export async function buildOmnipairSwapIxs(
     );
   }
 
-  const projectAtaInfo = await connection.getAccountInfo(
-    userProjectAta,
-    "confirmed"
-  );
-  const projectAtaOk =
-    !!projectAtaInfo && projectAtaInfo.owner.equals(projectTokenProgram);
-  if (!projectAtaOk) {
-    ixs.push(
-      createAssociatedTokenAccountIdempotentInstruction(
-        owner,
-        userProjectAta,
-        owner,
-        projectMint,
-        projectTokenProgram,
-        ASSOCIATED_TOKEN_PROGRAM_ID
-      )
+  const needsProjectAta =
+    !skipEnsureProjectAta &&
+    (side === "sell" ||
+      !userTokenOutOverride ||
+      userTokenOut.equals(userProjectAta));
+  if (needsProjectAta) {
+    const projectAtaInfo = await connection.getAccountInfo(
+      userProjectAta,
+      "confirmed"
     );
+    const projectAtaOk =
+      !!projectAtaInfo && projectAtaInfo.owner.equals(projectTokenProgram);
+    if (!projectAtaOk) {
+      ixs.push(
+        createAssociatedTokenAccountIdempotentInstruction(
+          owner,
+          userProjectAta,
+          owner,
+          projectMint,
+          projectTokenProgram,
+          ASSOCIATED_TOKEN_PROGRAM_ID
+        )
+      );
+    }
   }
 
   // Wrap native SOL → WSOL only when this tx itself must fund the ATA.

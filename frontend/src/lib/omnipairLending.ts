@@ -17,13 +17,16 @@ import {
 } from "@solana/web3.js";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import {
+  ACCOUNT_SIZE,
   AccountLayout,
   ASSOCIATED_TOKEN_PROGRAM_ID,
   NATIVE_MINT,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
   createAssociatedTokenAccountIdempotentInstruction,
+  createBurnInstruction,
   createCloseAccountInstruction,
+  createInitializeAccount3Instruction,
   createSyncNativeInstruction,
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
@@ -87,7 +90,13 @@ async function sendTx(
   wallet: AnchorWallet,
   ixs: Parameters<Transaction["add"]>[0][],
   label: string,
-  opts?: { extraSigners?: Keypair[]; computeUnits?: number }
+  opts?: {
+    extraSigners?: Keypair[];
+    computeUnits?: number;
+    /** Reuse a blockhash that already passed simulation (exact-fill opens). */
+    blockhash?: string;
+    lastValidBlockHeight?: number;
+  }
 ): Promise<string> {
   const built = await buildSignedTx(connection, wallet, ixs, opts);
   const sig = await connection.sendRawTransaction(built.serialized, {
@@ -110,7 +119,12 @@ async function buildSignedTx(
   connection: Connection,
   wallet: AnchorWallet,
   ixs: Parameters<Transaction["add"]>[0][],
-  opts?: { extraSigners?: Keypair[]; computeUnits?: number }
+  opts?: {
+    extraSigners?: Keypair[];
+    computeUnits?: number;
+    blockhash?: string;
+    lastValidBlockHeight?: number;
+  }
 ): Promise<{
   serialized: Uint8Array;
   blockhash: string;
@@ -123,8 +137,13 @@ async function buildSignedTx(
     ...ixs
   );
   tx.feePayer = wallet.publicKey;
-  const { blockhash, lastValidBlockHeight } =
-    await connection.getLatestBlockhash("confirmed");
+  let blockhash = opts?.blockhash;
+  let lastValidBlockHeight = opts?.lastValidBlockHeight;
+  if (!blockhash || lastValidBlockHeight == null) {
+    const latest = await connection.getLatestBlockhash("confirmed");
+    blockhash = latest.blockhash;
+    lastValidBlockHeight = latest.lastValidBlockHeight;
+  }
   tx.recentBlockhash = blockhash;
   if (opts?.extraSigners?.length) {
     tx.partialSign(...opts.extraSigners);
@@ -212,6 +231,13 @@ async function buildAddCollateralIxs(params: {
    * native→WSOL wrap — post the existing WSOL ATA balance as collateral.
    */
   wsolAlreadyFunded?: boolean;
+  /**
+   * Source token account (defaults to the user's ATA). Pass an ephemeral
+   * account for leverage longs so Phantom never debits the bag ATA.
+   */
+  userCollateralTokenAccount?: PublicKey;
+  /** Skip platform SOL skim (keeps leverage open under the 1232-byte tx cap). */
+  skipPlatformFee?: boolean;
 }): Promise<TransactionInstruction[]> {
   const { connection, wallet, snapshot, collateralMint, amountRaw } = params;
   const owner = wallet.publicKey;
@@ -234,13 +260,18 @@ async function buildAddCollateralIxs(params: {
     false,
     tokenProgram
   );
+  const userCollateralTokenAccount =
+    params.userCollateralTokenAccount ?? userAta;
+  const usingEphemeral = !userCollateralTokenAccount.equals(userAta);
 
   const ixs: TransactionInstruction[] = [];
   if (collateralMint.equals(NATIVE_MINT)) {
-    const fee = buildPlatformFeeTransferIx({
-      from: owner,
-      solUi: Number(amountRaw) / 1e9,
-    });
+    const fee = params.skipPlatformFee
+      ? null
+      : buildPlatformFeeTransferIx({
+          from: owner,
+          solUi: Number(amountRaw) / 1e9,
+        });
     if (!params.wsolAlreadyFunded) {
       const bal = await connection.getBalance(owner, "confirmed");
       const feeLamports = fee?.feeLamports ?? BigInt(0);
@@ -259,51 +290,59 @@ async function buildAddCollateralIxs(params: {
         feeLamports: fee.feeLamports.toString(),
       });
     }
-    ixs.push(
-      createAssociatedTokenAccountIdempotentInstruction(
-        owner,
-        userAta,
-        owner,
-        NATIVE_MINT,
-        TOKEN_PROGRAM_ID,
-        ASSOCIATED_TOKEN_PROGRAM_ID
-      )
-    );
+    if (!usingEphemeral) {
+      ixs.push(
+        createAssociatedTokenAccountIdempotentInstruction(
+          owner,
+          userAta,
+          owner,
+          NATIVE_MINT,
+          TOKEN_PROGRAM_ID,
+          ASSOCIATED_TOKEN_PROGRAM_ID
+        )
+      );
+    }
     if (!params.wsolAlreadyFunded) {
       ixs.push(
         SystemProgram.transfer({
           fromPubkey: owner,
-          toPubkey: userAta,
+          toPubkey: userCollateralTokenAccount,
           lamports: Number(amountRaw),
         }),
-        createSyncNativeInstruction(userAta)
+        createSyncNativeInstruction(userCollateralTokenAccount)
       );
     }
   } else {
-    // Idempotent ATA create — required when bundling after a same-tx buy that
-    // first creates the project ATA (quote-margin long open).
-    ixs.push(
-      createAssociatedTokenAccountIdempotentInstruction(
-        owner,
-        userAta,
-        owner,
-        collateralMint,
-        tokenProgram,
-        ASSOCIATED_TOKEN_PROGRAM_ID
-      )
-    );
-    const tokenUi =
-      Number(amountRaw) / 10 ** snapshot.projectTokenDecimals;
-    const notionalSol =
-      snapshot.spotPriceSol > 0 ? tokenUi * snapshot.spotPriceSol : 0;
-    const fee = buildPlatformFeeTransferIx({ from: owner, solUi: notionalSol });
-    if (fee) {
-      ixs.push(fee.ix);
-      console.info("[platform-fee] add_collateral token skim (SOL)", {
-        bps: PLATFORM_FEE_BPS,
-        feeLamports: fee.feeLamports.toString(),
-        notionalSol,
+    // Idempotent ATA create — skip when posting from an ephemeral account.
+    if (!usingEphemeral) {
+      ixs.push(
+        createAssociatedTokenAccountIdempotentInstruction(
+          owner,
+          userAta,
+          owner,
+          collateralMint,
+          tokenProgram,
+          ASSOCIATED_TOKEN_PROGRAM_ID
+        )
+      );
+    }
+    if (!params.skipPlatformFee) {
+      const tokenUi =
+        Number(amountRaw) / 10 ** snapshot.projectTokenDecimals;
+      const notionalSol =
+        snapshot.spotPriceSol > 0 ? tokenUi * snapshot.spotPriceSol : 0;
+      const fee = buildPlatformFeeTransferIx({
+        from: owner,
+        solUi: notionalSol,
       });
+      if (fee) {
+        ixs.push(fee.ix);
+        console.info("[platform-fee] add_collateral token skim (SOL)", {
+          bps: PLATFORM_FEE_BPS,
+          feeLamports: fee.feeLamports.toString(),
+          notionalSol,
+        });
+      }
     }
   }
 
@@ -316,7 +355,7 @@ async function buildAddCollateralIxs(params: {
       futarchyAuthority,
       userPosition,
       collateralVault,
-      userCollateralTokenAccount: userAta,
+      userCollateralTokenAccount,
       collateralTokenMint: collateralMint,
       user: owner,
       tokenProgram: TOKEN_PROGRAM_ID,
@@ -328,6 +367,15 @@ async function buildAddCollateralIxs(params: {
     .instruction();
   ixs.push(ix);
   return ixs;
+}
+
+/** Drop nested ComputeBudget ixs when bundling swap legs into one open tx. */
+function withoutComputeBudget(
+  ixs: TransactionInstruction[]
+): TransactionInstruction[] {
+  return ixs.filter(
+    (ix) => !ix.programId.equals(ComputeBudgetProgram.programId)
+  );
 }
 
 /**
@@ -636,11 +684,17 @@ async function simulateAtaDelta(params: {
   ixs: TransactionInstruction[];
   ata: PublicKey;
   extraSigners?: Keypair[];
+  /** Pin blockhash so sizing matches the eventual send. */
+  blockhash?: string;
+  /** When false, keep the provided blockhash (exact-fill leverage opens). */
+  replaceRecentBlockhash?: boolean;
 }): Promise<bigint | null> {
   const { connection, payer, ixs, ata, extraSigners = [] } = params;
   try {
     const pre = await readAtaRaw(connection, ata);
-    const { blockhash } = await connection.getLatestBlockhash("confirmed");
+    const blockhash =
+      params.blockhash ??
+      (await connection.getLatestBlockhash("confirmed")).blockhash;
     const msg = new TransactionMessage({
       payerKey: payer,
       recentBlockhash: blockhash,
@@ -653,7 +707,7 @@ async function simulateAtaDelta(params: {
     if (extraSigners.length) vtx.sign(extraSigners);
     const sim = await connection.simulateTransaction(vtx, {
       sigVerify: false,
-      replaceRecentBlockhash: true,
+      replaceRecentBlockhash: params.replaceRecentBlockhash ?? !params.blockhash,
       commitment: "confirmed",
       accounts: {
         encoding: "base64",
@@ -719,12 +773,16 @@ export async function previewLeverageWalletEffect(params: {
   ixs: TransactionInstruction[];
   extraSigners?: Keypair[];
   tokenAta: PublicKey;
+  blockhash?: string;
+  replaceRecentBlockhash?: boolean;
 }): Promise<LeverageWalletPreview> {
   const { connection, owner, ixs, extraSigners = [], tokenAta } = params;
   const preSol = BigInt(await connection.getBalance(owner, "confirmed"));
   const preTok = await readAtaRaw(connection, tokenAta);
   try {
-    const { blockhash } = await connection.getLatestBlockhash("confirmed");
+    const blockhash =
+      params.blockhash ??
+      (await connection.getLatestBlockhash("confirmed")).blockhash;
     const msg = new TransactionMessage({
       payerKey: owner,
       recentBlockhash: blockhash,
@@ -737,7 +795,7 @@ export async function previewLeverageWalletEffect(params: {
     if (extraSigners.length) vtx.sign(extraSigners);
     const sim = await connection.simulateTransaction(vtx, {
       sigVerify: false,
-      replaceRecentBlockhash: true,
+      replaceRecentBlockhash: params.replaceRecentBlockhash ?? !params.blockhash,
       commitment: "confirmed",
       accounts: {
         encoding: "base64",
@@ -843,7 +901,7 @@ export async function sendOmnipairLeverageStepTx(params: {
     const msg = e instanceof Error ? e.message : String(e);
     return (
       isBorrowPowerErr(e) ||
-      /0x1781|6017|SlippageExceeded|Insufficient|custom program error|InstructionError/i.test(
+      /0x1781|6017|6023|0xb|NonNativeHasBalance|InsufficientBalanceForCollateral|SlippageExceeded|Insufficient|custom program error|InstructionError|Simulation failed/i.test(
         msg
       )
     );
@@ -851,9 +909,9 @@ export async function sendOmnipairLeverageStepTx(params: {
 
   if (direction === "long") {
     /**
-     * Single signature — Phantom must show −SOL only (like Dusk), not +TOKEN leftovers.
-     * Simulate each buy leg, then AddCollateral(exact fill) in the same tx so wallet
-     * token delta nets to ~0.
+     * Single signature — Phantom must show −SOL only (deposit asset).
+     * Buy + AddCollateral go through an ephemeral project-token account so the
+     * user's TESTRUN ATA is never in the tx (no Estimated Changes −TESTRUN).
      */
     const owner = wallet.publicKey;
     if (!owner) throw new Error("Wallet not connected");
@@ -867,10 +925,13 @@ export async function sendOmnipairLeverageStepTx(params: {
       false,
       projectTokProg
     );
+    const ephRent = await connection.getMinimumBalanceForRentExemption(
+      ACCOUNT_SIZE
+    );
 
     let lastErr: unknown;
     for (let attempt = 0; attempt < 6; attempt++) {
-      // V2 / recursive: total borrow ≤ margin × CF/(1−CF), clipped by cash.
+      // One Phantom tx = margin + at most one borrow loop (no bump signAll).
       const wantBorrow = lev <= 1.05 ? 0 : marginUi * (lev - 1);
       const cf = impactAwareBorrowCf({
         reserveSol,
@@ -882,9 +943,31 @@ export async function sendOmnipairLeverageStepTx(params: {
       const totalBorrowBudget =
         Math.min(wantBorrow, longHeadroomSol, recursiveBorrowCap) *
         Math.pow(0.55, attempt);
-      const longSlip = Math.max(slippagePercent, 8) + attempt * 4;
+      // Tighter slip → higher minOut → less ephemeral leftover (and smaller txs).
+      const longSlip = Math.max(slippagePercent, 3) + attempt * 3;
 
       try {
+        // One blockhash for size-sim → preview → send so AddCollateral matches fill.
+        const { blockhash, lastValidBlockHeight } =
+          await connection.getLatestBlockhash("confirmed");
+        const ephKp = Keypair.generate();
+        const eph = ephKp.publicKey;
+        const setupIxs: TransactionInstruction[] = [
+          SystemProgram.createAccount({
+            fromPubkey: owner,
+            newAccountPubkey: eph,
+            lamports: ephRent,
+            space: ACCOUNT_SIZE,
+            programId: projectTokProg,
+          }),
+          createInitializeAccount3Instruction(
+            eph,
+            snapshot.projectMint,
+            owner,
+            projectTokProg
+          ),
+        ];
+
         const marginSwap = await buildOmnipairSwapIxs({
           connection,
           wallet,
@@ -892,119 +975,166 @@ export async function sendOmnipairLeverageStepTx(params: {
           side: "buy",
           amountUi: marginUi,
           slippagePercent: longSlip,
+          userTokenOutAccount: eph,
+          skipEnsureProjectAta: true,
+          // Reuse WSOL ATA for the borrow leg (saves close+recreate ixs / bytes).
+          keepWsolAta: true,
         });
         if (marginSwap.minAmountOut <= BigInt(0)) {
           throw new Error("Margin swap floor is zero — try a larger deposit");
         }
 
-        const simMargin = await simulateAtaDelta({
-          connection,
-          payer: owner,
-          ixs: marginSwap.ixs,
-          ata: projectAta,
-          extraSigners: marginSwap.signers,
-        });
-        const marginColl = collateralRawFromSimOrQuote({
-          simulated: simMargin,
-          expected: marginSwap.expectedAmountOut,
-          minOut: marginSwap.minAmountOut,
-          attempt,
-        });
-        console.info("[omnipair:leverage] long margin fill", {
-          sim: simMargin?.toString() ?? null,
-          posting: marginColl.toString(),
-          minOut: marginSwap.minAmountOut.toString(),
-        });
-
+        // Order matters: margin buy → post collateral → THEN borrow.
+        // (Borrowing before AddCollateral is why >~1.5x Phantom-sim failed.)
         const ixs: TransactionInstruction[] = [
-          ...marginSwap.ixs,
+          ...setupIxs,
+          ...withoutComputeBudget(marginSwap.ixs),
+        ];
+        const extraSigners: Keypair[] = [ephKp, ...marginSwap.signers];
+
+        // Post slippage floors only — guaranteed ≤ on-chain swap fill.
+        // Optimistic sim fills caused 6023 when the send-time fill was slightly lower.
+        const marginColl = marginSwap.minAmountOut;
+        console.info("[omnipair:leverage] long margin fill (ephemeral)", {
+          expected: marginSwap.expectedAmountOut.toString(),
+          posting: marginColl.toString(),
+          eph: eph.toBase58(),
+        });
+        ixs.push(
           ...(await buildAddCollateralIxs({
             connection,
             wallet,
             snapshot,
             collateralMint: snapshot.projectMint,
             amountRaw: marginColl,
-          })),
-        ];
-        const extraSigners: Keypair[] = [...marginSwap.signers];
+            userCollateralTokenAccount: eph,
+            skipPlatformFee: true,
+          }))
+        );
+
         let totalLongCollRaw = marginColl;
         let totalLongDebtRaw = BigInt(0);
-
-        // Single signature: margin buy + one borrow loop.
         let rSolCursor =
           BigInt(snapshot.reserveSolRaw) + marginSwap.amountIn;
         let rProjCursor =
-          BigInt(snapshot.reserveProjectRaw) > marginColl
-            ? BigInt(snapshot.reserveProjectRaw) - marginColl
+          BigInt(snapshot.reserveProjectRaw) > marginSwap.expectedAmountOut
+            ? BigInt(snapshot.reserveProjectRaw) - marginSwap.expectedAmountOut
             : BigInt(1);
-        let collMarkSol = marginUi * 0.97;
-        let debtSol = 0;
-        let remainingBorrow = totalBorrowBudget;
-        {
-          const power =
-            Math.max(0, collMarkSol * cf - debtSol) * 0.92;
-          let thisBorrow = Math.min(remainingBorrow, power);
-          for (let shrink = 0; shrink < 3 && thisBorrow > 0.000_001; shrink++) {
-            const borrowRaw = BigInt(Math.floor(thisBorrow * 1e9));
-            if (borrowRaw <= BigInt(0)) break;
-            const borrowIxs = await buildBorrowIxs({
+        const collMarkSol = marginUi * 0.97;
+        const power = Math.max(0, collMarkSol * cf) * 0.92;
+        let thisBorrow = Math.min(totalBorrowBudget, power);
+        for (let shrink = 0; shrink < 4 && thisBorrow > 0.000_001; shrink++) {
+          const borrowRaw = BigInt(Math.floor(thisBorrow * 1e9));
+          if (borrowRaw <= BigInt(0)) break;
+          const borrowIxs = await buildBorrowIxs({
+            connection,
+            wallet,
+            snapshot,
+            borrowMint: NATIVE_MINT,
+            amountRaw: borrowRaw,
+            keepWsolAta: true,
+          });
+          const borrowSwap = await buildOmnipairSwapIxs({
+            connection,
+            wallet,
+            snapshot,
+            side: "buy",
+            amountUi: Number(borrowRaw) / 1e9,
+            slippagePercent: longSlip,
+            skipNativeWrap: true,
+            userTokenOutAccount: eph,
+            skipEnsureProjectAta: true,
+            overrideReserves: {
+              reserveSolRaw: rSolCursor,
+              reserveProjectRaw: rProjCursor,
+            },
+          });
+          const borrowColl = borrowSwap.minAmountOut;
+          const trial = [
+            ...ixs,
+            ...borrowIxs,
+            ...withoutComputeBudget(borrowSwap.ixs),
+            ...(await buildAddCollateralIxs({
               connection,
               wallet,
               snapshot,
-              borrowMint: NATIVE_MINT,
-              amountRaw: borrowRaw,
-              keepWsolAta: true,
-            });
-            const borrowSwap = await buildOmnipairSwapIxs({
-              connection,
-              wallet,
-              snapshot,
-              side: "buy",
-              amountUi: Number(borrowRaw) / 1e9,
-              slippagePercent: longSlip,
-              skipNativeWrap: true,
-              overrideReserves: {
-                reserveSolRaw: rSolCursor,
-                reserveProjectRaw: rProjCursor,
-              },
-            });
-            const simBorrow = await simulateAtaDelta({
-              connection,
-              payer: owner,
-              ixs: [...ixs, ...borrowIxs, ...borrowSwap.ixs],
-              ata: projectAta,
-              extraSigners: [...extraSigners, ...borrowSwap.signers],
-            });
-            if (simBorrow == null || simBorrow <= BigInt(0)) {
-              thisBorrow *= 0.55;
-              continue;
-            }
-            console.info("[omnipair:leverage] long open borrow", {
-              thisBorrow,
-              sim: simBorrow.toString(),
-            });
-            ixs.push(...borrowIxs, ...borrowSwap.ixs);
-            extraSigners.push(...borrowSwap.signers);
-            totalLongDebtRaw += borrowRaw;
-            debtSol += Number(borrowRaw) / 1e9;
-            remainingBorrow -= thisBorrow;
-            rSolCursor = rSolCursor + borrowRaw;
-            totalLongCollRaw += simBorrow;
-            rProjCursor =
-              rProjCursor > simBorrow ? rProjCursor - simBorrow : BigInt(1);
-            collMarkSol += thisBorrow * 0.97;
-            ixs.push(
-              ...(await buildAddCollateralIxs({
-                connection,
-                wallet,
-                snapshot,
-                collateralMint: snapshot.projectMint,
-                amountRaw: simBorrow,
-              }))
-            );
-            break;
+              collateralMint: snapshot.projectMint,
+              amountRaw: borrowColl,
+              userCollateralTokenAccount: eph,
+              skipPlatformFee: true,
+            })),
+          ];
+          const trialOk = await previewLeverageWalletEffect({
+            connection,
+            owner,
+            ixs: trial,
+            extraSigners: [...extraSigners, ...borrowSwap.signers],
+            tokenAta: projectAta,
+            blockhash,
+            replaceRecentBlockhash: false,
+          });
+          if (trialOk.err) {
+            thisBorrow *= 0.55;
+            continue;
           }
+          console.info("[omnipair:leverage] long open borrow (ephemeral)", {
+            thisBorrow,
+            posting: borrowColl.toString(),
+          });
+          ixs.push(
+            ...borrowIxs,
+            ...withoutComputeBudget(borrowSwap.ixs),
+            ...(await buildAddCollateralIxs({
+              connection,
+              wallet,
+              snapshot,
+              collateralMint: snapshot.projectMint,
+              amountRaw: borrowColl,
+              userCollateralTokenAccount: eph,
+              skipPlatformFee: true,
+            }))
+          );
+          extraSigners.push(...borrowSwap.signers);
+          totalLongDebtRaw += borrowRaw;
+          totalLongCollRaw += borrowColl;
+          break;
         }
+
+        // Burn slip leftover (expected − minOut) so eph closes — one ix, no 2nd addColl.
+        const rem = await simulateAtaDelta({
+          connection,
+          payer: owner,
+          ixs,
+          ata: eph,
+          extraSigners,
+          blockhash,
+          replaceRecentBlockhash: false,
+        });
+        const leftover = rem != null && rem > BigInt(0) ? rem : BigInt(0);
+        if (leftover > BigInt(0)) {
+          console.info("[omnipair:leverage] ephemeral burn leftover", {
+            leftover: leftover.toString(),
+          });
+          ixs.push(
+            createBurnInstruction(
+              eph,
+              snapshot.projectMint,
+              owner,
+              leftover,
+              [],
+              projectTokProg
+            )
+          );
+        }
+        ixs.push(
+          createCloseAccountInstruction(
+            eph,
+            owner,
+            owner,
+            [],
+            projectTokProg
+          )
+        );
 
         const preview = await previewLeverageWalletEffect({
           connection,
@@ -1012,16 +1142,20 @@ export async function sendOmnipairLeverageStepTx(params: {
           ixs,
           extraSigners,
           tokenAta: projectAta,
+          blockhash,
+          replaceRecentBlockhash: false,
         });
         if (preview.err) {
           throw new Error(`Simulation failed: ${preview.err}`);
         }
-        // Hard gate: never debit the user's existing project-token bag.
-        // (Phantom "Estimated Changes" −TESTRUN was over-posting / bump packs.)
+        // User's TESTRUN ATA must not move at all.
         const stealTol = BigInt(100_000);
-        if (preview.tokenDelta < -stealTol) {
+        if (
+          preview.tokenDelta < -stealTol ||
+          preview.tokenDelta > stealTol
+        ) {
           throw new Error(
-            `Refusing long open: would debit existing tokens (delta=${preview.tokenDelta})`
+            `Refusing long open: project ATA moved (delta=${preview.tokenDelta})`
           );
         }
         if (!(preview.solDelta < BigInt(-1_000_000))) {
@@ -1029,15 +1163,6 @@ export async function sendOmnipairLeverageStepTx(params: {
             `Refusing long open: expected SOL debit (delta=${preview.solDelta})`
           );
         }
-
-        // Single simulated signature only. Do NOT pack recursive increase txs into
-        // signAll — Phantom simulates them against pre-open state (red revert) and
-        // their AddCollateral estimates sweep the bag in Estimated Changes.
-        void remainingBorrow;
-        void rSolCursor;
-        void rProjCursor;
-        void collMarkSol;
-        void debtSol;
 
         if (params.dryRun) {
           return {
@@ -1055,7 +1180,12 @@ export async function sendOmnipairLeverageStepTx(params: {
           totalLongDebtRaw > BigInt(0)
             ? "leverage_long_open"
             : "leverage_long_open_1x",
-          { extraSigners, computeUnits: 1_400_000 }
+          {
+            extraSigners,
+            computeUnits: 1_400_000,
+            blockhash,
+            lastValidBlockHeight,
+          }
         );
         return {
           sigs: [sig],
@@ -1141,29 +1271,20 @@ export async function sendOmnipairLeverageStepTx(params: {
         throw new Error("Margin sell floor is zero — try a larger deposit");
       }
 
-      const simMarginSol = await simulateAtaDelta({
-        connection,
-        payer: shortOwner,
-        ixs: marginSwap.ixs,
-        ata: wsolAta,
-        extraSigners: marginSwap.signers,
-      });
-      const marginSolRaw = collateralRawFromSimOrQuote({
-        simulated: simMarginSol,
-        expected: marginSwap.expectedAmountOut,
-        minOut: marginSwap.minAmountOut,
-        attempt,
-      });
+      // Post WSOL collateral at slippage floor (guaranteed ≤ sell fill).
+      const marginSolRaw = marginSwap.minAmountOut;
       if (marginSolRaw <= BigInt(0)) {
         throw new Error("Margin sell produced no SOL");
       }
       console.info("[omnipair:leverage] short margin SOL fill", {
-        sim: simMarginSol?.toString() ?? null,
+        expected: marginSwap.expectedAmountOut.toString(),
         posting: marginSolRaw.toString(),
       });
 
+      const { blockhash, lastValidBlockHeight } =
+        await connection.getLatestBlockhash("confirmed");
       const ixs: TransactionInstruction[] = [
-        ...marginSwap.ixs,
+        ...withoutComputeBudget(marginSwap.ixs),
         ...(await buildAddCollateralIxs({
           connection,
           wallet,
@@ -1176,84 +1297,92 @@ export async function sendOmnipairLeverageStepTx(params: {
       const extraSigners: Keypair[] = [...marginSwap.signers];
       let totalShortDebtRaw = BigInt(0);
 
-      // First signature: margin sell + one borrow loop (tx size).
+      // Margin collateral first, then one borrow loop (same order as long).
       let rProjCursor =
         BigInt(snapshot.reserveProjectRaw) + marginSwap.amountIn;
       let rSolCursor =
-        BigInt(snapshot.reserveSolRaw) > marginSolRaw
-          ? BigInt(snapshot.reserveSolRaw) - marginSolRaw
+        BigInt(snapshot.reserveSolRaw) > marginSwap.expectedAmountOut
+          ? BigInt(snapshot.reserveSolRaw) - marginSwap.expectedAmountOut
           : BigInt(1);
-      let collMarkTok = marginUi * 0.97;
-      let debtTok = 0;
-      let remainingBorrow = totalBorrowBudget;
-      {
-        const power =
-          Math.max(0, collMarkTok * shortCf - debtTok) * 0.92;
-        let thisBorrow = Math.min(remainingBorrow, power);
-        for (let shrink = 0; shrink < 3 && thisBorrow > 1e-9; shrink++) {
-          const borrowRaw = BigInt(Math.floor(thisBorrow * 10 ** dec));
-          if (borrowRaw <= BigInt(0)) break;
-          const borrowIxs = await buildBorrowIxs({
+      const collMarkTok = marginUi * 0.97;
+      const power = Math.max(0, collMarkTok * shortCf) * 0.92;
+      let thisBorrow = Math.min(totalBorrowBudget, power);
+      for (let shrink = 0; shrink < 4 && thisBorrow > 1e-9; shrink++) {
+        const borrowRaw = BigInt(Math.floor(thisBorrow * 10 ** dec));
+        if (borrowRaw <= BigInt(0)) break;
+        const borrowIxs = await buildBorrowIxs({
+          connection,
+          wallet,
+          snapshot,
+          borrowMint: snapshot.projectMint,
+          amountRaw: borrowRaw,
+        });
+        const sellUi = (Number(borrowRaw) / 10 ** dec) * 0.98;
+        const borrowSwap = await buildOmnipairSwapIxs({
+          connection,
+          wallet,
+          snapshot,
+          side: "sell",
+          amountUi: sellUi,
+          slippagePercent: shortSlip,
+          keepWsolAta: true,
+          overrideReserves: {
+            reserveSolRaw: rSolCursor,
+            reserveProjectRaw: rProjCursor,
+          },
+        });
+        const borrowColl = borrowSwap.minAmountOut;
+        const trial = [
+          ...ixs,
+          ...borrowIxs,
+          ...withoutComputeBudget(borrowSwap.ixs),
+          ...(await buildAddCollateralIxs({
             connection,
             wallet,
             snapshot,
-            borrowMint: snapshot.projectMint,
-            amountRaw: borrowRaw,
-          });
-          const sellUi = (Number(borrowRaw) / 10 ** dec) * 0.98;
-          const borrowSwap = await buildOmnipairSwapIxs({
-            connection,
-            wallet,
-            snapshot,
-            side: "sell",
-            amountUi: sellUi,
-            slippagePercent: shortSlip,
-            keepWsolAta: true,
-            overrideReserves: {
-              reserveSolRaw: rSolCursor,
-              reserveProjectRaw: rProjCursor,
-            },
-          });
-          const simBorrowSol = await simulateAtaDelta({
-            connection,
-            payer: shortOwner,
-            ixs: [...ixs, ...borrowIxs, ...borrowSwap.ixs],
-            ata: wsolAta,
-            extraSigners: [...extraSigners, ...borrowSwap.signers],
-          });
-          if (simBorrowSol == null || simBorrowSol <= BigInt(0)) {
-            thisBorrow *= 0.55;
-            continue;
-          }
-          console.info("[omnipair:leverage] short open borrow", {
-            thisBorrow,
-            sim: simBorrowSol.toString(),
-          });
-          ixs.push(...borrowIxs, ...borrowSwap.ixs);
-          extraSigners.push(...borrowSwap.signers);
-          totalShortDebtRaw += borrowRaw;
-          debtTok += Number(borrowRaw) / 10 ** dec;
-          remainingBorrow -= thisBorrow;
-          rProjCursor = rProjCursor + borrowRaw;
-          collMarkTok += thisBorrow * 0.97;
-          rSolCursor =
-            rSolCursor > simBorrowSol
-              ? rSolCursor - simBorrowSol
-              : BigInt(1);
-          ixs.push(
-            ...(await buildAddCollateralIxs({
-              connection,
-              wallet,
-              snapshot,
-              collateralMint: NATIVE_MINT,
-              amountRaw: simBorrowSol,
-              wsolAlreadyFunded: true,
-            }))
-          );
-          break;
+            collateralMint: NATIVE_MINT,
+            amountRaw: borrowColl,
+            wsolAlreadyFunded: true,
+          })),
+        ];
+        const trialOk = await previewLeverageWalletEffect({
+          connection,
+          owner: shortOwner,
+          ixs: trial,
+          extraSigners: [...extraSigners, ...borrowSwap.signers],
+          tokenAta: getAssociatedTokenAddressSync(
+            snapshot.projectMint,
+            shortOwner,
+            false,
+            await mintTokenProgram(connection, snapshot.projectMint)
+          ),
+          blockhash,
+          replaceRecentBlockhash: false,
+        });
+        if (trialOk.err) {
+          thisBorrow *= 0.55;
+          continue;
         }
+        console.info("[omnipair:leverage] short open borrow", {
+          thisBorrow,
+          posting: borrowColl.toString(),
+        });
+        ixs.push(
+          ...borrowIxs,
+          ...withoutComputeBudget(borrowSwap.ixs),
+          ...(await buildAddCollateralIxs({
+            connection,
+            wallet,
+            snapshot,
+            collateralMint: NATIVE_MINT,
+            amountRaw: borrowColl,
+            wsolAlreadyFunded: true,
+          }))
+        );
+        extraSigners.push(...borrowSwap.signers);
+        totalShortDebtRaw += borrowRaw;
+        break;
       }
-
       const projectTokProg = await mintTokenProgram(
         connection,
         snapshot.projectMint
@@ -1270,6 +1399,8 @@ export async function sendOmnipairLeverageStepTx(params: {
         ixs,
         extraSigners,
         tokenAta: projectAta,
+        blockhash,
+        replaceRecentBlockhash: false,
       });
       if (preview.err) {
         throw new Error(`Simulation failed: ${preview.err}`);
@@ -1283,14 +1414,6 @@ export async function sendOmnipairLeverageStepTx(params: {
           `Refusing short open: token debit exceeds margin (delta=${preview.tokenDelta})`
         );
       }
-
-      // Single simulated signature only (same reason as long — no bump signAll).
-      void remainingBorrow;
-      void rSolCursor;
-      void rProjCursor;
-      void collMarkTok;
-      void debtTok;
-      void wsolAta;
 
       if (params.dryRun) {
         return {
@@ -1307,7 +1430,12 @@ export async function sendOmnipairLeverageStepTx(params: {
         totalShortDebtRaw > BigInt(0)
           ? "leverage_short_open"
           : "leverage_short_open_1x",
-        { extraSigners, computeUnits: 1_400_000 }
+        {
+          extraSigners,
+          computeUnits: 1_400_000,
+          blockhash,
+          lastValidBlockHeight,
+        }
       );
       return { sigs: [sig], preview, debtRaw: totalShortDebtRaw };
     } catch (e) {
