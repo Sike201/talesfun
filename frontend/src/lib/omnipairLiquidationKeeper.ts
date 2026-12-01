@@ -1,12 +1,19 @@
 /**
- * Tales Omnipair V1 Liquidation Keeper (dusk-keepers-style scanner + executor).
+ * Tales Liquidation Keeper (dusk-keepers-style scanner + executor).
  *
- * Note: `omnipair/dusk-keepers` targets Dusk V2 (`DuskWhsw...`), whereas current
- * Tales graduated pools run on Omnipair V1 (`GP5yjX24...` / `OMNIPAIR_PROGRAM_ID`).
- * This module implements the exact same permissionless scan -> health-check ->
- * liquidate workflow for Omnipair V1 pairs, usable from:
+ * Pricing / EMA (aligned with Omnipair docs + Dusk V2 defaults):
+ *   - Pair stores double-EMA books: `lastPrice{0,1}Ema.{symmetric,directional}`
+ *   - Pessimistic price = min(directional, symmetric) — used on-chain for
+ *     collateral valuation / liquidate eligibility (docs.omnipair.fi)
+ *   - Directional snaps down on dumps; rises with ~3s half-life
+ *   - Symmetric half-life defaults to **60_000 ms (1 min)** matching Dusk V2
+ *     (`defaultMarketLaunchConfig.emaHalfLifeMs` / `MIN_HALF_LIFE_MS`)
+ *
+ * On clusters without Dusk, Tales still calls Omnipair V1 `liquidate` on
+ * `OMNIPAIR_PROGRAM_ID`. New pools bootstrap with the V2 1-minute half-life.
+ * Usable from:
  *   - Vercel Cron / API route (`/api/keeper/liquidate`) — zero VPS required
- *   - Standalone CLI / Railway worker (`scripts/tales-liquidation-keeper.ts`)
+ *   - Standalone CLI (`scripts/tales-liquidation-keeper.ts`)
  */
 import { AnchorProvider, BN, Program } from "@coral-xyz/anchor";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
@@ -33,6 +40,10 @@ export type ScannedPositionHealth = {
 
 export type LiquidationPassResult = {
   pair: string;
+  /** On-chain pair EMA half-life (ms). V2 default / Tales bootstrap = 60_000. */
+  halfLifeMs: number;
+  /** True when directional EMA < symmetric (adverse dump already booked). */
+  directionalDumped: boolean;
   scannedPositions: number;
   activeDebtPositions: number;
   healthReports: ScannedPositionHealth[];
@@ -93,6 +104,19 @@ export async function scanAndLiquidatePair(params: {
   const dec = snapshot.projectTokenDecimals || 6;
   const scale = 10 ** dec;
   const spotSol = snapshot.spotPriceSol;
+  const halfLifeMs = Number(
+    (pairAcct.halfLife as { toString?: () => string })?.toString?.() ?? "0"
+  );
+  // Double-EMA books are on the Pair account (symmetric + directional). On-chain
+  // liquidate already applies pessimistic = min(dir, sym); we only need them for
+  // logging / attempt thresholds. Impact-aware V_impact below mirrors docs.
+  const ema0 = pairAcct.lastPrice0Ema as
+    | { symmetric?: BN; directional?: BN }
+    | undefined;
+  const dumped =
+    ema0?.directional != null &&
+    ema0?.symmetric != null &&
+    BigInt(ema0.directional.toString()) < BigInt(ema0.symmetric.toString());
 
   // Fetch all UserPosition accounts for this pair
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -151,15 +175,30 @@ export async function scanAndLiquidatePair(params: {
       liqLtv: number;
     }[] = [];
 
+    // Impact-aware collateral value (Omnipair docs):
+    // V_impact = CPCurve.calculate_amount_out(R_coll, R_debt, collateral).
+    // Prefer GAMM virtual reserves; fall back to vault balances.
+    const vrProj = BigInt(
+      snapshot.virtualReserveProjectRaw ?? snapshot.reserveProjectRaw
+    );
+    const vrSol = BigInt(
+      snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw
+    );
+    const cpOut = (x: bigint, y: bigint, dx: bigint): bigint => {
+      if (x <= BigInt(0) || y <= BigInt(0) || dx <= BigInt(0)) return BigInt(0);
+      return (dx * y) / (x + dx);
+    };
+
     if (debtSol > BigInt(0) && collProj > BigInt(0)) {
       const collUi = Number(collProj) / scale;
       const debtUi = Number(debtSol) / 1e9;
+      const vImpactSol = Number(cpOut(vrProj, vrSol, collProj)) / 1e9;
       legs.push({
         side: "long_or_borrow",
         collateralMint: snapshot.projectMint,
         collUi,
         debtUi,
-        collValueInDebt: collUi * spotSol,
+        collValueInDebt: vImpactSol > 0 ? vImpactSol : collUi * spotSol,
         liqLtv: liqCfProjBps > 0 ? liqCfProjBps / 10_000 : 0.75,
       });
     }
@@ -167,12 +206,18 @@ export async function scanAndLiquidatePair(params: {
     if (debtProj > BigInt(0) && collSol > BigInt(0)) {
       const collUi = Number(collSol) / 1e9;
       const debtUi = Number(debtProj) / scale;
+      const vImpactProj = Number(cpOut(vrSol, vrProj, collSol)) / scale;
       legs.push({
         side: "short",
         collateralMint: NATIVE_MINT,
         collUi,
         debtUi,
-        collValueInDebt: spotSol > 0 ? collUi / spotSol : 0,
+        collValueInDebt:
+          vImpactProj > 0
+            ? vImpactProj
+            : spotSol > 0
+              ? collUi / spotSol
+              : 0,
         liqLtv: liqCfSolBps > 0 ? liqCfSolBps / 10_000 : 0.75,
       });
     }
@@ -200,7 +245,12 @@ export async function scanAndLiquidatePair(params: {
         liquidatableBySpot,
       });
 
-      if (ltv < leg.liqLtv * attemptThresholdRatio) continue;
+      // When directional EMA has already snapped down, be more aggressive about
+      // attempting liquidate (symmetric may still be catching up at 1m half-life).
+      const threshold = dumped
+        ? attemptThresholdRatio * 0.85
+        : attemptThresholdRatio;
+      if (ltv < leg.liqLtv * threshold) continue;
       if (dryRun) {
         skipped.push({
           owner: owner.toBase58(),
@@ -246,6 +296,8 @@ export async function scanAndLiquidatePair(params: {
 
   return {
     pair: pairPk.toBase58(),
+    halfLifeMs,
+    directionalDumped: dumped,
     scannedPositions: pairPositions.length,
     activeDebtPositions,
     healthReports,

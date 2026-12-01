@@ -529,8 +529,14 @@ export async function graduateToDuskMarket(params: {
   const virtualSol = BigInt(state.virtualSolReserve.toString());
   const virtualToken = BigInt(state.virtualTokenReserve.toString());
   const priceNad = terminalPriceNad(virtualSol, virtualToken, TOKEN_DECIMALS);
-  // Base swap fee 30 bps (0.30%) on the graduated Omnipair / Dusk market.
-  const config = defaultMarketLaunchConfig({ swapFeeBps: OMNIPAIR_SWAP_FEE_BPS });
+  // Match Dusk V2 / dusk-sdk defaults: 30 bps swap fee + 1-minute EMA books
+  // (emaHalfLifeMs / directionalEmaHalfLifeMs / curveDepthEmaHalfLifeMs = 60_000).
+  const config = defaultMarketLaunchConfig({
+    swapFeeBps: OMNIPAIR_SWAP_FEE_BPS,
+    emaHalfLifeMs: 60_000,
+    directionalEmaHalfLifeMs: 60_000,
+    curveDepthEmaHalfLifeMs: 60_000,
+  });
   const paramsHash = await dusk.write.marketParamsHashFor({
     payer: owner,
     config,

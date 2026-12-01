@@ -1,16 +1,16 @@
 /**
  * PROVE LIVE OMNIPAIR V1 LIQUIDATION (and Activity persistence).
  *
- * Why prior $TALES attempts failed:
- *   Omnipair V1 pairs are initialized with halfLife = 3_600_000 ms (1 hour).
- *   `liquidate()` values collateral off the EMA, not spot — so a brief dump that
- *   makes spot HF << 1 still returns NotUndercollateralized (0x178d) for a long
- *   time. Prior tests also "poked" EMA with buys, which fought the dump.
+ * EMA / liquidation (Omnipair docs + Dusk V2):
+ *   - Double-EMA: symmetric (half-life) + directional (snaps down on dumps)
+ *   - Pessimistic price = min(dir, sym) gates on-chain liquidate
+ *   - V2 / dusk-sdk default half-life = 60_000 ms (1 minute) — NOT 1 hour
+ *   - Tales bootstrap now uses OMNIPAIR_EMA_HALF_LIFE_MS = 60_000
  *
  * This script:
- *   1. Creates a fresh Tales launchpad mint
+ *   1. Creates a fresh Tales launchpad mint (or resumes .e2e-tmp/liq-test-mint.json)
  *   2. Bonds to graduation (NEXT_PUBLIC_GRADUATION_SOL, default 5)
- *   3. Bootstraps Omnipair with halfLife = 60_000 ms (1 minute) so EMA can catch
+ *   3. Bootstraps Omnipair with the V2 1-minute EMA half-life
  *   4. Opens a near-max Borrow (token coll / SOL debt)
  *   5. Whale dumps hard (sell-only pokes; never buy-poke against the dump)
  *   6. Runs Tales Liquidation Keeper until on-chain liquidate succeeds
@@ -54,7 +54,10 @@ import {
   tokenStateToToken,
 } from "../src/lib/program";
 import { sendBondingSwapTx } from "../src/lib/bondingSwap";
-import { sendBootstrapOmnipairPoolTx } from "../src/lib/omnipairBootstrap";
+import {
+  OMNIPAIR_EMA_HALF_LIFE_MS,
+  sendBootstrapOmnipairPoolTx,
+} from "../src/lib/omnipairBootstrap";
 import { fetchOmnipairPoolSnapshot } from "../src/lib/omnipairPoolState";
 import { sendOmnipairSwapTx } from "../src/lib/omnipairSwap";
 import {
@@ -72,9 +75,9 @@ const RPC =
 const METADATA_PROGRAM_ID = new PublicKey(
   "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s"
 );
-/** 1-minute EMA half-life — fast enough to prove liquidate in a few minutes. */
+/** Match Dusk V2 / Tales bootstrap default (1-minute symmetric EMA). */
 const TEST_HALF_LIFE_MS = BigInt(
-  process.env.LIQ_TEST_HALF_LIFE_MS || "60000"
+  process.env.LIQ_TEST_HALF_LIFE_MS || OMNIPAIR_EMA_HALF_LIFE_MS.toString()
 );
 const IMAGE_URL =
   process.env.LIQ_TEST_IMAGE_URL ||
@@ -805,7 +808,7 @@ async function main() {
     remDebtSol: remDebtSol.toString(),
     remDebtTok: remDebtTok.toString(),
     at: new Date().toISOString(),
-    note: "Omnipair V1 liquidate executed by Tales keeper. Short halfLife used for test EMA catch-up; production $TALES uses 1h. Swaps persisted to Activity via upsertCanonicalTrade.",
+    note: "Omnipair liquidate executed by Tales keeper with V2-aligned 1-minute EMA half-life. Swaps persisted to Activity via upsertCanonicalTrade.",
   };
   fs.writeFileSync(OUT, JSON.stringify(proof, null, 2));
   console.log("\n✅ LIVE LIQUIDATION PROVEN");

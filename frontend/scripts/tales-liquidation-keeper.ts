@@ -73,7 +73,7 @@ async function runPass(connection: Connection, wallet: AnchorWallet) {
     dryRun,
   });
   console.log(
-    `[keeper] pair=${pair.slice(0, 8)}… scanned=${pass.scannedPositions} activeDebt=${pass.activeDebtPositions} liquidated=${pass.liquidated.length}`
+    `[keeper] pair=${pair.slice(0, 8)}… halfLifeMs=${pass.halfLifeMs} dumped=${pass.directionalDumped} scanned=${pass.scannedPositions} activeDebt=${pass.activeDebtPositions} liquidated=${pass.liquidated.length}`
   );
   for (const h of pass.healthReports) {
     console.log(

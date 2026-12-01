@@ -1,15 +1,9 @@
 /**
- * LIVE DEVNET LIQUIDATION TEST wrapper.
+ * LIVE DEVNET LIQUIDATION TEST wrapper → `scripts/prove-live-liquidation.ts`.
  *
- * Prefer `scripts/prove-live-liquidation.ts` — that script:
- *   - bootstraps a short-halfLife Omnipair pair (1 min) so EMA can catch in minutes
- *   - opens a Borrow, dumps with sell-only pressure, runs the Tales keeper
- *   - persists every swap via upsertCanonicalTrade so Activity shows the trades
+ * Bootstraps with Omnipair/Dusk V2 EMA half-life (60s), opens Borrow, dumps,
+ * runs the Tales keeper, and persists swaps to Activity.
  *
- * This file keeps a $TALES-oriented path for manual follow-ups; production $TALES
- * uses halfLife=1h so same-session liquidations usually won't fire on EMA.
- *
- *   npx tsx --env-file=.env.local scripts/prove-live-liquidation.ts
  *   npx tsx --env-file=.env.local scripts/test-live-liquidation.ts
  */
 import { spawnSync } from "node:child_process";

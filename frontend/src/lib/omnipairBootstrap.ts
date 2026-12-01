@@ -234,10 +234,24 @@ export type DefaultOmnipairPoolParams = {
   halfLife: bigint;
 };
 
+/**
+ * Omnipair / Dusk V2 default price-EMA half-life (1 minute).
+ *
+ * Source of truth:
+ * - `@omnipair/dusk-sdk` `defaultMarketLaunchConfig().emaHalfLifeMs = 60_000`
+ * - `omnipair/dusk` `MIN_HALF_LIFE_MS = 60_000` + launch scripts default `EMA_HALF_LIFE_MS=60000`
+ * - Docs: symmetric EMA half-life is configurable from 1 min … 12 hours;
+ *   directional EMA snaps down on dumps (V1 constant `directionalEmaHalfLifeMs = 3000`)
+ *
+ * Older Tales V1 bootstraps used 3_600_000 (1h), which made liquidations lag for hours.
+ * New pools match V2 so EMA/liquidation reacts on the order of minutes.
+ */
+export const OMNIPAIR_EMA_HALF_LIFE_MS = BigInt(60_000);
+
 const DEFAULT_POOL: DefaultOmnipairPoolParams = {
   // Base swap fee 30 bps (0.30%) — matches OMNIPAIR_SWAP_FEE_BPS / product default.
   swapFeeBps: 30,
-  halfLife: BigInt(3_600_000),
+  halfLife: OMNIPAIR_EMA_HALF_LIFE_MS,
 };
 
 /** Omnipair `initialize` account order (IDL); `remainingAccounts` for launchpad must match. */
