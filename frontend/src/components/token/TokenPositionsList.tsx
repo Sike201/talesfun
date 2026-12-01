@@ -513,11 +513,12 @@ export default function TokenPositionsList({
     }
     setBusyId(p.id);
     try {
-      // If both a Borrow loan and a Leverage Long are open on the same wallet, isolate
-      // the close to THIS position's exact collateralRaw & debtRaw slice!
+      // Isolate closes when Borrow + Long/Short share one Omnipair PDA.
       const sharesLongLeg =
         (p.kind === "loan" && displayTrades.some(t => t.direction === "long")) ||
         (p.kind === "trade" && p.direction === "long" && displayLoans.length > 0);
+      // Short close must never withdraw Borrow's token collateral — direction
+      // isolation in sendOmnipairClosePositionTx handles that; slice hints help longs.
       const targetCollateralRaw =
         sharesLongLeg && p.collateralRaw ? BigInt(p.collateralRaw) : undefined;
       const targetDebtRaw =

@@ -1,19 +1,24 @@
 /**
  * Impact-aware & utilization-aware max leverage / margin from Omnipair docs:
  * https://docs.omnipair.fi/use-cases/leveraging
- * https://docs.omnipair.fi/technical-breakdown/slippage-aware-collateral-factor
+ * https://beta.omnipair.fi/docs/concepts/isolated-leverage
+ * https://beta.omnipair.fi/docs/concepts/dynamic-collateral-factor
  *
  * Constraints:
  * - Max lev ≈ 1 / (1 − CF); CF scales with AMM depth AND shrinks with pool utilization
  *   (totalDebt / virtualReserve on the borrowed side).
  * - Omnipair V1 caps liquidation CF at 85% and borrow CF at 85% × 0.95 = 80.75%.
+ * - V2 isolated leverage: smaller positions vs reference depth L get higher IM
+ *   headroom (up to 10× when IM floors at 10%). Large size → lower max lev.
  * - Available cash reserve (R_cash = R_virtual - R_debt) caps what can be borrowed.
  */
 
-export const PROTOCOL_MAX_LEVERAGE = 5;
+export const PROTOCOL_MAX_LEVERAGE = 10;
 export const MIN_LEVERAGE = 1;
 /** Omnipair V1 max borrow CF = 85% liquidation CF × 0.95 LTV buffer. */
 export const MAX_BORROW_CF = 0.8075;
+/** V2 isolated-leverage IM floor → 10× ceiling when size is tiny vs L. */
+export const ISOLATED_IM_FLOOR = 0.1;
 
 /** Fraction of available cash reserve a single open can borrow against. */
 export const BORROW_CASH_FRAC = 0.25;
@@ -58,14 +63,55 @@ export function poolSafeCf(
   return Math.min(MAX_BORROW_CF, Math.max(0.08, baseCf * utilScale));
 }
 
-/** Max selectable leverage for this pool: 1 / (1 − CF), utilization- & depth-aware. */
+/**
+ * Omnipair V2 isolated-leverage size bands (docs worked example):
+ * MM = weighted 7%/12%/17% on 0–5% / 5–15% / 15%+ of reference depth L,
+ * IM = MM + 3pp (floored at 10%), max multiple ≈ 1/IM.
+ * Smaller `positionNotionalSol` vs `referenceDepthSol` → higher max leverage.
+ */
+export function sizeBasedMaxLeverage(params: {
+  /** Position collateral notional in SOL terms (c). */
+  positionNotionalSol: number;
+  /** Reference depth L in SOL terms (≈ collateral-side cash / conservative depth). */
+  referenceDepthSol: number;
+}): number {
+  const L = Math.max(1e-12, params.referenceDepthSol);
+  const c = Math.max(0, params.positionNotionalSol);
+  if (!(c > 0)) {
+    // Empty size preview — allow the IM-floor ceiling until margin is entered.
+    return Math.min(PROTOCOL_MAX_LEVERAGE, 1 / ISOLATED_IM_FLOOR);
+  }
+  const b1 = Math.min(c, 0.05 * L) * 0.07;
+  const b2 = Math.min(Math.max(c - 0.05 * L, 0), 0.1 * L) * 0.12;
+  const b3 = Math.max(c - 0.15 * L, 0) * 0.17;
+  const mm = (b1 + b2 + b3) / c;
+  const im = Math.max(mm + 0.03, ISOLATED_IM_FLOOR);
+  const raw = 1 / im;
+  const capped = Math.min(PROTOCOL_MAX_LEVERAGE, Math.max(MIN_LEVERAGE, raw));
+  return Math.round(capped * 10) / 10;
+}
+
+/** Max selectable leverage: min(CF-depth cap, V2 size-based IM cap). */
 export function poolMaxLeverage(
   reserveSol: number,
-  opts?: PoolDynamicCfOptions
+  opts?: PoolDynamicCfOptions & {
+    /** Optional size for V2 isolated IM bands (SOL notional). */
+    positionNotionalSol?: number;
+    /** Optional L; defaults to reserveSol. */
+    referenceDepthSol?: number;
+  }
 ): number {
   const cf = poolSafeCf(reserveSol, opts);
-  const raw = 1 / (1 - Math.min(MAX_BORROW_CF, cf));
-  const capped = Math.min(PROTOCOL_MAX_LEVERAGE, Math.max(MIN_LEVERAGE, raw));
+  const cfRaw = 1 / (1 - Math.min(MAX_BORROW_CF, cf));
+  const cfCap = Math.min(PROTOCOL_MAX_LEVERAGE, Math.max(MIN_LEVERAGE, cfRaw));
+  const sizeCap = sizeBasedMaxLeverage({
+    positionNotionalSol: opts?.positionNotionalSol ?? 0,
+    referenceDepthSol:
+      opts?.referenceDepthSol != null && opts.referenceDepthSol > 0
+        ? opts.referenceDepthSol
+        : Math.max(reserveSol, 1e-9),
+  });
+  const capped = Math.min(cfCap, sizeCap);
   return Math.round(capped * 10) / 10;
 }
 

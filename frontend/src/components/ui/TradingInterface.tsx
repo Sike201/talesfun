@@ -1202,14 +1202,6 @@ function LeveragePanel({
     direction === "long"
       ? (omnipairPoolSnapshot?.utilizationSol ?? 0)
       : (omnipairPoolSnapshot?.utilizationProject ?? 0);
-  const maxLev = poolMaxLeverage(reserveSol, {
-    utilization: borrowedSideUtil,
-    fixedCfBps: omnipairPoolSnapshot?.fixedCfBps,
-  });
-  const [leverage, setLeverage] = useState(() =>
-    clampLeverage(Math.min(2, maxLev), maxLev)
-  );
-
   const marginNum = parseFloat(margin) || 0;
   const spot =
     omnipairPoolSnapshot?.spotPriceSol && omnipairPoolSnapshot.spotPriceSol > 0
@@ -1217,6 +1209,20 @@ function LeveragePanel({
       : token.currentPrice;
   const usd = solUsd ?? 140;
   const currentPriceUSD = spot * usd;
+  // V2 isolated leverage: max lev falls as size grows vs reference depth L.
+  const positionNotionalSol =
+    direction === "long"
+      ? Math.max(0, marginNum)
+      : Math.max(0, marginNum) * Math.max(spot, 0);
+  const maxLev = poolMaxLeverage(reserveSol, {
+    utilization: borrowedSideUtil,
+    fixedCfBps: omnipairPoolSnapshot?.fixedCfBps,
+    positionNotionalSol,
+    referenceDepthSol: Math.max(reserveSol, cashReserveSol),
+  });
+  const [leverage, setLeverage] = useState(() =>
+    clampLeverage(Math.min(2, maxLev), maxLev)
+  );
   const lockedLev = clampLeverage(leverage, maxLev);
   /**
    * Borrow-style sizing: user enters deposit (SOL long / TOKEN short).
@@ -1661,6 +1667,7 @@ function LeveragePanel({
       } catch {
         /* keep before */
       }
+      // Short residual is always the debt token (Omnipair V2); never mix SOL.
       const receivedSymbol =
         result.receivedSymbol === "TOKEN" || closing.direction === "short"
           ? displayTicker

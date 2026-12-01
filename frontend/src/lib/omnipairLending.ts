@@ -1482,40 +1482,55 @@ export function quoteOmnipairClosePosition(params: {
   const swapFeeBps = (snapshot.swapFeeBps ?? 30) + PLATFORM_FEE_BPS;
 
   if (direction === "short") {
-    // Short closes by buying debtProjUi tokens using SOL, repaying debt, and receiving remaining SOL collateral.
-    const xSol = Number(snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
-    const yTok = Number(snapshot.virtualReserveProjectRaw ?? snapshot.reserveProjectRaw) / scale;
+    // Omnipair V2 / dusk-sdk: close sells quote collateral → debt token, repays
+    // debt, residual returned in the **debt token** (project mint), never SOL.
+    // Isolated from any sibling Borrow (token coll / SOL debt) on the same PDA.
+    const xSol =
+      Number(snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
+    const yTok =
+      Number(snapshot.virtualReserveProjectRaw ?? snapshot.reserveProjectRaw) /
+      scale;
     const feeRate = (snapshot.swapFeeBps ?? 30) / 10_000;
     const platRate = PLATFORM_FEE_BPS / 10_000;
-    let solNeededForDebt = 0;
+    let tokensFromColl = 0;
     let impactPct = 0;
-    if (debtProjUi > 0 && yTok > debtProjUi && xSol > 0) {
-      const dxNet = (xSol * debtProjUi) / ((yTok - debtProjUi) * (1 - feeRate));
-      solNeededForDebt = dxNet / (1 - platRate);
-      const midSol = debtProjUi * markSpotSol;
-      impactPct = midSol > 0 ? Math.max(0, ((solNeededForDebt - midSol) / midSol) * 100) : 0;
+    if (collSolUi > 0 && xSol > 0 && yTok > 0) {
+      const dxGross = collSolUi * (1 - platRate);
+      const dxNet = dxGross * (1 - feeRate);
+      tokensFromColl = (dxNet * yTok) / (xSol + dxNet);
+      const midTok = markSpotSol > 0 ? collSolUi / markSpotSol : 0;
+      impactPct =
+        midTok > 0
+          ? Math.max(0, ((midTok - tokensFromColl) / midTok) * 100)
+          : 0;
     }
-    const netSol = Math.max(0, collSolUi - solNeededForDebt);
+    const residualTok = Math.max(0, tokensFromColl - debtProjUi);
     const slipFactor = 1 + Math.max(0.5, slippagePercent) / 100;
-    const minNetSol = Math.max(0, collSolUi - solNeededForDebt * slipFactor);
-    const swapFeeUi = solNeededForDebt * (swapFeeBps / 10_000);
+    const minResidualTok = Math.max(0, tokensFromColl / slipFactor - debtProjUi);
+    const swapFeeUi = collSolUi * (swapFeeBps / 10_000);
+    // Extra wallet SOL only needed when collateral sale cannot cover debt.
+    const solNeededBeyondColl =
+      tokensFromColl + 1e-12 < debtProjUi && markSpotSol > 0
+        ? ((debtProjUi - tokensFromColl) * markSpotSol) / (1 - feeRate) / (1 - platRate)
+        : 0;
     return {
       direction,
       collateralUi: collSolUi,
       collateralSymbol: "SOL",
       debtUi: debtProjUi,
       debtSymbol: "TOKEN",
-      receiveUi: netSol,
-      minReceiveUi: minNetSol,
-      receiveSymbol: "SOL",
-      grossSwapOutUi: debtProjUi,
+      receiveUi: residualTok,
+      minReceiveUi: minResidualTok,
+      receiveSymbol: "TOKEN",
+      grossSwapOutUi: tokensFromColl,
       swapFeeBps,
       swapFeeUi,
       priceImpactPct: impactPct,
       markSpotSol,
       markPriceUsd,
       markMcapUsd,
-      singleSignatureLikely: walletSolUi >= solNeededForDebt * 1.06 + 0.01,
+      singleSignatureLikely:
+        walletSolUi + collSolUi >= solNeededBeyondColl * 1.06 + 0.01,
     };
   }
 
@@ -1922,34 +1937,65 @@ export async function sendOmnipairClosePositionTx(params: {
       }
     }
   } else {
-    // Atomic 1-sig short close: buy exact debtProject (+1.5% buffer), repayAll, removeAll SOL coll.
-    const xSol = Number(snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
-    const yTok = Number(snapshot.virtualReserveProjectRaw ?? snapshot.reserveProjectRaw) / scale;
+    // Atomic short close (Omnipair V2 residual = debt token):
+    //   1) withdraw SOL collateral → WSOL
+    //   2) swap that WSOL (+ wallet top-up if underwater) → TOKEN
+    //   3) repay TOKEN debt only
+    // Never touch project-token collateral / SOL debt (sibling Borrow/Long).
+    const collSolUi = Number(collSol) / 1e9;
     const debtTokUi = Number(debtProject) / scale;
-    const targetBuyTok = debtTokUi * 1.015;
+    const xSol =
+      Number(snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
+    const yTok =
+      Number(snapshot.virtualReserveProjectRaw ?? snapshot.reserveProjectRaw) /
+      scale;
     const feeRate = (snapshot.swapFeeBps ?? 30) / 10_000;
     const platRate = PLATFORM_FEE_BPS / 10_000;
-    const solNeededUi =
-      debtTokUi > 0 && yTok > targetBuyTok && xSol > 0
-        ? (xSol * targetBuyTok) / ((yTok - targetBuyTok) * (1 - feeRate) * (1 - platRate))
+    const tokensFromColl =
+      collSolUi > 0 && xSol > 0 && yTok > 0
+        ? (() => {
+            const dxNet = collSolUi * (1 - platRate) * (1 - feeRate);
+            return (dxNet * yTok) / (xSol + dxNet);
+          })()
         : 0;
-    const solNeededLamports = BigInt(Math.ceil(solNeededUi * 1.04 * 1e9)) + BigInt(10_000_000);
-    if (
-      (debtProject === BigInt(0) || (solNeededUi > 0 && BigInt(solBeforeClose) >= solNeededLamports))
-    ) {
+    const shortfallTok = Math.max(0, debtTokUi * 1.02 - tokensFromColl);
+    const topUpSolUi =
+      shortfallTok > 0 && yTok > shortfallTok && xSol > 0
+        ? (xSol * shortfallTok) /
+          ((yTok - shortfallTok) * (1 - feeRate) * (1 - platRate))
+        : 0;
+    const needWalletSol = topUpSolUi * 1.05 + 0.012;
+    if (BigInt(solBeforeClose) >= BigInt(Math.ceil(needWalletSol * 1e9))) {
       const atomicIxs: TransactionInstruction[] = [];
       const atomicSigners: Keypair[] = [];
-      if (debtProject > BigInt(0) && solNeededUi > 0) {
+      if (collSol > BigInt(0)) {
+        atomicIxs.push(
+          ...(await buildRemoveCollateralIxs({
+            connection,
+            wallet,
+            snapshot,
+            collateralMint: NATIVE_MINT,
+            removeAll: true,
+            keepWsolAta: true,
+          }))
+        );
+      }
+      const spendSolUi = collSolUi + topUpSolUi;
+      if (spendSolUi > 0.000_001) {
         const swap = await buildOmnipairSwapIxs({
           connection,
           wallet,
           snapshot,
           side: "buy",
-          amountUi: solNeededUi * 1.01,
+          amountUi: spendSolUi * (topUpSolUi > 0 ? 1.0 : 0.995),
           slippagePercent: Math.max(slip, 14),
+          // Coll lands in WSOL; only wrap native when topping up from wallet.
+          skipNativeWrap: topUpSolUi <= 0.000_001 && collSol > BigInt(0),
         });
         atomicIxs.push(...swap.ixs);
         atomicSigners.push(...swap.signers);
+      }
+      if (debtProject > BigInt(0)) {
         atomicIxs.push(
           ...(await buildRepayIxs({
             connection,
@@ -1961,29 +2007,7 @@ export async function sendOmnipairClosePositionTx(params: {
           }))
         );
       }
-      if (collSol > BigInt(0)) {
-        atomicIxs.push(
-          ...(await buildRemoveCollateralIxs({
-            connection,
-            wallet,
-            snapshot,
-            collateralMint: NATIVE_MINT,
-            removeAll: true,
-          }))
-        );
-      }
-      // Never touch project token collateral if a Borrow/Long SOL debt is open on the other leg!
-      if (collProject > BigInt(0) && debtSol === BigInt(0)) {
-        atomicIxs.push(
-          ...(await buildRemoveCollateralIxs({
-            connection,
-            wallet,
-            snapshot,
-            collateralMint: snapshot.projectMint,
-            removeAll: true,
-          }))
-        );
-      }
+      // Deliberately omit removeCollateral(project) — that belongs to Borrow/Long.
       if (atomicIxs.length > 0) {
         const sim = await preSimulateCloseIxs({
           connection,
@@ -1993,7 +2017,7 @@ export async function sendOmnipairClosePositionTx(params: {
         });
         if (sim.ok) {
           sigs.push(
-            await sendTx(connection, wallet, atomicIxs, "close_position_atomic", {
+            await sendTx(connection, wallet, atomicIxs, "close_short_atomic", {
               extraSigners: atomicSigners,
               computeUnits: 1_400_000,
             })
@@ -2001,7 +2025,7 @@ export async function sendOmnipairClosePositionTx(params: {
           atomicClosed = true;
         } else {
           console.warn(
-            "[omnipair:close] atomic 1-tx short pre-sim failed, falling back to 2-tx:",
+            "[omnipair:close] atomic short pre-sim failed, falling back:",
             sim.errorText.slice(0, 220)
           );
         }
@@ -2015,16 +2039,16 @@ export async function sendOmnipairClosePositionTx(params: {
     const extraSigners: Keypair[] = [];
 
     if (direction === "short") {
-      // Omnipair borrowing-power checks use EMA/virtual price, which lags spot
-      // after dumps. Over-estimate locked SOL so RemoveCollateral stays safe.
+      // Fallback short: withdraw free SOL coll → buy TOKEN → repay TOKEN debt.
+      // Residual stays as TOKEN. Never touch project-token collateral (Borrow).
       const debtTokUi = Number(debtProject) / scale;
       const collSolUi = Number(collSol) / 1e9;
       const lockSpot = spot * 1.25;
       const lockedSolUi =
         lockSpot > 0 && debtTokUi > 0 ? (debtTokUi * lockSpot) / safeCf : 0;
       let freeSolUi = Math.max(0, collSolUi - lockedSolUi * 1.35);
-      // Never yank more than ~35% of coll while debt is open.
-      freeSolUi = Math.min(freeSolUi, collSolUi * 0.35);
+      freeSolUi = Math.min(freeSolUi, collSolUi * 0.45);
+      // If little free coll, prefer wallet SOL top-up to buy the debt tokens.
       let freeSolRaw = BigInt(Math.floor(freeSolUi * 1e9));
 
       let tx1Done = false;
@@ -2044,13 +2068,11 @@ export async function sendOmnipairClosePositionTx(params: {
             }))
           );
         }
-        // Prefer WSOL from removeCollateral in this same tx. Do NOT size the buy
-        // off native wrapLamports — that double-counts and hits System 0x1 when
-        // the SOL is still sitting in the WSOL ATA after remove.
         const existingWsol = await readWalletWsol();
         const buyFromWsol = existingWsol + freeSolRaw;
         let buyUi = (Number(buyFromWsol) / 1e9) * 0.92;
-        let skipWrap = freeSolRaw > BigInt(50_000) || existingWsol > BigInt(50_000);
+        let skipWrap =
+          freeSolRaw > BigInt(50_000) || existingWsol > BigInt(50_000);
         if (buyUi < 0.000_001) {
           const nativeLamports = BigInt(
             await connection.getBalance(owner, "confirmed")
@@ -2096,7 +2118,9 @@ export async function sendOmnipairClosePositionTx(params: {
         if (!sim.ok) {
           lastTx1Err = new Error(sim.errorText);
           if (!isBpErr(sim.errorText) || freeSolRaw <= BigInt(50_000)) {
-            throw new Error(`Close simulation failed: ${sim.errorText.slice(0, 180)}`);
+            throw new Error(
+              `Close simulation failed: ${sim.errorText.slice(0, 180)}`
+            );
           }
           freeSolRaw = (freeSolRaw * BigInt(45)) / BigInt(100);
           console.warn(
@@ -2105,7 +2129,7 @@ export async function sendOmnipairClosePositionTx(params: {
           continue;
         }
         sigs.push(
-          await sendTx(connection, wallet, attemptIxs, "close_position_tx1", {
+          await sendTx(connection, wallet, attemptIxs, "close_short_tx1", {
             extraSigners: attemptSigners,
             computeUnits: 1_400_000,
           })
@@ -2241,7 +2265,8 @@ export async function sendOmnipairClosePositionTx(params: {
       const extraSigners: Keypair[] = [];
 
       if (direction === "short") {
-        // Only removeAll once debt is gone — otherwise withdraw a conservative free slice.
+        // Drain remaining SOL coll → TOKEN, repay TOKEN debt. Never withdraw
+        // project-token collateral (that is the sibling Borrow/Long leg).
         let removedSolRaw = BigInt(0);
         if (midCollSol > BigInt(0) && midDebtProj === BigInt(0)) {
           ixs.push(
@@ -2264,7 +2289,7 @@ export async function sendOmnipairClosePositionTx(params: {
               : 0;
           const midFreeUi = Math.min(
             Math.max(0, midCollSolUi - midLocked * 1.35),
-            midCollSolUi * 0.35
+            midCollSolUi * 0.45
           );
           const midFreeRaw = BigInt(Math.floor(midFreeUi * 1e9));
           if (midFreeRaw > BigInt(50_000)) {
@@ -2282,9 +2307,10 @@ export async function sendOmnipairClosePositionTx(params: {
           }
         }
         const wsolHave = await readWalletWsol();
-        // Removed SOL coll lands in WSOL ATA in this same tx.
         const buyUi = (Number(wsolHave + removedSolRaw) / 1e9) * 0.95;
-        if (buyUi > 0.000_001 && midDebtProj > BigInt(0)) {
+        // Always convert withdrawn SOL coll to TOKEN (debt asset residual),
+        // even after debt is cleared — matches dusk-sdk close residual.
+        if (buyUi > 0.000_001) {
           const swap = await buildOmnipairSwapIxs({
             connection,
             wallet,
@@ -2309,32 +2335,8 @@ export async function sendOmnipairClosePositionTx(params: {
             }))
           );
         }
-        if (midCollProj > BigInt(0) && midDebtProj === BigInt(0)) {
-          ixs.push(
-            ...(await buildRemoveCollateralIxs({
-              connection,
-              wallet,
-              snapshot,
-              collateralMint: snapshot.projectMint,
-              removeAll: true,
-            }))
-          );
-        }
-        const wsolAta = getAssociatedTokenAddressSync(
-          NATIVE_MINT,
-          owner,
-          false,
-          TOKEN_PROGRAM_ID
-        );
-        ixs.push(
-          createCloseAccountInstruction(
-            wsolAta,
-            owner,
-            owner,
-            [],
-            TOKEN_PROGRAM_ID
-          )
-        );
+        // Do NOT remove midCollProj / close WSOL→native here — that mixed Borrow
+        // tokens into the short close receipt and paid residual as SOL.
       } else {
         // Long drain: removeAll only when debt is cleared; otherwise free slice only.
         // Never sell unrelated wallet inventory.
@@ -2470,18 +2472,20 @@ export async function sendOmnipairClosePositionTx(params: {
     Number(debtSol) / 1e9 +
     (Number(debtProject) / scale) * snapshot.spotPriceSol;
   const equitySol = Math.max(0, collValueSol - debtValueSol);
-  const receivedSymbol =
-    direction === "short" && !atomicClosed && tokDelta > 0 ? "TOKEN" : "SOL";
+  // Short residual is always the debt token (Omnipair V2 / dusk-sdk).
+  // Long/borrow residual is SOL (long) or TOKEN (borrow repay+withdraw).
+  const receivedSymbol: "SOL" | "TOKEN" =
+    direction === "short" ? "TOKEN" : direction === "borrow" ? "TOKEN" : "SOL";
   const receivedUi =
-    receivedSymbol === "SOL"
-      ? solDelta > 0
-        ? solDelta
-        : equitySol
-      : tokDelta > 0
+    receivedSymbol === "TOKEN"
+      ? tokDelta > 0
         ? tokDelta
         : snapshot.spotPriceSol > 0
           ? equitySol / snapshot.spotPriceSol
-          : 0;
+          : 0
+      : solDelta > 0
+        ? solDelta
+        : equitySol;
 
   return {
     sigs,
