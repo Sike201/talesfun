@@ -1313,8 +1313,9 @@ function LeveragePanel({
     direction === "long"
       ? marginRequiredSol
       : marginRequiredToken * Math.max(spot, 0);
+  const positionNotionalSol = marginSolForIm * Math.max(lockedLev, 1);
   const mmForLiq = sizeBasedMaintenanceMargin({
-    positionNotionalSol: marginSolForIm * Math.max(lockedLev, 1),
+    positionNotionalSol,
     referenceDepthSol,
   });
   const liqPrice = estimateLiquidationPriceUsd({
