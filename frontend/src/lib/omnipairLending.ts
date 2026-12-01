@@ -802,7 +802,7 @@ export async function sendOmnipairLeverageStepTx(params: {
 
     let lastErr: unknown;
     for (let attempt = 0; attempt < 6; attempt++) {
-      // Borrow from cash headroom and V1 borrow-power (margin × impact CF).
+      // V2 / recursive: total borrow ≤ margin × CF/(1−CF), clipped by cash.
       const wantBorrow = lev <= 1.05 ? 0 : marginUi * (lev - 1);
       const cf = impactAwareBorrowCf({
         reserveSol,
@@ -810,8 +810,9 @@ export async function sendOmnipairLeverageStepTx(params: {
         utilization: borrowedUtil,
         fixedCfBps: snapshot.fixedCfBps,
       });
-      const borrowSol =
-        Math.min(wantBorrow, longHeadroomSol, marginUi * cf) *
+      const recursiveBorrowCap = marginUi * (cf / Math.max(1e-6, 1 - cf));
+      const totalBorrowBudget =
+        Math.min(wantBorrow, longHeadroomSol, recursiveBorrowCap) *
         Math.pow(0.55, attempt);
       const longSlip = Math.max(slippagePercent, 8) + attempt * 4;
 
@@ -861,68 +862,80 @@ export async function sendOmnipairLeverageStepTx(params: {
         let totalLongCollRaw = marginColl;
         let totalLongDebtRaw = BigInt(0);
 
-        if (borrowSol > 0.000_001) {
-          const borrowRaw = BigInt(Math.floor(borrowSol * 1e9));
-          totalLongDebtRaw = borrowRaw;
-          const borrowIxs = await buildBorrowIxs({
-            connection,
-            wallet,
-            snapshot,
-            borrowMint: NATIVE_MINT,
-            amountRaw: borrowRaw,
-            keepWsolAta: true,
-          });
-          const rSolAfter =
-            BigInt(snapshot.reserveSolRaw) + marginSwap.amountIn;
-          const rProjBase = BigInt(snapshot.reserveProjectRaw);
-          const rProjAfter =
-            rProjBase > marginColl ? rProjBase - marginColl : BigInt(1);
-          const borrowSwap = await buildOmnipairSwapIxs({
-            connection,
-            wallet,
-            snapshot,
-            side: "buy",
-            amountUi: Number(borrowRaw) / 1e9,
-            slippagePercent: longSlip,
-            skipNativeWrap: true,
-            overrideReserves: {
-              reserveSolRaw: rSolAfter,
-              reserveProjectRaw: rProjAfter,
-            },
-          });
-          // After margin coll, ATA ≈ 0; sim through borrow buy → ATA holds borrow fill.
-          const simBorrow = await simulateAtaDelta({
-            connection,
-            payer: owner,
-            ixs: [...ixs, ...borrowIxs, ...borrowSwap.ixs],
-            ata: projectAta,
-            extraSigners: [...extraSigners, ...borrowSwap.signers],
-          });
-          const borrowColl = collateralRawFromSimOrQuote({
-            simulated: simBorrow,
-            expected: borrowSwap.expectedAmountOut,
-            minOut: borrowSwap.minAmountOut,
-            attempt,
-          });
-          console.info("[omnipair:leverage] long borrow fill", {
-            sim: simBorrow?.toString() ?? null,
-            posting: borrowColl.toString(),
-            minOut: borrowSwap.minAmountOut.toString(),
-          });
-
-          ixs.push(...borrowIxs, ...borrowSwap.ixs);
-          extraSigners.push(...borrowSwap.signers);
-          if (borrowColl > BigInt(0)) {
-            totalLongCollRaw += borrowColl;
+        // First signature: margin + one borrow loop (legacy tx size cap).
+        // Extra leverage is applied as follow-up increase txs below.
+        let rSolCursor =
+          BigInt(snapshot.reserveSolRaw) + marginSwap.amountIn;
+        let rProjCursor =
+          BigInt(snapshot.reserveProjectRaw) > marginColl
+            ? BigInt(snapshot.reserveProjectRaw) - marginColl
+            : BigInt(1);
+        let collMarkSol = marginUi * 0.97;
+        let debtSol = 0;
+        let remainingBorrow = totalBorrowBudget;
+        {
+          const power =
+            Math.max(0, collMarkSol * cf - debtSol) * 0.92;
+          let thisBorrow = Math.min(remainingBorrow, power);
+          for (let shrink = 0; shrink < 3 && thisBorrow > 0.000_001; shrink++) {
+            const borrowRaw = BigInt(Math.floor(thisBorrow * 1e9));
+            if (borrowRaw <= BigInt(0)) break;
+            const borrowIxs = await buildBorrowIxs({
+              connection,
+              wallet,
+              snapshot,
+              borrowMint: NATIVE_MINT,
+              amountRaw: borrowRaw,
+              keepWsolAta: true,
+            });
+            const borrowSwap = await buildOmnipairSwapIxs({
+              connection,
+              wallet,
+              snapshot,
+              side: "buy",
+              amountUi: Number(borrowRaw) / 1e9,
+              slippagePercent: longSlip,
+              skipNativeWrap: true,
+              overrideReserves: {
+                reserveSolRaw: rSolCursor,
+                reserveProjectRaw: rProjCursor,
+              },
+            });
+            const simBorrow = await simulateAtaDelta({
+              connection,
+              payer: owner,
+              ixs: [...ixs, ...borrowIxs, ...borrowSwap.ixs],
+              ata: projectAta,
+              extraSigners: [...extraSigners, ...borrowSwap.signers],
+            });
+            if (simBorrow == null || simBorrow <= BigInt(0)) {
+              thisBorrow *= 0.55;
+              continue;
+            }
+            console.info("[omnipair:leverage] long open borrow", {
+              thisBorrow,
+              sim: simBorrow.toString(),
+            });
+            ixs.push(...borrowIxs, ...borrowSwap.ixs);
+            extraSigners.push(...borrowSwap.signers);
+            totalLongDebtRaw += borrowRaw;
+            debtSol += Number(borrowRaw) / 1e9;
+            remainingBorrow -= thisBorrow;
+            rSolCursor = rSolCursor + borrowRaw;
+            totalLongCollRaw += simBorrow;
+            rProjCursor =
+              rProjCursor > simBorrow ? rProjCursor - simBorrow : BigInt(1);
+            collMarkSol += thisBorrow * 0.97;
             ixs.push(
               ...(await buildAddCollateralIxs({
                 connection,
                 wallet,
                 snapshot,
                 collateralMint: snapshot.projectMint,
-                amountRaw: borrowColl,
+                amountRaw: simBorrow,
               }))
             );
+            break;
           }
         }
 
@@ -944,17 +957,120 @@ export async function sendOmnipairLeverageStepTx(params: {
             debtRaw: totalLongDebtRaw,
           };
         }
+        const sigs: string[] = [];
         const sig = await sendTx(
           connection,
           wallet,
           ixs,
-          borrowSol > 0.000_001
+          totalLongDebtRaw > BigInt(0)
             ? "leverage_long_open"
             : "leverage_long_open_1x",
           { extraSigners, computeUnits: 1_400_000 }
         );
+        sigs.push(sig);
+
+        // Follow-up increases — each signature is one borrow+swap+add cycle.
+        for (let bump = 0; bump < 3 && remainingBorrow > 0.000_001; bump++) {
+          const power =
+            Math.max(0, collMarkSol * cf - debtSol) * 0.92;
+          let thisBorrow = Math.min(remainingBorrow, power);
+          if (thisBorrow <= 0.000_001) break;
+          let liveSnap = snapshot;
+          try {
+            const refreshed = await (
+              await import("./omnipairPoolState")
+            ).fetchOmnipairPoolSnapshot(
+              connection,
+              snapshot.pair.toBase58(),
+              snapshot.projectMint.toBase58(),
+              owner
+            );
+            if (refreshed.ok) liveSnap = refreshed.data;
+          } catch {
+            /* keep */
+          }
+          let bumped = false;
+          for (let shrink = 0; shrink < 3 && thisBorrow > 0.000_001; shrink++) {
+            const borrowRaw = BigInt(Math.floor(thisBorrow * 1e9));
+            if (borrowRaw <= BigInt(0)) break;
+            const bumpIxs: TransactionInstruction[] = [];
+            const bumpSigners: Keypair[] = [];
+            const borrowIxs = await buildBorrowIxs({
+              connection,
+              wallet,
+              snapshot: liveSnap,
+              borrowMint: NATIVE_MINT,
+              amountRaw: borrowRaw,
+              keepWsolAta: true,
+            });
+            const borrowSwap = await buildOmnipairSwapIxs({
+              connection,
+              wallet,
+              snapshot: liveSnap,
+              side: "buy",
+              amountUi: Number(borrowRaw) / 1e9,
+              slippagePercent: Math.min(35, longSlip + 4 + bump * 3),
+              skipNativeWrap: true,
+            });
+            bumpIxs.push(...borrowIxs, ...borrowSwap.ixs);
+            bumpSigners.push(...borrowSwap.signers);
+            const simBorrow = await simulateAtaDelta({
+              connection,
+              payer: owner,
+              ixs: bumpIxs,
+              ata: projectAta,
+              extraSigners: bumpSigners,
+            });
+            if (simBorrow == null || simBorrow <= BigInt(0)) {
+              thisBorrow *= 0.55;
+              continue;
+            }
+            bumpIxs.push(
+              ...(await buildAddCollateralIxs({
+                connection,
+                wallet,
+                snapshot: liveSnap,
+                collateralMint: liveSnap.projectMint,
+                amountRaw: simBorrow,
+              }))
+            );
+            const bumpPreview = await previewLeverageWalletEffect({
+              connection,
+              owner,
+              ixs: bumpIxs,
+              extraSigners: bumpSigners,
+              tokenAta: projectAta,
+            });
+            if (bumpPreview.err) {
+              thisBorrow *= 0.55;
+              continue;
+            }
+            const bumpSig = await sendTx(
+              connection,
+              wallet,
+              bumpIxs,
+              "leverage_long_increase",
+              { extraSigners: bumpSigners, computeUnits: 1_400_000 }
+            );
+            console.info("[omnipair:leverage] long increase", {
+              bump,
+              thisBorrow,
+              sig: bumpSig,
+            });
+            sigs.push(bumpSig);
+            totalLongDebtRaw += borrowRaw;
+            totalLongCollRaw += simBorrow;
+            debtSol += Number(borrowRaw) / 1e9;
+            remainingBorrow -= thisBorrow;
+            collMarkSol += thisBorrow * 0.97;
+            bumped = true;
+            break;
+          }
+          if (!bumped) break;
+        }
+
         return {
-          sigs: [sig],
+          sigs,
           preview,
           collateralRaw: totalLongCollRaw,
           debtRaw: totalLongDebtRaw,
@@ -964,7 +1080,7 @@ export async function sendOmnipairLeverageStepTx(params: {
         if (!isRetryableOpenErr(e)) throw e;
         if (lev <= 1.05 && attempt >= 2) throw e;
         console.warn(
-          `[omnipair:leverage] long single-sig backoff @ attempt ${attempt + 1}`
+          `[omnipair:leverage] long recursive backoff @ attempt ${attempt + 1}`
         );
       }
     }
@@ -992,8 +1108,10 @@ export async function sendOmnipairLeverageStepTx(params: {
       utilization: borrowedUtil,
       fixedCfBps: snapshot.fixedCfBps,
     });
-    const borrowTok =
-      Math.min(wantBorrow, shortHeadroomTok, marginUi * shortCf) *
+    const recursiveBorrowCap =
+      marginUi * (shortCf / Math.max(1e-6, 1 - shortCf));
+    const totalBorrowBudget =
+      Math.min(wantBorrow, shortHeadroomTok, recursiveBorrowCap) *
       Math.pow(0.55, attempt);
     const shortSlip = Math.max(slippagePercent, 12) + attempt * 5;
 
@@ -1044,10 +1162,25 @@ export async function sendOmnipairLeverageStepTx(params: {
         })),
       ];
       const extraSigners: Keypair[] = [...marginSwap.signers];
+      let totalShortDebtRaw = BigInt(0);
 
-      if (borrowTok > 0) {
-        const borrowRaw = BigInt(Math.floor(borrowTok * 10 ** dec));
-        if (borrowRaw > BigInt(0)) {
+      // First signature: margin sell + one borrow loop (tx size).
+      let rProjCursor =
+        BigInt(snapshot.reserveProjectRaw) + marginSwap.amountIn;
+      let rSolCursor =
+        BigInt(snapshot.reserveSolRaw) > marginSolRaw
+          ? BigInt(snapshot.reserveSolRaw) - marginSolRaw
+          : BigInt(1);
+      let collMarkTok = marginUi * 0.97;
+      let debtTok = 0;
+      let remainingBorrow = totalBorrowBudget;
+      {
+        const power =
+          Math.max(0, collMarkTok * shortCf - debtTok) * 0.92;
+        let thisBorrow = Math.min(remainingBorrow, power);
+        for (let shrink = 0; shrink < 3 && thisBorrow > 1e-9; shrink++) {
+          const borrowRaw = BigInt(Math.floor(thisBorrow * 10 ** dec));
+          if (borrowRaw <= BigInt(0)) break;
           const borrowIxs = await buildBorrowIxs({
             connection,
             wallet,
@@ -1056,11 +1189,6 @@ export async function sendOmnipairLeverageStepTx(params: {
             amountRaw: borrowRaw,
           });
           const sellUi = (Number(borrowRaw) / 10 ** dec) * 0.98;
-          const rProjAfter =
-            BigInt(snapshot.reserveProjectRaw) + marginSwap.amountIn;
-          const rSolBase = BigInt(snapshot.reserveSolRaw);
-          const rSolAfter =
-            rSolBase > marginSolRaw ? rSolBase - marginSolRaw : BigInt(1);
           const borrowSwap = await buildOmnipairSwapIxs({
             connection,
             wallet,
@@ -1070,11 +1198,10 @@ export async function sendOmnipairLeverageStepTx(params: {
             slippagePercent: shortSlip,
             keepWsolAta: true,
             overrideReserves: {
-              reserveSolRaw: rSolAfter,
-              reserveProjectRaw: rProjAfter,
+              reserveSolRaw: rSolCursor,
+              reserveProjectRaw: rProjCursor,
             },
           });
-          // After margin SOL coll, WSOL ≈ 0; sim through borrow sell → WSOL = borrow fill.
           const simBorrowSol = await simulateAtaDelta({
             connection,
             payer: shortOwner,
@@ -1082,31 +1209,36 @@ export async function sendOmnipairLeverageStepTx(params: {
             ata: wsolAta,
             extraSigners: [...extraSigners, ...borrowSwap.signers],
           });
-          const borrowSolColl = collateralRawFromSimOrQuote({
-            simulated: simBorrowSol,
-            expected: borrowSwap.expectedAmountOut,
-            minOut: borrowSwap.minAmountOut,
-            attempt,
+          if (simBorrowSol == null || simBorrowSol <= BigInt(0)) {
+            thisBorrow *= 0.55;
+            continue;
+          }
+          console.info("[omnipair:leverage] short open borrow", {
+            thisBorrow,
+            sim: simBorrowSol.toString(),
           });
-          console.info("[omnipair:leverage] short borrow SOL fill", {
-            sim: simBorrowSol?.toString() ?? null,
-            posting: borrowSolColl.toString(),
-          });
-
           ixs.push(...borrowIxs, ...borrowSwap.ixs);
           extraSigners.push(...borrowSwap.signers);
-          if (borrowSolColl > BigInt(0)) {
-            ixs.push(
-              ...(await buildAddCollateralIxs({
-                connection,
-                wallet,
-                snapshot,
-                collateralMint: NATIVE_MINT,
-                amountRaw: borrowSolColl,
-                wsolAlreadyFunded: true,
-              }))
-            );
-          }
+          totalShortDebtRaw += borrowRaw;
+          debtTok += Number(borrowRaw) / 10 ** dec;
+          remainingBorrow -= thisBorrow;
+          rProjCursor = rProjCursor + borrowRaw;
+          collMarkTok += thisBorrow * 0.97;
+          rSolCursor =
+            rSolCursor > simBorrowSol
+              ? rSolCursor - simBorrowSol
+              : BigInt(1);
+          ixs.push(
+            ...(await buildAddCollateralIxs({
+              connection,
+              wallet,
+              snapshot,
+              collateralMint: NATIVE_MINT,
+              amountRaw: simBorrowSol,
+              wsolAlreadyFunded: true,
+            }))
+          );
+          break;
         }
       }
 
@@ -1131,22 +1263,130 @@ export async function sendOmnipairLeverageStepTx(params: {
         throw new Error(`Simulation failed: ${preview.err}`);
       }
       if (params.dryRun) {
-        return { sigs: [], preview };
+        return {
+          sigs: [],
+          preview,
+          debtRaw: totalShortDebtRaw,
+        };
       }
+      const sigs: string[] = [];
       const sig = await sendTx(
         connection,
         wallet,
         ixs,
-        borrowTok > 0 ? "leverage_short_open" : "leverage_short_open_1x",
+        totalShortDebtRaw > BigInt(0)
+          ? "leverage_short_open"
+          : "leverage_short_open_1x",
         { extraSigners, computeUnits: 1_400_000 }
       );
-      return { sigs: [sig], preview };
+      sigs.push(sig);
+
+      for (let bump = 0; bump < 3 && remainingBorrow > 1e-9; bump++) {
+        const power =
+          Math.max(0, collMarkTok * shortCf - debtTok) * 0.92;
+        let thisBorrow = Math.min(remainingBorrow, power);
+        if (thisBorrow <= 1e-9) break;
+        let liveSnap = snapshot;
+        try {
+          const refreshed = await (
+            await import("./omnipairPoolState")
+          ).fetchOmnipairPoolSnapshot(
+            connection,
+            snapshot.pair.toBase58(),
+            snapshot.projectMint.toBase58(),
+            shortOwner
+          );
+          if (refreshed.ok) liveSnap = refreshed.data;
+        } catch {
+          /* keep */
+        }
+        let bumped = false;
+        for (let shrink = 0; shrink < 3 && thisBorrow > 1e-9; shrink++) {
+          const borrowRaw = BigInt(Math.floor(thisBorrow * 10 ** dec));
+          if (borrowRaw <= BigInt(0)) break;
+          const bumpIxs: TransactionInstruction[] = [];
+          const bumpSigners: Keypair[] = [];
+          const borrowIxs = await buildBorrowIxs({
+            connection,
+            wallet,
+            snapshot: liveSnap,
+            borrowMint: liveSnap.projectMint,
+            amountRaw: borrowRaw,
+          });
+          const sellUi = (Number(borrowRaw) / 10 ** dec) * 0.98;
+          const borrowSwap = await buildOmnipairSwapIxs({
+            connection,
+            wallet,
+            snapshot: liveSnap,
+            side: "sell",
+            amountUi: sellUi,
+            slippagePercent: Math.min(40, shortSlip + 4 + bump * 3),
+            keepWsolAta: true,
+          });
+          bumpIxs.push(...borrowIxs, ...borrowSwap.ixs);
+          bumpSigners.push(...borrowSwap.signers);
+          const simBorrowSol = await simulateAtaDelta({
+            connection,
+            payer: shortOwner,
+            ixs: bumpIxs,
+            ata: wsolAta,
+            extraSigners: bumpSigners,
+          });
+          if (simBorrowSol == null || simBorrowSol <= BigInt(0)) {
+            thisBorrow *= 0.55;
+            continue;
+          }
+          bumpIxs.push(
+            ...(await buildAddCollateralIxs({
+              connection,
+              wallet,
+              snapshot: liveSnap,
+              collateralMint: NATIVE_MINT,
+              amountRaw: simBorrowSol,
+              wsolAlreadyFunded: true,
+            }))
+          );
+          const bumpPreview = await previewLeverageWalletEffect({
+            connection,
+            owner: shortOwner,
+            ixs: bumpIxs,
+            extraSigners: bumpSigners,
+            tokenAta: projectAta,
+          });
+          if (bumpPreview.err) {
+            thisBorrow *= 0.55;
+            continue;
+          }
+          const bumpSig = await sendTx(
+            connection,
+            wallet,
+            bumpIxs,
+            "leverage_short_increase",
+            { extraSigners: bumpSigners, computeUnits: 1_400_000 }
+          );
+          console.info("[omnipair:leverage] short increase", {
+            bump,
+            thisBorrow,
+            sig: bumpSig,
+          });
+          sigs.push(bumpSig);
+          totalShortDebtRaw += borrowRaw;
+          debtTok += Number(borrowRaw) / 10 ** dec;
+          remainingBorrow -= thisBorrow;
+          collMarkTok += thisBorrow * 0.97;
+          bumped = true;
+          break;
+        }
+        if (!bumped) break;
+      }
+
+      return { sigs, preview, debtRaw: totalShortDebtRaw };
     } catch (e) {
       lastErr = e;
       if (!isRetryableOpenErr(e)) throw e;
       if (lev <= 1.05 && attempt >= 2) throw e;
       console.warn(
-        `[omnipair:leverage] short single-sig backoff @ attempt ${attempt + 1}`
+        `[omnipair:leverage] short recursive backoff @ attempt ${attempt + 1}`
       );
     }
   }

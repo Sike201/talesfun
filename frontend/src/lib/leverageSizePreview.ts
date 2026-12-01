@@ -93,9 +93,19 @@ export function impactAwareBorrowCf(params: {
 }
 
 /**
+ * Recursive / V2 borrow ceiling from CF: L_max ≈ 1/(1−CF).
+ * (Single-loop V1 was 1+CF and incorrectly flattened the slider at ~1.8×.)
+ */
+export function recursiveCfLeverageCeiling(cf: number): number {
+  const c = Math.min(0.95, Math.max(0.05, cf));
+  return Math.max(1, 1 / (1 - c));
+}
+
+/**
  * Highest leverage that still fits this deposit
- * (Omnipair "Max — the highest leverage that fits"):
- * min(cash headroom, impact-aware CF recursive ceiling).
+ * (Dusk / Omnipair V2 "Max — the highest leverage that fits"):
+ * cash-reserve headroom only. Size-band IM is applied by the UI via
+ * poolMaxLeverage — do NOT flatten with public-borrow CF (that stuck ~1.8×).
  */
 export function maxLeverageFromBorrowHeadroom(params: {
   direction: "long" | "short";
@@ -104,34 +114,13 @@ export function maxLeverageFromBorrowHeadroom(params: {
 }): number {
   const m = Math.max(0, params.marginUi);
   if (!(m > 0)) return 1;
-  const reserveSol =
-    Number(
-      params.snapshot.virtualReserveSolRaw ?? params.snapshot.reserveSolRaw
-    ) / 1e9;
-  const spot = params.snapshot.spotPriceSol;
-  const collateralSol =
-    params.direction === "long" ? m : m * Math.max(spot, 0);
-  const cf = impactAwareBorrowCf({
-    reserveSol,
-    collateralSol,
-    utilization:
-      params.direction === "long"
-        ? params.snapshot.utilizationSol
-        : params.snapshot.utilizationProject,
-    fixedCfBps: params.snapshot.fixedCfBps,
-  });
-  // V1 single-loop open: borrow ≤ margin×CF, so size stops growing at 1+CF.
-  // Slider max must match that (Omnipair "highest leverage that fits").
-  const cfFit = 1 + cf;
 
   if (params.direction === "long") {
     const headroom = longBorrowHeadroomSol(params.snapshot);
-    const cashFit = 1 + headroom / m;
-    return Math.max(1, Math.min(cashFit, cfFit));
+    return Math.max(1, 1 + headroom / m);
   }
   const headroom = shortBorrowHeadroomTokenUi(params.snapshot);
-  const cashFit = 1 + headroom / m;
-  return Math.max(1, Math.min(cashFit, cfFit));
+  return Math.max(1, 1 + headroom / m);
 }
 
 export type LongOpenFlows = {
@@ -170,19 +159,10 @@ export function estimateLongOpenFlows(params: {
   );
   const dec = params.snapshot.projectTokenDecimals || 6;
   const headroom = longBorrowHeadroomSol(params.snapshot);
-  const reserveSol = Number(rSol) / 1e9;
-  const cf = impactAwareBorrowCf({
-    reserveSol,
-    collateralSol: marginSol,
-    utilization: params.snapshot.utilizationSol,
-    fixedCfBps: params.snapshot.fixedCfBps,
-  });
-  // V1 borrow power after posting margin ≈ margin × CF (one recursive step).
-  const cfBorrowCap = marginSol * cf;
+  // V2 sizing: borrow capped by cash headroom only (IM bands gate the slider).
   const wantBorrow = lev <= 1.05 ? 0 : marginSol * (lev - 1);
-  const borrowSol = Math.min(wantBorrow, headroom, cfBorrowCap);
-  const leverageClippedByLiquidity =
-    wantBorrow > Math.min(headroom, cfBorrowCap) + 1e-12;
+  const borrowSol = Math.min(wantBorrow, headroom);
+  const leverageClippedByLiquidity = wantBorrow > headroom + 1e-12;
   const spendSol = marginSol + borrowSol;
   const effectiveLeverage =
     marginSol > 0 ? spendSol / marginSol : 1;

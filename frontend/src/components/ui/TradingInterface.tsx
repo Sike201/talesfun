@@ -23,6 +23,11 @@ import {
   sendOmnipairLeverageStepTx,
   type OmnipairUserPositionView,
 } from "@/lib/omnipairLending";
+import {
+  sendDuskCloseLeverageTx,
+  sendDuskOpenLeverageTx,
+} from "@/lib/duskMarket";
+import { PublicKey } from "@solana/web3.js";
 import { executableTradePnlUsd } from "@/lib/positionMetrics";
 import { NATIVE_MINT } from "@solana/spl-token";
 import { useWalletBalances } from "@/hooks/useWalletBalances";
@@ -1216,8 +1221,8 @@ function LeveragePanel({
       : token.currentPrice;
   const usd = solUsd ?? 140;
   const currentPriceUSD = spot * usd;
-  // V2 isolated leverage: size bands + Omnipair "highest leverage that fits"
-  // (borrow headroom). Slider must stop where long/short size stops growing.
+  // Dusk V2 sizing: size-band IM + recursive max-that-fits (cash / 1/(1−CF)).
+  // Slider stops where long/short size stops growing.
   const positionNotionalSol =
     direction === "long"
       ? Math.max(0, marginNum)
@@ -1569,15 +1574,38 @@ function LeveragePanel({
       const levUsed = clampLeverage(leverage, maxLev);
       const marginUi =
         direction === "long" ? marginRequiredSol : marginRequiredToken;
-      const { sigs, collateralRaw, debtRaw } = await sendOmnipairLeverageStepTx({
-        connection,
-        wallet,
-        snapshot: omnipairPoolSnapshot,
-        direction,
-        marginUi,
-        leverage: levUsed,
-        slippagePercent: 8,
-      });
+      const useDusk = omnipairPoolSnapshot.protocol === "dusk";
+      let sigs: string[] = [];
+      let collateralRaw: bigint | undefined;
+      let debtRaw: bigint | undefined;
+      let duskPositionId: string | undefined;
+      if (useDusk) {
+        const opened = await sendDuskOpenLeverageTx({
+          connection,
+          wallet,
+          snapshot: omnipairPoolSnapshot,
+          direction,
+          marginUi,
+          leverage: levUsed,
+          slippagePercent: 8,
+        });
+        sigs = opened.sigs;
+        debtRaw = opened.debtRaw;
+        duskPositionId = opened.positionId;
+      } else {
+        const opened = await sendOmnipairLeverageStepTx({
+          connection,
+          wallet,
+          snapshot: omnipairPoolSnapshot,
+          direction,
+          marginUi,
+          leverage: levUsed,
+          slippagePercent: 8,
+        });
+        sigs = opened.sigs;
+        collateralRaw = opened.collateralRaw;
+        debtRaw = opened.debtRaw;
+      }
       const primarySig = sigs[sigs.length - 1] || sigs[0];
       const row = upsertOpenPosition({
         mint: token.mint,
@@ -1591,6 +1619,8 @@ function LeveragePanel({
         signature: primarySig || "",
         collateralRaw: collateralRaw?.toString(),
         debtRaw: debtRaw?.toString(),
+        positionId: duskPositionId,
+        protocol: useDusk ? "dusk" : "v1",
       });
       window.dispatchEvent(new Event("tales:positions-updated"));
       setOpenPos({
@@ -1695,16 +1725,42 @@ function LeveragePanel({
         (!isLoan && closing.direction === "long" && !!siblingLoan);
       const sliceColl = stored?.collateralRaw;
       const sliceDebt = stored?.debtRaw;
-      const result = await sendOmnipairClosePositionTx({
-        connection,
-        wallet,
-        snapshot: omnipairPoolSnapshot,
-        direction: isLoan ? "borrow" : closing.direction,
-        targetCollateralRaw:
-          sharesLongLeg && sliceColl ? BigInt(sliceColl) : undefined,
-        targetDebtRaw:
-          sharesLongLeg && sliceDebt ? BigInt(sliceDebt) : undefined,
-      });
+      const useDuskClose =
+        !isLoan &&
+        (stored?.protocol === "dusk" ||
+          omnipairPoolSnapshot.protocol === "dusk") &&
+        !!stored?.positionId;
+      let result: {
+        sigs: string[];
+        alreadyClosed?: boolean;
+        receivedSymbol?: "SOL" | "TOKEN";
+        receivedUi?: number;
+      };
+      if (useDuskClose && stored?.positionId) {
+        const closed = await sendDuskCloseLeverageTx({
+          connection,
+          wallet,
+          snapshot: omnipairPoolSnapshot,
+          direction: closing.direction,
+          positionId: new PublicKey(stored.positionId),
+          slippagePercent: 8,
+        });
+        result = {
+          sigs: [closed.signature],
+          receivedSymbol: closing.direction === "short" ? "TOKEN" : "SOL",
+        };
+      } else {
+        result = await sendOmnipairClosePositionTx({
+          connection,
+          wallet,
+          snapshot: omnipairPoolSnapshot,
+          direction: isLoan ? "borrow" : closing.direction,
+          targetCollateralRaw:
+            sharesLongLeg && sliceColl ? BigInt(sliceColl) : undefined,
+          targetDebtRaw:
+            sharesLongLeg && sliceDebt ? BigInt(sliceDebt) : undefined,
+        });
+      }
       if (result.alreadyClosed && result.sigs.length === 0) {
         dismissOpenPosition(closing.id);
         setOpenPos(null);

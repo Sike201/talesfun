@@ -29,6 +29,7 @@ import {
   DUSK_PROGRAM_ID,
   createHookedLpMintInstructions,
   defaultMarketLaunchConfig,
+  deriveLeveragePositionAddress,
   deriveMarketAddress,
   deriveMarketReserveVaultAddress,
   deriveYieldAccountAddress,
@@ -216,6 +217,7 @@ export async function fetchDuskPoolSnapshot(
         spotPriceSol,
         token0Decimals: baseBal.value.decimals,
         token1Decimals: quoteBal.value.decimals,
+        protocol: "dusk",
       },
     };
   } catch (error) {
@@ -726,4 +728,254 @@ export async function graduateToDuskMarket(params: {
   }
 
   return lastSig;
+}
+
+/** True when the account at `address` is owned by the Dusk program. */
+export async function isDuskMarket(
+  connection: Connection,
+  address: PublicKey
+): Promise<boolean> {
+  const info = await connection.getAccountInfo(address, "confirmed");
+  if (!info) return false;
+  return info.owner.equals(new PublicKey(DUSK_PROGRAM_ID_STR));
+}
+
+/**
+ * Dusk V2 open_leverage — size / multiplier are enforced on-chain.
+ * Long: debt=quote (SOL), collateral=project. Short: debt=project, collateral=SOL.
+ */
+export async function sendDuskOpenLeverageTx(params: {
+  connection: Connection;
+  wallet: AnchorWallet;
+  snapshot: OmnipairPoolSnapshot;
+  direction: "long" | "short";
+  marginUi: number;
+  leverage: number;
+  slippagePercent?: number;
+}): Promise<{
+  sigs: string[];
+  positionId: string;
+  leveragePosition: string;
+  debtRaw: bigint;
+  collateralRaw?: bigint;
+}> {
+  const {
+    connection,
+    wallet,
+    snapshot,
+    direction,
+    marginUi,
+    leverage,
+    slippagePercent = 3,
+  } = params;
+  const owner = wallet.publicKey;
+  if (!(marginUi > 0)) throw new Error("Enter margin");
+  const lev = Math.max(1, leverage);
+  const dusk = duskFor(connection, wallet);
+  const market = await dusk.get.market(snapshot.pair);
+  const baseMint = asPubkey(market.baseSide.assetMint);
+  const quoteMint = asPubkey(market.quoteSide.assetMint);
+  const projectIsBase = baseMint.equals(snapshot.projectMint);
+  // Long borrows quote (SOL) when project is base; short borrows project (base).
+  const debtAsset: "base" | "quote" =
+    direction === "long"
+      ? projectIsBase
+        ? "quote"
+        : "base"
+      : projectIsBase
+        ? "base"
+        : "quote";
+  const debtMint = debtAsset === "base" ? baseMint : quoteMint;
+  const collateralMint = debtAsset === "base" ? quoteMint : baseMint;
+
+  const marginRaw =
+    debtMint.equals(NATIVE_MINT)
+      ? BigInt(Math.floor(marginUi * 1e9))
+      : BigInt(
+          Math.floor(marginUi * 10 ** snapshot.projectTokenDecimals)
+        );
+  if (marginRaw <= BigInt(0)) throw new Error("Margin too small");
+
+  const multiplierBps = BigInt(Math.round(lev * 10_000));
+  const positionId = Keypair.generate().publicKey;
+  const [leveragePosition] = deriveLeveragePositionAddress(
+    snapshot.pair,
+    owner,
+    positionId,
+    undefined,
+    new PublicKey(DUSK_PROGRAM_ID_STR)
+  );
+
+  // Conservative floor: (margin × lev) × (1 − slip) against spot.
+  const notionalDebt =
+    direction === "long"
+      ? marginUi * lev
+      : marginUi * lev * Math.max(snapshot.spotPriceSol, 0);
+  const collUiApprox =
+    direction === "long"
+      ? snapshot.spotPriceSol > 0
+        ? notionalDebt / snapshot.spotPriceSol
+        : 0
+      : notionalDebt;
+  const slip = Math.min(0.5, Math.max(0.01, slippagePercent / 100));
+  const minCollateralOut =
+    collateralMint.equals(NATIVE_MINT)
+      ? BigInt(Math.floor(collUiApprox * (1 - slip) * 1e9))
+      : BigInt(
+          Math.floor(
+            collUiApprox * (1 - slip) * 10 ** snapshot.projectTokenDecimals
+          )
+        );
+
+  const setup: TransactionInstruction[] = [];
+  const debtTokProg = debtMint.equals(NATIVE_MINT)
+    ? TOKEN_PROGRAM_ID
+    : TOKEN_PROGRAM_ID;
+  const ownerDebtAta = getAssociatedTokenAddressSync(
+    debtMint,
+    owner,
+    false,
+    debtTokProg
+  );
+  if (!(await connection.getAccountInfo(ownerDebtAta))) {
+    setup.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerDebtAta,
+        owner,
+        debtMint,
+        debtTokProg
+      )
+    );
+  }
+  if (debtMint.equals(NATIVE_MINT)) {
+    let existing = BigInt(0);
+    try {
+      existing = BigInt(
+        (await connection.getTokenAccountBalance(ownerDebtAta)).value.amount
+      );
+    } catch {
+      existing = BigInt(0);
+    }
+    const need = marginRaw > existing ? marginRaw - existing : BigInt(0);
+    if (need > BigInt(0)) {
+      setup.push(
+        SystemProgram.transfer({
+          fromPubkey: owner,
+          toPubkey: ownerDebtAta,
+          lamports: Number(need),
+        })
+      );
+      setup.push(createSyncNativeInstruction(ownerDebtAta));
+    }
+  }
+
+  const openTx = await dusk.write.buildOpenLeverageTransaction({
+    market: snapshot.pair,
+    owner,
+    positionId,
+    debtAsset,
+    debtMint,
+    collateralMint,
+    marginAmount: marginRaw.toString(),
+    multiplierBps: multiplierBps.toString(),
+    minCollateralOut: minCollateralOut > BigInt(0) ? minCollateralOut.toString() : "1",
+    ownerDebtAccount: ownerDebtAta,
+    leveragePosition,
+  });
+
+  const signature = await sendLegacy(connection, wallet, [
+    ...setup,
+    ...openTx.instructions,
+  ]);
+
+  return {
+    sigs: [signature],
+    positionId: positionId.toBase58(),
+    leveragePosition: leveragePosition.toBase58(),
+    debtRaw: marginRaw * (multiplierBps - BigInt(10_000)) / BigInt(10_000),
+  };
+}
+
+/** Owner-signed full close of a Dusk leverage position. Residual = debt token. */
+export async function sendDuskCloseLeverageTx(params: {
+  connection: Connection;
+  wallet: AnchorWallet;
+  snapshot: OmnipairPoolSnapshot;
+  direction: "long" | "short";
+  positionId: PublicKey;
+  slippagePercent?: number;
+}): Promise<{ signature: string }> {
+  const {
+    connection,
+    wallet,
+    snapshot,
+    direction,
+    positionId,
+    slippagePercent = 5,
+  } = params;
+  const owner = wallet.publicKey;
+  const dusk = duskFor(connection, wallet);
+  const market = await dusk.get.market(snapshot.pair);
+  const baseMint = asPubkey(market.baseSide.assetMint);
+  const quoteMint = asPubkey(market.quoteSide.assetMint);
+  const projectIsBase = baseMint.equals(snapshot.projectMint);
+  const debtAsset: "base" | "quote" =
+    direction === "long"
+      ? projectIsBase
+        ? "quote"
+        : "base"
+      : projectIsBase
+        ? "base"
+        : "quote";
+  const debtMint = debtAsset === "base" ? baseMint : quoteMint;
+  const collateralMint = debtAsset === "base" ? quoteMint : baseMint;
+
+  const ownerDebtAta = getAssociatedTokenAddressSync(
+    debtMint,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  const setup: TransactionInstruction[] = [];
+  if (!(await connection.getAccountInfo(ownerDebtAta))) {
+    setup.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerDebtAta,
+        owner,
+        debtMint,
+        TOKEN_PROGRAM_ID
+      )
+    );
+  }
+
+  const [leveragePosition] = deriveLeveragePositionAddress(
+    snapshot.pair,
+    owner,
+    positionId,
+    undefined,
+    new PublicKey(DUSK_PROGRAM_ID_STR)
+  );
+
+  // Floor residual at 1 atom — program enforces health; slip is advisory.
+  void slippagePercent;
+  const closeTx = await dusk.write.closeLeverageTransaction({
+    market: snapshot.pair,
+    positionOwner: owner,
+    positionId,
+    debtMint,
+    collateralMint,
+    debtAsset,
+    owner,
+    leveragePosition,
+    ownerDebtAccount: ownerDebtAta,
+    minAmountOut: "1",
+  });
+
+  const signature = await sendLegacy(connection, wallet, [
+    ...setup,
+    ...closeTx.instructions,
+  ]);
+  return { signature };
 }

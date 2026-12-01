@@ -24,6 +24,10 @@ export type OpenLeveragePosition = {
   collateralRaw?: string;
   /** Exact raw debt opened by this specific position (for isolated partial close) */
   debtRaw?: string;
+  /** Dusk V2 leverage positionId pubkey (base58) — required for dusk close. */
+  positionId?: string;
+  /** dusk | v1 — which close path to use */
+  protocol?: "dusk" | "v1";
 };
 
 const STORAGE_KEY = "higher:open-positions:v1";
@@ -83,6 +87,8 @@ export function upsertOpenPosition(
     borrowSolUi: pos.borrowSolUi,
     collateralRaw: pos.collateralRaw,
     debtRaw: pos.debtRaw,
+    positionId: pos.positionId,
+    protocol: pos.protocol,
   };
   const rest = readAll().filter(
     p =>

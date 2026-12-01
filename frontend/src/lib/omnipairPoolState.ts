@@ -58,6 +58,8 @@ export type OmnipairPoolSnapshot = {
   utilizationSol?: number;
   /** Project side utilization: totalDebtProject / virtualReserveProject in [0, 1]. */
   utilizationProject?: number;
+  /** On-chain program that owns this market account. */
+  protocol?: "dusk" | "v1";
 };
 
 export type FetchOmnipairPoolSnapshotResult =
@@ -277,6 +279,7 @@ async function fetchOmnipairV1PoolSnapshot(
         fixedCfBps,
         utilizationSol,
         utilizationProject,
+        protocol: "v1",
       },
     };
   } catch (e) {
