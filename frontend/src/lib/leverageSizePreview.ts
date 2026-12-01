@@ -191,8 +191,16 @@ export function maxLeverageFromBorrowHeadroom(params: {
     utilization: util,
     fixedCfBps: params.snapshot.fixedCfBps,
   });
-  const cfFit = recursiveCfLeverageCeiling(cf);
-  return Math.max(1, Math.min(sizeFit, cfFit));
+  // V1 opens are a single Phantom signature (margin + one borrow loop).
+  // Cap to what that tx can fill — recursive bump txs in signAll caused
+  // simulation reverts and Phantom "Estimated Changes" sweeping the bag.
+  const oneTxFit = fillableLeverageFromBorrowLoops({
+    marginUi: m,
+    cf,
+    loops: 1,
+    haircut: 0.92,
+  });
+  return Math.max(1, Math.min(sizeFit, oneTxFit));
 }
 
 export type LongOpenFlows = {
@@ -241,11 +249,21 @@ export function estimateLongOpenFlows(params: {
     utilization: params.snapshot.utilizationSol,
     fixedCfBps: params.snapshot.fixedCfBps,
   });
-  // V2 open_leverage: borrow m(L−1) clipped only by cash. V1: also CF climb.
+  // V2 open_leverage: borrow m(L−1) clipped only by cash.
+  // V1: one Phantom tx = margin + one CF borrow loop (no recursive bump pack).
   const cfBorrowCap =
     protocol === "dusk"
       ? Number.POSITIVE_INFINITY
-      : marginSol * Math.max(0, recursiveCfLeverageCeiling(cf) - 1);
+      : marginSol *
+        Math.max(
+          0,
+          fillableLeverageFromBorrowLoops({
+            marginUi: marginSol,
+            cf,
+            loops: 1,
+            haircut: 0.92,
+          }) - 1
+        );
   const wantBorrow = lev <= 1.05 ? 0 : marginSol * (lev - 1);
   const borrowSol = Math.min(wantBorrow, headroom, cfBorrowCap);
   const leverageClippedByLiquidity =
@@ -325,7 +343,16 @@ export function estimateShortOpenFlows(params: {
   const cfBorrowCap =
     protocol === "dusk"
       ? Number.POSITIVE_INFINITY
-      : marginTokenUi * Math.max(0, recursiveCfLeverageCeiling(cf) - 1);
+      : marginTokenUi *
+        Math.max(
+          0,
+          fillableLeverageFromBorrowLoops({
+            marginUi: marginTokenUi,
+            cf,
+            loops: 1,
+            haircut: 0.92,
+          }) - 1
+        );
   const wantBorrow = lev <= 1.05 ? 0 : marginTokenUi * (lev - 1);
   const borrowTokenUi = Math.min(wantBorrow, headroom, cfBorrowCap);
   const leverageClippedByLiquidity =
