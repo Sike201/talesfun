@@ -45,8 +45,7 @@ export async function sendOmnipairAddLiquidityTx(params: {
   slippagePercent: number;
 }): Promise<string> {
   const duskProgramId = new PublicKey(
-    process.env.NEXT_PUBLIC_DUSK_PROGRAM_ID ||
-      "DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj"
+    (await import("./duskProgramId")).resolveDuskProgramId()
   );
   const duskDeployed = await params.connection.getAccountInfo(
     duskProgramId,

@@ -169,6 +169,11 @@ export function maxLeverageForMargin(params: {
   sideBookCollateralSol?: number;
   /** Max debt-asset borrow available (SOL-notional). */
   borrowHeadroomSol?: number;
+  /**
+   * Cash/virtual reserve used to approximate CPMM open impact.
+   * After a long open, equity/notional ≈ 1/L − spend/(2R); that must still clear IM.
+   */
+  impactReserveSol?: number;
 }): number {
   const m = Math.max(0, params.marginSol);
   if (!(m > 0)) {
@@ -180,6 +185,7 @@ export function maxLeverageForMargin(params: {
     params.borrowHeadroomSol != null && params.borrowHeadroomSol >= 0
       ? params.borrowHeadroomSol
       : Number.POSITIVE_INFINITY;
+  const Rimpact = Math.max(1e-9, params.impactReserveSol ?? Lref);
 
   let best = MIN_LEVERAGE;
   // 0.1× steps match the UI slider.
@@ -193,8 +199,14 @@ export function maxLeverageForMargin(params: {
       referenceDepthSol: Lref,
       sideBookCollateralSol: E,
     });
-    // Entry equity 1/L must cover IM (docs).
-    if (1 / lev + 1e-9 >= im) {
+    // Entry equity after CPMM impact must cover IM.
+    // Approx: mid-mark of filled collateral ≈ spend * R/(R+spend); debt = spend−m
+    // → equity/spend ≈ m/spend − spend/(R+spend) = 1/L − L*m/(R+L*m).
+    const spend = c;
+    const fillRatio = Rimpact / (Rimpact + spend);
+    const equityFrac = fillRatio - (lev - 1) / lev;
+    const feeBuf = 0.008; // swap fee + EMA divergence dust
+    if (equityFrac + 1e-9 >= im + feeBuf) {
       best = lev;
       break;
     }

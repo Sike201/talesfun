@@ -27,12 +27,12 @@ import {
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import {
   Dusk,
-  DUSK_PROGRAM_ID,
   createHookedLpMintInstructions,
   defaultMarketLaunchConfig,
   deriveBorrowPositionAddress,
   deriveLeveragePositionAddress,
   deriveMarketAddress,
+  deriveMarketParamsHash,
   deriveMarketReserveVaultAddress,
   deriveYieldAccountAddress,
   lpMintRent,
@@ -47,6 +47,7 @@ import {
 } from "./program";
 import type { OmnipairPoolSnapshot } from "./omnipairPoolState";
 import { OMNIPAIR_SWAP_FEE_BPS } from "@/types";
+import { resolveDuskProgramId } from "./duskProgramId";
 
 /**
  * Solana incinerator — dead address used to permanently lock srLP.
@@ -57,16 +58,18 @@ export const SRLP_INCINERATOR = new PublicKey(
   "1nc1nerator11111111111111111111111111111111"
 );
 
-export const DUSK_PROGRAM_ID_STR =
-  process.env.NEXT_PUBLIC_DUSK_PROGRAM_ID ||
-  process.env.NEXT_PUBLIC_OMNIPAIR_PROGRAM_ID ||
-  DUSK_PROGRAM_ID.toBase58();
+export const DUSK_PROGRAM_ID_STR = resolveDuskProgramId();
+// Keep SDK helpers (derive*) on the same id when env is set at process start.
+if (!process.env.DUSK_PROGRAM_ID) {
+  process.env.DUSK_PROGRAM_ID = DUSK_PROGRAM_ID_STR;
+}
 
 const INDEXER =
   process.env.NEXT_PUBLIC_DUSK_INDEXER_URL ||
   "https://api.indexer.omnipair.fi/api/v1";
 
-const TOKEN_DECIMALS = 6;
+/** Launchpad historically minted 6-dec tokens; Dusk+WSOL needs matching 9-dec. */
+const TOKEN_DECIMALS_FALLBACK = 6;
 
 function duskFor(connection: Connection, wallet: AnchorWallet) {
   const provider = new AnchorProvider(connection, wallet, { commitment: "confirmed" });
@@ -465,10 +468,22 @@ async function releaseReserves(
   }
 }
 
-async function waitForLookupTable(connection: Connection, address: PublicKey) {
-  for (let attempt = 0; attempt < 30; attempt++) {
+async function waitForLookupTable(
+  connection: Connection,
+  address: PublicKey,
+  minAddresses = 1
+) {
+  const startSlot = await connection.getSlot("confirmed");
+  for (let attempt = 0; attempt < 60; attempt++) {
     const table = await connection.getAddressLookupTable(address);
-    if (table.value && table.value.state.addresses.length > 0) return table.value;
+    const slot = await connection.getSlot("confirmed");
+    if (
+      table.value &&
+      table.value.state.addresses.length >= minAddresses &&
+      slot > startSlot
+    ) {
+      return table.value;
+    }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   throw new Error("Dusk market lookup table was not ready. Retry the launch.");
@@ -579,7 +594,11 @@ export async function graduateToDuskMarket(params: {
   const state = await (read.account as any).tokenState.fetch(tokenState);
   const virtualSol = BigInt(state.virtualSolReserve.toString());
   const virtualToken = BigInt(state.virtualTokenReserve.toString());
-  const priceNad = terminalPriceNad(virtualSol, virtualToken, TOKEN_DECIMALS);
+  const baseMintInfo = await connection.getParsedAccountInfo(mint, "confirmed");
+  const baseDecimals =
+    (baseMintInfo.value?.data as { parsed?: { info?: { decimals?: number } } })
+      ?.parsed?.info?.decimals ?? TOKEN_DECIMALS_FALLBACK;
+  const priceNad = terminalPriceNad(virtualSol, virtualToken, baseDecimals);
   // Match Dusk V2 / dusk-sdk defaults: 30 bps swap fee + 1-minute EMA books
   // (emaHalfLifeMs / directionalEmaHalfLifeMs / curveDepthEmaHalfLifeMs = 60_000).
   const config = defaultMarketLaunchConfig({
@@ -588,13 +607,12 @@ export async function graduateToDuskMarket(params: {
     directionalEmaHalfLifeMs: 60_000,
     curveDepthEmaHalfLifeMs: 60_000,
   });
-  const paramsHash = await dusk.write.marketParamsHashFor({
-    payer: owner,
-    config,
-    operatorInterestShareBps: 0,
-    oracle: null,
-    bootstrapPriceNad: priceNad.toString(),
-    launchFeeProgressOffset: 0,
+  const symbol = ticker.replace(/[^A-Za-z0-9]/g, "").slice(0, 8) || "TOKEN";
+  const paramsHash = await deriveMarketParamsHash({
+    namespace: "higher.run",
+    label: `${symbol}-${Date.now().toString(36)}`,
+    baseMint: mint,
+    quoteMint: NATIVE_MINT,
   });
   const [market] = deriveMarketAddress(mint, NATIVE_MINT, paramsHash, programId);
 
@@ -607,10 +625,20 @@ export async function graduateToDuskMarket(params: {
     );
     const teamWsol = getAssociatedTokenAddressSync(NATIVE_MINT, teamTreasury, true);
     const rent = await lpMintRent(connection);
+    // Devnet Dusk rejects mismatched base/quote mint decimals for LP checks
+    // (all live Devnet markets are 6/6). WSOL is 9 → base must also be 9.
+    const quoteDecimals = 9; // WSOL
+    if (baseDecimals !== quoteDecimals) {
+      throw new Error(
+        `Dusk market requires matching mint decimals (base=${baseDecimals}, quote=WSOL ${quoteDecimals}). ` +
+          `Redeploy the launchpad with TOKEN_DECIMALS=${quoteDecimals} or use a matching-decimal quote.`
+      );
+    }
+    const lpDecimals = baseDecimals;
     const hooked = (["srlp", "baseHlp", "quoteHlp"] as const).map(() =>
       createHookedLpMintInstructions({
         payer: owner,
-        decimals: 9,
+        decimals: lpDecimals,
         mintAuthority: market,
         transferHookProgramId: programId,
         lamports: rent,
@@ -623,7 +651,6 @@ export async function graduateToDuskMarket(params: {
       hooked.map((mintIx) => mintIx.keypair)
     );
 
-    const symbol = ticker.replace(/[^A-Za-z0-9]/g, "").slice(0, 8) || "TOKEN";
     const meta = (suffix: string, sym: string) => ({
       name: `${symbol} ${suffix}`.slice(0, 32),
       symbol: sym.slice(0, 10),
@@ -650,14 +677,18 @@ export async function graduateToDuskMarket(params: {
         quoteHlp: meta("quote hLP", `${symbol}Q`),
       },
     });
-    const slot = await connection.getSlot("confirmed");
+    const slot = await connection.getSlot("finalized");
     const plan = marketCreationLookupTablePlan({
       payer: owner,
-      recentSlot: slot,
+      recentSlot: Math.max(0, slot - 1),
       initializeMarketInstruction: initIx,
     });
     await sendLegacy(connection, wallet, [plan.createInstruction, ...plan.extendInstructions]);
-    const lookupTable = await waitForLookupTable(connection, plan.address);
+    const lookupTable = await waitForLookupTable(
+      connection,
+      plan.address,
+      plan.addresses.length
+    );
     const { blockhash } = await connection.getLatestBlockhash("confirmed");
     const treasurySetup: TransactionInstruction[] = [];
     if (!(await connection.getAccountInfo(teamWsol))) {
@@ -819,7 +850,8 @@ export async function sendDuskOpenLeverageTx(params: {
   } = params;
   const owner = wallet.publicKey;
   if (!(marginUi > 0)) throw new Error("Enter margin");
-  const lev = Math.max(1, leverage);
+  // Small safety haircut — UI max already includes CPMM impact.
+  const lev = Math.max(1, leverage * 0.97);
   const dusk = duskFor(connection, wallet);
   const market = await dusk.get.market(snapshot.pair);
   const baseMint = asPubkey(market.baseSide.assetMint);
@@ -1040,6 +1072,7 @@ export async function sendDuskCloseLeverageTx(params: {
   });
 
   const signature = await sendLegacy(connection, wallet, [
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
     ...setup,
     ...closeTx.instructions,
   ]);

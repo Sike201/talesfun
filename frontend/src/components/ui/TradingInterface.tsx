@@ -18,9 +18,7 @@ import {
 import { sendOmnipairAddLiquidityTx } from "@/lib/omnipairLiquidity";
 import {
   fetchOmnipairUserPosition,
-  sendOmnipairBorrowAgainstProjectTx,
   sendOmnipairClosePositionTx,
-  sendOmnipairLeverageStepTx,
   type OmnipairUserPositionView,
 } from "@/lib/omnipairLending";
 import {
@@ -1587,37 +1585,28 @@ function LeveragePanel({
       const marginUi =
         direction === "long" ? marginRequiredSol : marginRequiredToken;
       const useDusk = omnipairPoolSnapshot.protocol === "dusk";
+      if (!useDusk) {
+        toast.error(
+          "This pool is Omnipair V1. Variable leverage needs a Dusk V2 market — open/graduate a new token on Dusk."
+        );
+        return;
+      }
       let sigs: string[] = [];
       let collateralRaw: bigint | undefined;
       let debtRaw: bigint | undefined;
       let duskPositionId: string | undefined;
-      if (useDusk) {
-        const opened = await sendDuskOpenLeverageTx({
-          connection,
-          wallet,
-          snapshot: omnipairPoolSnapshot,
-          direction,
-          marginUi,
-          leverage: levUsed,
-          slippagePercent: 15,
-        });
-        sigs = opened.sigs;
-        debtRaw = opened.debtRaw;
-        duskPositionId = opened.positionId;
-      } else {
-        const opened = await sendOmnipairLeverageStepTx({
-          connection,
-          wallet,
-          snapshot: omnipairPoolSnapshot,
-          direction,
-          marginUi,
-          leverage: levUsed,
-          slippagePercent: 15,
-        });
-        sigs = opened.sigs;
-        collateralRaw = opened.collateralRaw;
-        debtRaw = opened.debtRaw;
-      }
+      const opened = await sendDuskOpenLeverageTx({
+        connection,
+        wallet,
+        snapshot: omnipairPoolSnapshot,
+        direction,
+        marginUi,
+        leverage: levUsed,
+        slippagePercent: 15,
+      });
+      sigs = opened.sigs;
+      debtRaw = opened.debtRaw;
+      duskPositionId = opened.positionId;
       const primarySig = sigs[sigs.length - 1] || sigs[0];
       // Persist fillable leverage, not the pre-clip slider ask.
       let effLev = displayLev;
@@ -2437,34 +2426,27 @@ function BorrowPanel({
         signAllTransactions: walletAdapter.signAllTransactions!.bind(walletAdapter),
       } as AnchorWallet;
       const useDusk = omnipairPoolSnapshot.protocol === "dusk";
+      if (!useDusk) {
+        toast.error(
+          "This pool is Omnipair V1. Isolated borrow needs a Dusk V2 market — open/graduate a new token on Dusk."
+        );
+        return;
+      }
       let borrowSig: string;
       let addedCollateralRaw: bigint;
       let borrowedSolUi: number;
       let duskPositionId: string | undefined;
-      if (useDusk) {
-        const opened = await sendDuskBorrowTx({
-          connection,
-          wallet,
-          snapshot: omnipairPoolSnapshot,
-          collateralTokenUi: coll,
-          borrowSolUi: borrowSol,
-        });
-        borrowSig = opened.signature;
-        addedCollateralRaw = opened.addedCollateralRaw;
-        borrowedSolUi = opened.borrowedSolUi;
-        duskPositionId = opened.positionId;
-      } else {
-        const opened = await sendOmnipairBorrowAgainstProjectTx({
-          connection,
-          wallet,
-          snapshot: omnipairPoolSnapshot,
-          collateralTokenUi: coll,
-          borrowSolUi: borrowSol,
-        });
-        borrowSig = opened.borrowSig;
-        addedCollateralRaw = opened.addedCollateralRaw;
-        borrowedSolUi = opened.borrowedSolUi;
-      }
+      const opened = await sendDuskBorrowTx({
+        connection,
+        wallet,
+        snapshot: omnipairPoolSnapshot,
+        collateralTokenUi: coll,
+        borrowSolUi: borrowSol,
+      });
+      borrowSig = opened.signature;
+      addedCollateralRaw = opened.addedCollateralRaw;
+      borrowedSolUi = opened.borrowedSolUi;
+      duskPositionId = opened.positionId;
       const dec = omnipairPoolSnapshot.projectTokenDecimals ?? 6;
       const addedUi = Number(addedCollateralRaw) / 10 ** dec;
       toast.success(

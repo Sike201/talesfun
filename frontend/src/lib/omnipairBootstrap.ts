@@ -1275,12 +1275,12 @@ export async function sendBootstrapOmnipairPoolTx(params: {
   /** Log full Omnipair `initialize` account list (index, label, pubkey, flags). */
   logAccountMetas?: boolean;
 }): Promise<string> {
-  const duskProgramId = new PublicKey(
-    process.env.NEXT_PUBLIC_DUSK_PROGRAM_ID ||
-      process.env.NEXT_PUBLIC_OMNIPAIR_PROGRAM_ID ||
-      "DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj"
+  const { resolveDuskProgramId } = await import("./duskProgramId");
+  const duskProgramId = new PublicKey(resolveDuskProgramId());
+  const duskDeployed = await params.connection.getAccountInfo(
+    duskProgramId,
+    "confirmed"
   );
-  const duskDeployed = await params.connection.getAccountInfo(duskProgramId, "confirmed");
   if (duskDeployed?.executable) {
     const { graduateToDuskMarket } = await import("./duskMarket");
     return graduateToDuskMarket({
@@ -1290,6 +1290,18 @@ export async function sendBootstrapOmnipairPoolTx(params: {
       ticker: params.ticker,
       lpUri: params.lpUri,
     });
+  }
+
+  const requireDusk =
+    process.env.NEXT_PUBLIC_REQUIRE_DUSK === "1" ||
+    process.env.REQUIRE_DUSK === "1" ||
+    process.env.NEXT_PUBLIC_NETWORK === "devnet";
+  if (requireDusk) {
+    throw new Error(
+      `Dusk V2 program ${duskProgramId.toBase58()} is not executable on this RPC. ` +
+        `Refusing Omnipair V1 bootstrap — variable leverage/borrow need Dusk. ` +
+        `Set NEXT_PUBLIC_DUSK_PROGRAM_ID to the cluster's Dusk id (devnet docs: 9gEvWS1V…).`
+    );
   }
 
   console.info(

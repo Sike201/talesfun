@@ -1007,10 +1007,8 @@ export async function buildOmnipairSwapIxs(
 export async function sendOmnipairSwapTx(
   params: SendOmnipairSwapTxParams
 ): Promise<OmnipairSwapTxResult> {
-  const duskProgramId = new PublicKey(
-    process.env.NEXT_PUBLIC_DUSK_PROGRAM_ID ||
-      "DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj"
-  );
+  const { resolveDuskProgramId } = await import("./duskProgramId");
+  const duskProgramId = new PublicKey(resolveDuskProgramId());
   const duskDeployed = await params.connection.getAccountInfo(
     duskProgramId,
     "confirmed"

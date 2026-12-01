@@ -179,9 +179,10 @@ export function maxLeverageFromBorrowHeadroom(params: {
     referenceDepthSol: L,
     sideBookCollateralSol: sideBook > 0 ? sideBook : undefined,
     borrowHeadroomSol: headroomSol,
+    impactReserveSol: Math.max(cashReserveSol, reserveSol * 0.5),
   });
-  // Omnipair V2 isolated leverage: max is the size-band / utilization solve
-  // (tiny margin → up to 10×). Do not flatten this with a one-loop CF cap.
+  // Omnipair V2 isolated leverage: size-band IM ∩ cash ∩ CPMM impact.
+  // Tiny margin vs deep pool → high L; large margin / thin pool → lower L.
   void params.protocol;
   return Math.max(1, sizeFit);
 }

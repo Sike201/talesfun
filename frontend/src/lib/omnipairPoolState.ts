@@ -320,10 +320,8 @@ export async function fetchOmnipairPoolSnapshot(
     return { ok: false, message: "Invalid pair or mint address" };
   }
 
-  const duskProgramId = new PublicKey(
-    process.env.NEXT_PUBLIC_DUSK_PROGRAM_ID ||
-      "DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj"
-  );
+  const { resolveDuskProgramId } = await import("./duskProgramId");
+  const duskProgramId = new PublicKey(resolveDuskProgramId());
   const duskDeployed = await connection.getAccountInfo(duskProgramId, "confirmed");
   if (duskDeployed?.executable) {
     try {
