@@ -1,0 +1,65 @@
+# Hobby Vercel only allows daily crons. These Actions replace the old */2 and */5
+# schedules so liquidations + Omnipair trade indexing keep running without Pro/VPS.
+name: Tales keepers
+
+on:
+  schedule:
+    # GitHub may delay a few minutes; every 5m is the practical free-tier cadence.
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: tales-keepers
+  cancel-in-progress: false
+
+jobs:
+  liquidate:
+    name: Liquidation keeper
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Scan & liquidate graduated pools
+        env:
+          OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON: ${{ secrets.OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON }}
+          NEXT_PUBLIC_SOLANA_RPC_URL: ${{ secrets.NEXT_PUBLIC_SOLANA_RPC_URL }}
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          NEXT_PUBLIC_OMNIPAIR_PROGRAM_ID: ${{ secrets.NEXT_PUBLIC_OMNIPAIR_PROGRAM_ID }}
+          NEXT_PUBLIC_PROGRAM_ID: ${{ secrets.NEXT_PUBLIC_PROGRAM_ID }}
+        run: npx tsx scripts/tales-liquidation-keeper.ts --all --once
+
+  index-omnipair-trades:
+    name: Omnipair trade indexer
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Index Omnipair swaps into trades
+        env:
+          NEXT_PUBLIC_SOLANA_RPC_URL: ${{ secrets.NEXT_PUBLIC_SOLANA_RPC_URL }}
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          NEXT_PUBLIC_OMNIPAIR_PROGRAM_ID: ${{ secrets.NEXT_PUBLIC_OMNIPAIR_PROGRAM_ID }}
+          NEXT_PUBLIC_PROGRAM_ID: ${{ secrets.NEXT_PUBLIC_PROGRAM_ID }}
+        run: npx tsx scripts/devnet-index-omnipair-trades.ts

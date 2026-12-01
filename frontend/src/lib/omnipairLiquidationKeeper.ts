@@ -12,8 +12,9 @@
  * On clusters without Dusk, Tales still calls Omnipair V1 `liquidate` on
  * `OMNIPAIR_PROGRAM_ID`. New pools bootstrap with the V2 1-minute half-life.
  * Usable from:
- *   - Vercel Cron / API route (`/api/keeper/liquidate`) — zero VPS required
- *   - Standalone CLI (`scripts/tales-liquidation-keeper.ts`)
+ *   - GitHub Actions (`.github/workflows/tales-keepers.yml`) — primary, free cadence
+ *   - API route (`/api/keeper/liquidate`) — daily Vercel Hobby backup + manual
+ *   - Standalone CLI (`scripts/tales-liquidation-keeper.ts --all --once`)
  */
 import { AnchorProvider, BN, Program } from "@coral-xyz/anchor";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";

@@ -1,7 +1,10 @@
 /**
- * Zero-VPS Vercel Cron / HTTP endpoint for Tales Omnipair V1 liquidations.
+ * HTTP endpoint for Tales Omnipair V1 liquidations.
  *
- * Schedule in `vercel.json` (e.g. every 1–5 min) or trigger manually via:
+ * Primary schedule: GitHub Actions (`.github/workflows/tales-keepers.yml`) every ~5m
+ * — Vercel Hobby only allows daily crons, so `vercel.json` keeps a daily backup only.
+ *
+ * Manual / backup:
  *   GET /api/keeper/liquidate?pair=<pair>&mint=<mint>&dryRun=1
  *
  * When `CRON_SECRET` is set in env, requires `Authorization: Bearer <CRON_SECRET>`.
