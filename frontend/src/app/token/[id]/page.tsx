@@ -91,19 +91,27 @@ function tradesFromLocalHistory(mint: string): Trade[] {
   return readLocalTradeHistory(mint).map((row, i) => {
     const solRaw = Number(row.sol_amount_raw ?? 0);
     const tokenRaw = Number(row.token_amount_raw ?? 0);
-    const price =
+    let solAmount = Number.isFinite(solRaw) ? solRaw / 1e9 : 0;
+    const tokenAmount = Number.isFinite(tokenRaw) ? tokenRaw / 1e6 : 0;
+    let price =
       typeof row.price_sol === "number" && row.price_sol > 0
         ? row.price_sol
-        : tokenRaw > 0
-          ? solRaw / 1e9 / (tokenRaw / 1e6)
+        : tokenAmount > 0 && solAmount >= 1e-6
+          ? solAmount / tokenAmount
           : 0;
+    // Dust sol invents junk unit prices — clear so UI can use live spot.
+    if (solAmount > 0 && solAmount < 1e-6) {
+      price = 0;
+    } else if (solAmount < 1e-8 && tokenAmount > 0 && price > 1e-14) {
+      solAmount = tokenAmount * price;
+    }
     return {
       id: row.signature || `local-${i}`,
       tokenMint: mint,
       trader: row.wallet ?? "",
       type: activityTypeFromSide(row.side),
-      solAmount: Number.isFinite(solRaw) ? solRaw / 1e9 : 0,
-      tokenAmount: Number.isFinite(tokenRaw) ? tokenRaw / 1e6 : 0,
+      solAmount,
+      tokenAmount,
       price,
       timestamp: new Date(row.timestamp),
       txSignature: row.signature,
@@ -145,13 +153,27 @@ function mergeApiAndLocalTrades(apiRows: Trade[], mint: string): Trade[] {
   });
 }
 
-function mapTradeHistoryRow(row: TradeHistoryRow): Trade {
+function mapTradeHistoryRow(row: TradeHistoryRow, tokenDecimals = 6): Trade {
   const solRaw = Number(row.sol_amount_raw ?? 0);
   const tokenRaw = Number(row.token_amount_raw ?? 0);
-  const priceSol =
+  const dec = Math.max(0, Math.min(12, tokenDecimals || 6));
+  const scale = 10 ** dec;
+  let solAmount = Number.isFinite(solRaw) ? solRaw / 1e9 : 0;
+  const tokenAmount = Number.isFinite(tokenRaw) ? tokenRaw / scale : 0;
+  let priceSol =
     typeof row.price_sol === "number" && Number.isFinite(row.price_sol)
       ? row.price_sol
       : Number(row.price_sol);
+  if (!(Number.isFinite(priceSol) && priceSol > 0)) {
+    priceSol =
+      tokenAmount > 0 && solAmount >= 1e-6 ? solAmount / tokenAmount : 0;
+  }
+  // Dust SOL (e.g. 1 lamport) invents junk unit prices — clear so UI uses spot.
+  if (solAmount > 0 && solAmount < 1e-6) {
+    priceSol = 0;
+  } else if (solAmount < 1e-8 && tokenAmount > 0 && priceSol > 1e-14) {
+    solAmount = tokenAmount * priceSol;
+  }
   const src =
     row.source === "omnipair"
       ? "omnipair"
@@ -163,8 +185,8 @@ function mapTradeHistoryRow(row: TradeHistoryRow): Trade {
     tokenMint: row.mint,
     trader: row.wallet ?? "",
     type: activityTypeFromSide(row.side),
-    solAmount: Number.isFinite(solRaw) ? solRaw / 1e9 : 0,
-    tokenAmount: Number.isFinite(tokenRaw) ? tokenRaw / 1e6 : 0,
+    solAmount,
+    tokenAmount,
     price: Number.isFinite(priceSol) ? priceSol : 0,
     timestamp: new Date(row.timestamp),
     txSignature: row.signature,

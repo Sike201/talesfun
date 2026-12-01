@@ -4,6 +4,11 @@ import { useMemo } from "react";
 import { ArrowUpRight } from "lucide-react";
 import type { Trade, TradeActivityType } from "@/types";
 import { cn, formatNumber, shortenAddress } from "@/lib/utils";
+import {
+  isDustTrade,
+  tradeValueSol,
+  tradeValueUsd,
+} from "@/lib/tradeActivityValue";
 
 function tradeTimeMs(d: Date | string | number): number {
   const n = d instanceof Date ? d.getTime() : new Date(d).getTime();
@@ -67,14 +72,12 @@ function activityTone(type: TradeActivityType): string {
   switch (type) {
     case "buy":
     case "long":
-      return "bg-emerald-500/15 text-emerald-400";
+    case "close_long":
+      return "bg-emerald-500/15 text-emerald-300";
     case "sell":
     case "short":
-      return "bg-red-500/12 text-red-400";
-    case "close_long":
-      return "bg-emerald-500/10 text-emerald-300/90";
     case "close_short":
-      return "bg-red-500/10 text-red-300/90";
+      return "bg-red-500/15 text-red-300";
     case "borrow":
     case "close_borrow":
     case "repay":
@@ -86,10 +89,32 @@ function activityTone(type: TradeActivityType): string {
   }
 }
 
+function ActivityIcon({ type }: { type: TradeActivityType }) {
+  const src = activityIconSrc(type);
+  return (
+    <span
+      aria-hidden
+      className="inline-block size-[11px] shrink-0 bg-current"
+      style={{
+        WebkitMaskImage: `url(${src})`,
+        maskImage: `url(${src})`,
+        WebkitMaskSize: "contain",
+        maskSize: "contain",
+        WebkitMaskRepeat: "no-repeat",
+        maskRepeat: "no-repeat",
+        WebkitMaskPosition: "center",
+        maskPosition: "center",
+      }}
+    />
+  );
+}
+
 type Props = {
   ticker: string;
   trades: Trade[];
   solUsd: number | null;
+  /** Live mid (SOL per token) for value fallback when sol_amount is missing. */
+  spotSol?: number | null;
   loading?: boolean;
 };
 
@@ -97,105 +122,97 @@ export default function TokenGraduatedActivity({
   ticker,
   trades,
   solUsd,
+  spotSol = null,
   loading = false,
 }: Props) {
   const sorted = useMemo(
     () =>
-      [...trades].sort(
-        (a, b) => tradeTimeMs(b.timestamp) - tradeTimeMs(a.timestamp)
-      ),
+      [...trades]
+        .filter(t => !isDustTrade(t))
+        .sort((a, b) => tradeTimeMs(b.timestamp) - tradeTimeMs(a.timestamp)),
     [trades]
   );
 
   return (
     <div className="token-activity-table-wrap">
-        <div className="token-activity-cols hidden sm:grid">
-          <span>Time</span>
-          <span>Action</span>
-          <span>Value</span>
-          <span>{ticker}</span>
-          <span className="text-right">Trader</span>
-        </div>
+      <div className="token-activity-cols hidden sm:grid">
+        <span>Time</span>
+        <span>Action</span>
+        <span>Value</span>
+        <span>{ticker}</span>
+        <span className="text-right">Trader</span>
+      </div>
 
-        <div className="max-h-[420px] overflow-y-auto scrollbar-hide">
-          {sorted.length > 0 ? (
-            sorted.map(trade => {
-              const valueUsd =
-                solUsd != null && solUsd > 0 && trade.solAmount > 0
-                  ? trade.solAmount * solUsd
-                  : null;
-              return (
-                <div key={trade.id} className="token-activity-row sm:grid">
-                  <span className="tabular-nums text-white/45">
-                    {formatActivityTime(trade.timestamp)}
-                  </span>
-                  <span>
-                    <span
-                      className={cn(
-                        "inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-semibold",
-                        activityTone(trade.type)
-                      )}
-                    >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={activityIconSrc(trade.type)}
-                        alt=""
-                        width={11}
-                        height={11}
-                        className="size-[11px] shrink-0 opacity-85"
-                      />
-                      {activityLabel(trade)}
-                    </span>
-                  </span>
-                  <span className="font-medium tabular-nums text-white/85">
-                    {valueUsd != null
-                      ? valueUsd >= 0.01
-                        ? `$${valueUsd.toFixed(2)}`
-                        : `$${valueUsd.toFixed(4)}`
-                      : trade.solAmount > 0
-                        ? `${trade.solAmount.toFixed(4)} SOL`
-                        : "—"}
-                  </span>
-                  <span className="tabular-nums text-white/60">
-                    {trade.tokenAmount > 0 ? (
-                      <>
-                        {formatNumber(trade.tokenAmount)}{" "}
-                        <span className="text-white/40">{ticker}</span>
-                      </>
-                    ) : (
-                      "—"
+      <div className="max-h-[420px] overflow-y-auto scrollbar-hide">
+        {sorted.length > 0 ? (
+          sorted.map(trade => {
+            const valueUsd = tradeValueUsd(trade, solUsd, spotSol);
+            const valueSol = tradeValueSol(trade, spotSol);
+            return (
+              <div key={trade.id} className="token-activity-row sm:grid">
+                <span className="tabular-nums text-white/45">
+                  {formatActivityTime(trade.timestamp)}
+                </span>
+                <span>
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-semibold",
+                      activityTone(trade.type)
                     )}
+                  >
+                    <ActivityIcon type={trade.type} />
+                    {activityLabel(trade)}
                   </span>
-                  <span className="flex items-center justify-end gap-2">
-                    <span
-                      className="truncate font-mono text-[11px] text-white/40"
-                      title={trade.trader}
+                </span>
+                <span className="font-medium tabular-nums text-white/85">
+                  {valueUsd != null && valueUsd > 0
+                    ? valueUsd >= 0.01
+                      ? `$${valueUsd.toFixed(2)}`
+                      : `$${valueUsd.toFixed(4)}`
+                    : valueSol > 0
+                      ? `${valueSol.toFixed(4)} SOL`
+                      : "—"}
+                </span>
+                <span className="tabular-nums text-white/60">
+                  {trade.tokenAmount > 0 ? (
+                    <>
+                      {formatNumber(trade.tokenAmount)}{" "}
+                      <span className="text-white/40">{ticker}</span>
+                    </>
+                  ) : (
+                    "—"
+                  )}
+                </span>
+                <span className="flex items-center justify-end gap-2">
+                  <span
+                    className="truncate font-mono text-[11px] text-white/40"
+                    title={trade.trader}
+                  >
+                    {trade.trader ? shortenAddress(trade.trader) : "—"}
+                  </span>
+                  {trade.txSignature ? (
+                    <a
+                      href={`https://solscan.io/tx/${trade.txSignature}?cluster=devnet`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="shrink-0 text-white/30 transition-colors hover:text-white/70"
+                      aria-label="View transaction"
                     >
-                      {trade.trader ? shortenAddress(trade.trader) : "—"}
-                    </span>
-                    {trade.txSignature ? (
-                      <a
-                        href={`https://solscan.io/tx/${trade.txSignature}?cluster=devnet`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="shrink-0 text-white/30 transition-colors hover:text-white/70"
-                        aria-label="View transaction"
-                      >
-                        <ArrowUpRight size={13} />
-                      </a>
-                    ) : null}
-                  </span>
-                </div>
-              );
-            })
-          ) : (
-            <p className="px-1 py-14 text-center text-sm text-white/40">
-              {loading
-                ? "Loading activity…"
-                : "No on-chain activity yet. Swaps, leverage, and borrows show up here as they land."}
-            </p>
-          )}
-        </div>
+                      <ArrowUpRight size={13} />
+                    </a>
+                  ) : null}
+                </span>
+              </div>
+            );
+          })
+        ) : (
+          <p className="px-1 py-14 text-center text-sm text-white/40">
+            {loading
+              ? "Loading activity…"
+              : "No on-chain activity yet. Swaps, leverage, and borrows show up here as they land."}
+          </p>
+        )}
+      </div>
     </div>
   );
 }

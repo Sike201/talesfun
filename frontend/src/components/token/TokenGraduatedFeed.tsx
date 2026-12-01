@@ -133,6 +133,7 @@ export default function TokenGraduatedFeed({
             ticker={token.ticker}
             trades={trades}
             solUsd={solUsd}
+            spotSol={spotSol}
             loading={tradesLoading}
           />
         ) : (

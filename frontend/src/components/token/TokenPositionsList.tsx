@@ -37,6 +37,11 @@ import {
 } from "@/lib/positionMetrics";
 import { FieldHint, LabelWithHint } from "@/components/ui/FieldHint";
 import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
+import {
+  isDustTrade,
+  tradeValueSol,
+  tradeValueUsd,
+} from "@/lib/tradeActivityValue";
 import ClosePositionModal, {
   formatCompactMcap,
 } from "@/components/token/ClosePositionModal";
@@ -54,7 +59,7 @@ type Props = {
   onCountChange?: (count: number) => void;
 };
 
-const SOL_ICON = "/icons/sol.svg?v=2";
+const SOL_ICON = "/icons/sol.svg?v=3";
 
 function ToLiqRing({ pct }: { pct: number }) {
   const r = 7;
@@ -448,7 +453,13 @@ export default function TokenPositionsList({
             t.type === "sell" ||
             t.type === "long" ||
             t.type === "short" ||
-            t.type === "borrow")
+            t.type === "borrow" ||
+            t.type === "close_long" ||
+            t.type === "close_short" ||
+            t.type === "close_borrow" ||
+            t.type === "repay" ||
+            t.type === "liquidate") &&
+          !isDustTrade(t)
       )
       .slice(0, 50);
   }, [trades, connectedWallet]);
@@ -934,8 +945,10 @@ export default function TokenPositionsList({
                   Borrow {borrowedSol > 0 ? borrowedSol.toFixed(3) : "—"} SOL
                 </span>
                 <span className="flex items-center gap-2 text-[11px] tabular-nums">
-                  <span className="text-white/55">Owes {formatUSD(owes)}</span>
-                  <span className="text-white/35">· {formatUSD(value)} coll.</span>
+                  <span className="text-white/55">Owes {formatUSD(Math.max(0, owes))}</span>
+                  <span className="text-white/35">
+                    · {formatUSD(Math.max(0, value))} coll.
+                  </span>
                   {risk ? (
                     <span className="text-white/35">
                       · {Math.round(risk.toLiquidationPct)}% buffer
@@ -1014,18 +1027,10 @@ export default function TokenPositionsList({
                     <button
                       type="button"
                       disabled={busy || !omnipairPoolSnapshot}
-                      className="rounded-lg bg-white px-3.5 py-1.5 text-[11px] font-semibold text-black hover:brightness-95 disabled:opacity-40"
-                      onClick={() => setCloseTarget(p)}
-                    >
-                      {busy ? "Closing…" : "Close loan"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy || !omnipairPoolSnapshot}
                       className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
                       onClick={() => void onRepay(p)}
                     >
-                      Repay
+                      Repay debt
                     </button>
                     <button
                       type="button"
@@ -1033,7 +1038,7 @@ export default function TokenPositionsList({
                       className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
                       onClick={() => void onWithdraw(p)}
                     >
-                      Withdraw collateral
+                      Withdraw leftover
                     </button>
                   </div>
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -1078,6 +1083,11 @@ export default function TokenPositionsList({
     if (t.type === "long") return "Long";
     if (t.type === "short") return "Short";
     if (t.type === "borrow") return "Borrow";
+    if (t.type === "close_long") return "Close long";
+    if (t.type === "close_short") return "Close short";
+    if (t.type === "close_borrow") return "Close borrow";
+    if (t.type === "repay") return "Repay";
+    if (t.type === "liquidate") return "Liquidate";
     return t.type;
   };
 
@@ -1173,8 +1183,8 @@ export default function TokenPositionsList({
         ) : (
           <div className="max-h-[320px] space-y-0.5 overflow-y-auto scrollbar-hide">
             {mySwaps.map(t => {
-              const usdVal =
-                t.solAmount > 0 && usd > 0 ? t.solAmount * usd : null;
+              const solVal = tradeValueSol(t, spotSol);
+              const usdVal = tradeValueUsd(t, usd, spotSol);
               const actionTone =
                 t.type === "buy" || t.type === "long"
                   ? "text-emerald-400"
@@ -1195,9 +1205,9 @@ export default function TokenPositionsList({
                         {formatNumber(t.tokenAmount)}{" "}
                         <span className="text-white/45">{ticker}</span>
                       </>
-                    ) : t.type === "borrow" && t.solAmount > 0 ? (
+                    ) : t.type === "borrow" && solVal > 0 ? (
                       <>
-                        {t.solAmount.toFixed(4)}{" "}
+                        {solVal.toFixed(4)}{" "}
                         <span className="text-white/45">SOL</span>
                       </>
                     ) : (
@@ -1205,10 +1215,10 @@ export default function TokenPositionsList({
                     )}
                   </span>
                   <span className="hidden tabular-nums text-white/55 sm:block">
-                    {t.solAmount > 0 ? `${t.solAmount.toFixed(4)} SOL` : "—"}
+                    {solVal > 0 ? `${solVal.toFixed(4)} SOL` : "—"}
                   </span>
                   <span className="text-right tabular-nums text-white/70">
-                    {usdVal != null
+                    {usdVal != null && usdVal > 0
                       ? usdVal >= 0.01
                         ? formatUSD(usdVal)
                         : `$${usdVal.toFixed(4)}`

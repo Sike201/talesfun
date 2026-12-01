@@ -2472,10 +2472,10 @@ export async function sendOmnipairClosePositionTx(params: {
     Number(debtSol) / 1e9 +
     (Number(debtProject) / scale) * snapshot.spotPriceSol;
   const equitySol = Math.max(0, collValueSol - debtValueSol);
-  // Short residual is always the debt token (Omnipair V2 / dusk-sdk).
-  // Long/borrow residual is SOL (long) or TOKEN (borrow repay+withdraw).
+  // Borrow returns earlier with TOKEN. Here direction is narrowed to long|short.
+  // Short residual = debt token (Omnipair V2); long residual = SOL.
   const receivedSymbol: "SOL" | "TOKEN" =
-    direction === "short" ? "TOKEN" : direction === "borrow" ? "TOKEN" : "SOL";
+    direction === "short" ? "TOKEN" : "SOL";
   const receivedUi =
     receivedSymbol === "TOKEN"
       ? tokDelta > 0

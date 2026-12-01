@@ -653,7 +653,7 @@ function formatSwapAmountInput(n: number, maxDecimals: number): string {
   return floored.toFixed(maxDecimals).replace(/\.?0+$/, "");
 }
 
-const SOL_TOKEN_ICON = "/icons/sol.svg?v=2";
+const SOL_TOKEN_ICON = "/icons/sol.svg?v=3";
 
 function SwapTokenChip({
   symbol,
@@ -1633,11 +1633,37 @@ function LeveragePanel({
     const solBefore = solBalanceLamports / 1e9;
     const tokBefore = walletTokens;
     try {
+      // Isolate long vs borrow when both share one Omnipair PDA.
+      const stored = listOpenPositions(token.mint).find(p => p.id === closing.id);
+      const walletKey = wallet.publicKey.toBase58().toLowerCase();
+      const siblingLoan = listOpenPositions(token.mint).find(
+        p =>
+          p.wallet.toLowerCase() === walletKey &&
+          p.kind === "loan" &&
+          p.id !== closing.id
+      );
+      const siblingLong = listOpenPositions(token.mint).find(
+        p =>
+          p.wallet.toLowerCase() === walletKey &&
+          p.kind === "trade" &&
+          p.direction === "long" &&
+          p.id !== closing.id
+      );
+      const isLoan = stored?.kind === "loan";
+      const sharesLongLeg =
+        (isLoan && !!siblingLong) ||
+        (!isLoan && closing.direction === "long" && !!siblingLoan);
+      const sliceColl = stored?.collateralRaw;
+      const sliceDebt = stored?.debtRaw;
       const result = await sendOmnipairClosePositionTx({
         connection,
         wallet,
         snapshot: omnipairPoolSnapshot,
-        direction: closing.direction,
+        direction: isLoan ? "borrow" : closing.direction,
+        targetCollateralRaw:
+          sharesLongLeg && sliceColl ? BigInt(sliceColl) : undefined,
+        targetDebtRaw:
+          sharesLongLeg && sliceDebt ? BigInt(sliceDebt) : undefined,
       });
       if (result.alreadyClosed && result.sigs.length === 0) {
         dismissOpenPosition(closing.id);
