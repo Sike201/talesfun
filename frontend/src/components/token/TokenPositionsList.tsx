@@ -344,6 +344,19 @@ export default function TokenPositionsList({
     // Never infer synthetic "long" from debt-only state. Borrow positions can carry
     // SOL debt and must not be rendered as leverage longs unless explicitly opened.
     if (!isShort) return [];
+    const collSolRaw = NATIVE_MINT.equals(onChain.token0)
+      ? onChain.collateral0
+      : onChain.collateral1;
+    // Prefer a historical short open from Activity for entry spot; else mark.
+    const openShort = trades
+      .filter(
+        t =>
+          t.type === "short" &&
+          t.trader?.toLowerCase() === connectedWallet.toLowerCase() &&
+          t.price > 0
+      )
+      .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())[0];
+    const entrySpot = openShort?.price || spotSol;
     return [
       {
         id: "onchain-trade",
@@ -352,14 +365,22 @@ export default function TokenPositionsList({
         kind: "trade" as const,
         direction: "short" as const,
         leverage: 0,
+        // Synthetic short: margin is SOL collateral (not tokens). Stash as SOL
+        // so longMargin-style paths don't apply; executable PnL uses on-chain
+        // quote collateral when token margin is 0.
         marginUi: 0,
-        entrySpotSol: spotSol,
+        entrySpotSol: entrySpot,
         entrySolUsd: usd,
-        signature: "",
-        openedAt: new Date().toISOString(),
+        signature: openShort?.txSignature || "",
+        openedAt: openShort?.timestamp?.toISOString?.() || new Date().toISOString(),
+        // Hint for exposure / close sizing
+        borrowSolUi: undefined,
+        collateralRaw: collSolRaw.toString(),
+        debtRaw: debtProject.toString(),
       },
     ];
   }, [
+    trades,
     tradeRows,
     onChain,
     omnipairPoolSnapshot,

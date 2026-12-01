@@ -225,19 +225,41 @@ export function executableTradePnlUsd(params: {
       solUsd,
       totalSupply,
     });
-    const equityUsd = q.receiveUi * solUsd;
+    const equityUsd =
+      q.receiveSymbol === "SOL"
+        ? q.receiveUi * solUsd
+        : q.receiveUi * spotSol * solUsd;
     const entrySolUsd = pos.entrySolUsd > 0 ? pos.entrySolUsd : solUsd;
+    const dir = pos.kind === "loan" ? "borrow" : pos.direction;
     let marginCostUsd =
-      pos.direction === "long"
+      dir === "long" || dir === "borrow"
         ? (() => {
             const sol = longMarginSolUi(pos);
-            return sol > 0 ? sol * solUsd : equityUsd;
+            // Long/borrow without local margin: treat posted token collateral
+            // value at entry spot as cost basis when available; else equity.
+            if (sol > 0) return sol * solUsd;
+            if (
+              dir === "borrow" &&
+              q.collateralSymbol === "TOKEN" &&
+              q.collateralUi > 0 &&
+              pos.entrySpotSol > 0
+            ) {
+              return q.collateralUi * pos.entrySpotSol * entrySolUsd;
+            }
+            return equityUsd;
           })()
         : (() => {
+            // Short: prefer local token margin × entry spot; else on-chain SOL
+            // collateral posted (real margin). Never fall back to equity alone
+            // or underwater shorts always show +$0.
             const tok = shortMarginTokenUi(pos);
-            return tok > 0 && pos.entrySpotSol > 0
-              ? tok * pos.entrySpotSol * entrySolUsd
-              : equityUsd;
+            if (tok > 0 && pos.entrySpotSol > 0) {
+              return tok * pos.entrySpotSol * entrySolUsd;
+            }
+            if (q.collateralSymbol === "SOL" && q.collateralUi > 0) {
+              return q.collateralUi * solUsd;
+            }
+            return equityUsd;
           })();
     marginCostUsd = clampEntryToEquity(marginCostUsd, equityUsd);
     const pnlUsd = equityUsd - marginCostUsd;
