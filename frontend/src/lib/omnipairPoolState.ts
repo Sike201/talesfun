@@ -60,6 +60,16 @@ export type OmnipairPoolSnapshot = {
   utilizationProject?: number;
   /** On-chain program that owns this market account. */
   protocol?: "dusk" | "v1";
+  /**
+   * Gross leverage collateral on the quote (SOL) side — crowding book E for longs.
+   * SOL UI units. Dusk markets only.
+   */
+  leverageQuoteCollateralSol?: number;
+  /**
+   * Gross leverage collateral on the base (project) side — crowding book E for shorts.
+   * SOL-notional UI units. Dusk markets only.
+   */
+  leverageBaseCollateralSol?: number;
 };
 
 export type FetchOmnipairPoolSnapshotResult =

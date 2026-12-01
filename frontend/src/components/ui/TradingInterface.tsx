@@ -43,11 +43,12 @@ import { BN } from "@coral-xyz/anchor";
 import { useSolUsd } from "@/hooks/useSolUsd";
 import {
   clampLeverage,
+  estimateLiquidationPriceUsd,
   leverageReferenceDepthSol,
   MIN_LEVERAGE,
-  poolMaxLeverage,
   poolMaxMarginUi,
   poolSafeCf,
+  sizeBasedMaintenanceMargin,
 } from "@/lib/poolMaxLeverage";
 import {
   estimateLongOpenFlows,
@@ -1221,26 +1222,14 @@ function LeveragePanel({
       : token.currentPrice;
   const usd = solUsd ?? 140;
   const currentPriceUSD = spot * usd;
-  // V2 max: size-band IM × cash/recursive-CF fit. Tiny deposits → higher max;
-  // recomputed whenever SOL/TOKEN deposit changes.
-  const positionNotionalSol =
-    direction === "long"
-      ? Math.max(0, marginNum)
-      : Math.max(0, marginNum) * Math.max(spot, 0);
+  // V2 max: solve IM(c≈m·L) ∩ cash ∩ (V1) recursive CF. Tiny → higher max.
   const referenceDepthSol = leverageReferenceDepthSol({
     reserveSol,
     cashReserveSol,
     utilization: borrowedSideUtil,
   });
-  const sizeBandMaxLev = poolMaxLeverage(reserveSol, {
-    utilization: borrowedSideUtil,
-    fixedCfBps: omnipairPoolSnapshot?.fixedCfBps,
-    positionNotionalSol,
-    referenceDepthSol,
-    cashReserveSol,
-  });
   const poolProtocol = omnipairPoolSnapshot?.protocol ?? "v1";
-  const liquidityMaxLev =
+  const maxLevRaw =
     omnipairPoolSnapshot && marginNum > 0
       ? maxLeverageFromBorrowHeadroom({
           direction,
@@ -1248,11 +1237,8 @@ function LeveragePanel({
           snapshot: omnipairPoolSnapshot,
           protocol: poolProtocol,
         })
-      : sizeBandMaxLev;
-  const maxLev = clampLeverage(
-    Math.min(sizeBandMaxLev, liquidityMaxLev),
-    Math.min(sizeBandMaxLev, liquidityMaxLev)
-  );
+      : 10;
+  const maxLev = clampLeverage(maxLevRaw, maxLevRaw);
   const [leverage, setLeverage] = useState(() =>
     clampLeverage(Math.min(3, maxLev), maxLev)
   );
@@ -1275,6 +1261,7 @@ function LeveragePanel({
           snapshot: omnipairPoolSnapshot,
           marginSol: marginRequiredSol,
           leverage: lockedLev,
+          protocol: poolProtocol,
         })
       : null;
   const shortFlows =
@@ -1286,6 +1273,7 @@ function LeveragePanel({
           snapshot: omnipairPoolSnapshot,
           marginTokenUi: marginRequiredToken,
           leverage: lockedLev,
+          protocol: poolProtocol,
         })
       : null;
   const sizeNum =
@@ -1321,10 +1309,22 @@ function LeveragePanel({
     direction === "long"
       ? marginRequiredSol * usd
       : marginRequiredToken * spot * usd;
-  const liqPrice =
+  const marginSolForIm =
     direction === "long"
-      ? currentPriceUSD * (1 - 1 / Math.max(lockedLev, 1.05) + 0.05)
-      : currentPriceUSD * (1 + 1 / Math.max(lockedLev, 1.05) - 0.05);
+      ? marginRequiredSol
+      : marginRequiredToken * Math.max(spot, 0);
+  const mmForLiq = sizeBasedMaintenanceMargin({
+    positionNotionalSol: marginSolForIm * Math.max(lockedLev, 1),
+    referenceDepthSol,
+  });
+  const liqPrice = estimateLiquidationPriceUsd({
+    direction,
+    entryPriceUsd: currentPriceUSD,
+    leverage: lockedLev,
+    maintenanceMargin: mmForLiq,
+    marginSol: marginSolForIm,
+    referenceDepthSol,
+  });
 
   const openMark = openPos
     ? executableTradePnlUsd({

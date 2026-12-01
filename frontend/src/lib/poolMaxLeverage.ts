@@ -1,15 +1,16 @@
 /**
  * Impact-aware & utilization-aware max leverage / margin from Omnipair docs:
- * https://docs.omnipair.fi/use-cases/leveraging
  * https://beta.omnipair.fi/docs/concepts/isolated-leverage
  * https://beta.omnipair.fi/docs/concepts/dynamic-collateral-factor
  *
- * Constraints:
- * - V2 isolated leverage: max multiple is set by size-based IM bands vs
- *   reference depth L (up to 10× when IM floors at 10%). Smaller size → higher max.
- * - V1 public-borrow CF (poolSafeCf) still gates borrow / LTV UIs — it must NOT
- *   flatten the leverage slider for tiny deposits on thin pools.
- * - Available cash reserve (R_cash = R_virtual - R_debt) caps what can be borrowed.
+ * V2 isolated leverage (open_leverage):
+ * - Margin m in the debt asset, multiplier L → borrow m(L−1), swap mL.
+ * - Size-based IM bands vs reference depth; IM floors at 10% → 10× ceiling.
+ * - Highest multiple ≈ 1/IM where entry equity 1/L just meets IM (idealised).
+ * - Crowding charge A from the side's leverage book E can raise IM further.
+ *
+ * V1 public-borrow CF (poolSafeCf) still gates borrow / LTV UIs — it must NOT
+ * alone flatten the isolated-leverage slider for tiny deposits.
  */
 
 export const PROTOCOL_MAX_LEVERAGE = 10;
@@ -18,6 +19,15 @@ export const MIN_LEVERAGE = 1;
 export const MAX_BORROW_CF = 0.8075;
 /** V2 isolated-leverage IM floor → 10× ceiling when size is tiny vs L. */
 export const ISOLATED_IM_FLOOR = 0.1;
+/** Entry buffer added to MM for IM (docs: 3 percentage points). */
+export const ENTRY_BUFFER = 0.03;
+/** Maintenance band edges as fractions of reference depth L. */
+export const MM_BAND_LO = 0.05;
+export const MM_BAND_HI = 0.15;
+/** Maintenance rates on the three size bands. */
+export const MM_RATE_LO = 0.07;
+export const MM_RATE_MID = 0.12;
+export const MM_RATE_HI = 0.17;
 
 /** Fraction of available cash reserve a single open can borrow against. */
 export const BORROW_CASH_FRAC = 0.25;
@@ -33,7 +43,6 @@ export type PoolDynamicCfOptions = {
 
 /**
  * Utilization-aware & depth-aware borrow CF (public borrow / LTV).
- * Grows smoothly with pool SOL depth and contracts as utilization rises.
  * Do NOT use this alone to cap the isolated-leverage slider.
  */
 export function poolSafeCf(
@@ -45,11 +54,8 @@ export function poolSafeCf(
 
   let baseCf: number;
   if (opts?.fixedCfBps != null && opts.fixedCfBps > 0) {
-    // Fixed CF pool still applies the 5% borrow buffer.
     baseCf = Math.min(MAX_BORROW_CF, (opts.fixedCfBps / 10_000) * 0.95);
   } else {
-    // Smooth logarithmic depth curve from thin devnet pools (0.5 SOL → ~0.28)
-    // to deep pools (5 SOL → ~0.50, 20 SOL → ~0.64, 100+ SOL → ~0.78).
     const logDepth = Math.log10(Math.max(0.25, reserveSol) + 0.5);
     baseCf = Math.min(
       MAX_BORROW_CF,
@@ -57,37 +63,143 @@ export function poolSafeCf(
     );
   }
 
-  // Remaining borrow capacity shrinks as utilization approaches 100%.
   const utilScale = Math.max(0.05, 1 - util * 0.85);
   return Math.min(MAX_BORROW_CF, Math.max(0.08, baseCf * utilScale));
 }
 
-/**
- * Omnipair V2 isolated-leverage size bands (docs worked example):
- * MM = weighted 7%/12%/17% on 0–5% / 5–15% / 15%+ of reference depth L,
- * IM = MM + 3pp (floored at 10%), max multiple ≈ 1/IM.
- * Smaller `positionNotionalSol` vs `referenceDepthSol` → higher max leverage.
- */
-export function sizeBasedMaxLeverage(params: {
-  /** Position collateral notional in SOL terms (c). */
+/** Weighted maintenance dollars W(c) from the three size bands. */
+export function sizeBandMaintenanceWeight(
+  collateral: number,
+  referenceDepth: number
+): number {
+  const L = Math.max(1e-12, referenceDepth);
+  const c = Math.max(0, collateral);
+  const b1 = Math.min(c, MM_BAND_LO * L) * MM_RATE_LO;
+  const b2 = Math.min(Math.max(c - MM_BAND_LO * L, 0), 0.1 * L) * MM_RATE_MID;
+  const b3 = Math.max(c - MM_BAND_HI * L, 0) * MM_RATE_HI;
+  return b1 + b2 + b3;
+}
+
+/** MM rate = W(c)/c (docs round up to whole bps — we keep float + ceil in bps helpers). */
+export function sizeBasedMaintenanceMargin(params: {
   positionNotionalSol: number;
-  /** Reference depth L in SOL terms (≈ collateral-side cash / conservative depth). */
   referenceDepthSol: number;
 }): number {
+  const c = Math.max(0, params.positionNotionalSol);
+  if (!(c > 0)) return MM_RATE_LO;
+  return sizeBandMaintenanceWeight(c, params.referenceDepthSol) / c;
+}
+
+/**
+ * Crowding potential F(E) from the docs:
+ *   S(E) = W(E) + 3%·E
+ *   r(E) = 10% + 0.1·(E/L − 20%)⁺
+ *   F(E) = max(S(E), E·r(E))
+ */
+export function crowdingPotential(params: {
+  bookCollateral: number;
+  referenceDepthSol: number;
+}): number {
+  const E = Math.max(0, params.bookCollateral);
   const L = Math.max(1e-12, params.referenceDepthSol);
+  if (!(E > 0)) return 0;
+  const S = sizeBandMaintenanceWeight(E, L) + ENTRY_BUFFER * E;
+  const over = Math.max(0, E / L - 0.2);
+  const r = 0.1 + 0.1 * over;
+  return Math.max(S, E * r);
+}
+
+/**
+ * Admission charge A and IM for opening collateral c onto book E
+ * (docs: A = max(F_after − F_before, S(c)), IM = max(MM+3%, A/c)).
+ */
+export function sizeBasedInitialMargin(params: {
+  positionNotionalSol: number;
+  referenceDepthSol: number;
+  /** Gross collateral already on this side's leverage book (E). */
+  sideBookCollateralSol?: number;
+}): { mm: number; im: number; admission: number } {
+  const c = Math.max(0, params.positionNotionalSol);
+  const L = Math.max(1e-12, params.referenceDepthSol);
+  const E = Math.max(0, params.sideBookCollateralSol ?? 0);
+  if (!(c > 0)) {
+    return { mm: MM_RATE_LO, im: ISOLATED_IM_FLOOR, admission: 0 };
+  }
+  const mm = sizeBandMaintenanceWeight(c, L) / c;
+  const S = sizeBandMaintenanceWeight(c, L) + ENTRY_BUFFER * c;
+  const Fbefore = crowdingPotential({ bookCollateral: E, referenceDepthSol: L });
+  const Fafter = crowdingPotential({
+    bookCollateral: E + c,
+    referenceDepthSol: L,
+  });
+  const admission = Math.max(Fafter - Fbefore, S);
+  const imFromAdmission = admission / c;
+  const im = Math.max(mm + ENTRY_BUFFER, imFromAdmission, ISOLATED_IM_FLOOR);
+  return { mm, im, admission };
+}
+
+/**
+ * Max multiple for a *known* collateral size c (docs worked-example column).
+ * Idealised: 1/IM, floored at IM≥10% → ≤10×.
+ */
+export function sizeBasedMaxLeverage(params: {
+  positionNotionalSol: number;
+  referenceDepthSol: number;
+  sideBookCollateralSol?: number;
+}): number {
   const c = Math.max(0, params.positionNotionalSol);
   if (!(c > 0)) {
-    // Empty size preview — allow the IM-floor ceiling until margin is entered.
     return Math.min(PROTOCOL_MAX_LEVERAGE, 1 / ISOLATED_IM_FLOOR);
   }
-  const b1 = Math.min(c, 0.05 * L) * 0.07;
-  const b2 = Math.min(Math.max(c - 0.05 * L, 0), 0.1 * L) * 0.12;
-  const b3 = Math.max(c - 0.15 * L, 0) * 0.17;
-  const mm = (b1 + b2 + b3) / c;
-  const im = Math.max(mm + 0.03, ISOLATED_IM_FLOOR);
+  const { im } = sizeBasedInitialMargin(params);
   const raw = 1 / im;
   const capped = Math.min(PROTOCOL_MAX_LEVERAGE, Math.max(MIN_LEVERAGE, raw));
   return Math.round(capped * 10) / 10;
+}
+
+/**
+ * Solve the highest multiplier for margin m (debt-asset deposit).
+ * Idealised open: collateral notional c ≈ m·L, equity fraction 1/L must meet IM(c).
+ * Also respects optional cash borrow headroom (borrow = m·(L−1)).
+ */
+export function maxLeverageForMargin(params: {
+  /** Margin / deposit in debt-asset SOL-notional terms. */
+  marginSol: number;
+  referenceDepthSol: number;
+  sideBookCollateralSol?: number;
+  /** Max debt-asset borrow available (SOL-notional). */
+  borrowHeadroomSol?: number;
+}): number {
+  const m = Math.max(0, params.marginSol);
+  if (!(m > 0)) {
+    return Math.min(PROTOCOL_MAX_LEVERAGE, 1 / ISOLATED_IM_FLOOR);
+  }
+  const Lref = Math.max(1e-12, params.referenceDepthSol);
+  const E = Math.max(0, params.sideBookCollateralSol ?? 0);
+  const headroom =
+    params.borrowHeadroomSol != null && params.borrowHeadroomSol >= 0
+      ? params.borrowHeadroomSol
+      : Number.POSITIVE_INFINITY;
+
+  let best = MIN_LEVERAGE;
+  // 0.1× steps match the UI slider.
+  for (let tenths = PROTOCOL_MAX_LEVERAGE * 10; tenths >= 10; tenths -= 1) {
+    const lev = tenths / 10;
+    const borrow = m * (lev - 1);
+    if (borrow > headroom + 1e-12) continue;
+    const c = m * lev; // idealised post-open collateral notional
+    const { im } = sizeBasedInitialMargin({
+      positionNotionalSol: c,
+      referenceDepthSol: Lref,
+      sideBookCollateralSol: E,
+    });
+    // Entry equity 1/L must cover IM (docs).
+    if (1 / lev + 1e-9 >= im) {
+      best = lev;
+      break;
+    }
+  }
+  return Math.round(best * 10) / 10;
 }
 
 /**
@@ -106,24 +218,25 @@ export function leverageReferenceDepthSol(params: {
       : virtual;
   const base = Math.min(virtual > 0 ? virtual : cash, cash > 0 ? cash : virtual);
   const util = Math.min(1, Math.max(0, params.utilization ?? 0));
-  // Crowding / util softens L (docs: L shrinks when debt-side cash is thin).
   const utilScale = Math.max(0.25, 1 - util * 0.55);
   return Math.max(1e-9, base * utilScale);
 }
 
 /**
  * Max selectable isolated leverage for the UI slider.
- * Driven by V2 size-based IM bands — tiny deposits on thin pools can still
- * reach ~10×. Public-borrow CF is NOT applied as a hard ceiling here.
+ * Driven by V2 size-based IM bands. When `marginSol` is set, solves c≈m·L.
  */
 export function poolMaxLeverage(
   reserveSol: number,
   opts?: PoolDynamicCfOptions & {
-    /** Optional size for V2 isolated IM bands (SOL notional). */
+    /** @deprecated Prefer marginSol — treated as collateral c when marginSol omitted. */
     positionNotionalSol?: number;
-    /** Optional L; defaults to utilization-adjusted reserve. */
+    /** Debt-asset margin (SOL-notional). Enables correct c≈m·L solve. */
+    marginSol?: number;
     referenceDepthSol?: number;
     cashReserveSol?: number | null;
+    sideBookCollateralSol?: number;
+    borrowHeadroomSol?: number;
   }
 ): number {
   const L =
@@ -134,9 +247,20 @@ export function poolMaxLeverage(
           cashReserveSol: opts?.cashReserveSol,
           utilization: opts?.utilization,
         });
+
+  if (opts?.marginSol != null && opts.marginSol > 0) {
+    return maxLeverageForMargin({
+      marginSol: opts.marginSol,
+      referenceDepthSol: L,
+      sideBookCollateralSol: opts.sideBookCollateralSol,
+      borrowHeadroomSol: opts.borrowHeadroomSol,
+    });
+  }
+
   return sizeBasedMaxLeverage({
     positionNotionalSol: opts?.positionNotionalSol ?? 0,
     referenceDepthSol: L,
+    sideBookCollateralSol: opts.sideBookCollateralSol,
   });
 }
 
@@ -146,19 +270,52 @@ export function clampLeverage(lev: number, maxLev: number): number {
   return Math.min(hi, Math.max(MIN_LEVERAGE, Math.round(lev * 10) / 10));
 }
 
+/** Est. long/short liquidation spot from MM (docs health test). */
+export function estimateLiquidationPriceUsd(params: {
+  direction: "long" | "short";
+  entryPriceUsd: number;
+  leverage: number;
+  /** Optional MM override; defaults to size-band MM for c≈m·L. */
+  maintenanceMargin?: number;
+  marginSol?: number;
+  referenceDepthSol?: number;
+}): number {
+  const entry = Math.max(0, params.entryPriceUsd);
+  const lev = Math.max(MIN_LEVERAGE, params.leverage);
+  let mm = params.maintenanceMargin;
+  if (mm == null) {
+    const m = Math.max(0, params.marginSol ?? 0);
+    const L = Math.max(1e-9, params.referenceDepthSol ?? 1);
+    const c = m > 0 ? m * lev : lev; // relative size when margin unknown
+    mm = sizeBasedMaintenanceMargin({
+      positionNotionalSol: c,
+      referenceDepthSol: L,
+    });
+  }
+  mm = Math.min(0.95, Math.max(0.05, mm));
+  // Liquidatable when (V−D)/V ≤ MM → V/D ≤ 1/(1−MM).
+  // At entry V≈m·L, D≈m·(L−1) → move factor from entry.
+  if (params.direction === "long") {
+    // Price drop until equity/V = MM: p_liq/p_entry ≈ (L−1)/(L·(1−MM))
+    const ratio = (lev - 1) / (lev * (1 - mm));
+    return entry * Math.max(0, Math.min(1, ratio));
+  }
+  const ratio = (lev - 1) / (lev * (1 - mm));
+  // Short liquidates on a rise: invert the cushion.
+  const up = 1 + (1 - ratio);
+  return entry * Math.max(1, up);
+}
+
 export type PoolMarginCapsInput = {
   direction: "long" | "short";
   leverage: number;
   spotSol: number;
   reserveSol: number;
-  /** Project-token virtual reserve in UI units */
   reserveProjectUi: number;
   walletTokens: number;
   walletSol: number;
-  /** Optional available cash reserves (defaults to virtual reserves when omitted). */
   cashReserveSol?: number;
   cashReserveProjectUi?: number;
-  /** Optional borrowed-side utilization in [0, 1]. */
   utilization?: number;
   fixedCfBps?: number | null;
 };
@@ -222,7 +379,6 @@ export function poolMaxMarginUi(input: PoolMarginCapsInput): {
     };
   }
 
-  // Short: margin in base (project token). Borrow project tokens, sell into SOL collateral.
   const walletCap = walletTokens > 0 ? walletTokens * 0.98 : 0;
   const impactTok =
     reserveProjectUi > 0
@@ -239,8 +395,7 @@ export function poolMaxMarginUi(input: PoolMarginCapsInput): {
     };
   }
   const bf = Math.min(borrowFraction, shortCf);
-  const maxBorrowTokens =
-    cashProj > 0 ? cashProj * BORROW_CASH_FRAC : 0;
+  const maxBorrowTokens = cashProj > 0 ? cashProj * BORROW_CASH_FRAC : 0;
   const fromBorrow = bf > 0 ? maxBorrowTokens / (bf * 0.85) : 0;
   const maxMargin = Math.min(walletCap, impactTok, fromBorrow);
   return {

@@ -40,8 +40,6 @@ import type { OmnipairPoolSnapshot } from "./omnipairPoolState";
 import { buildOmnipairSwapIxs, quoteOmnipairSwapUi } from "./omnipairSwap";
 import {
   clampLeverage,
-  leverageReferenceDepthSol,
-  poolMaxLeverage,
   poolSafeCf,
 } from "./poolMaxLeverage";
 import {
@@ -812,35 +810,18 @@ export async function sendOmnipairLeverageStepTx(params: {
   if (!(marginUi > 0)) throw new Error("Enter margin");
   const reserveSol =
     Number(snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
-  const cashReserveSol =
-    Number(snapshot.cashReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
   const spot = snapshot.spotPriceSol;
   if (!(spot > 0)) throw new Error("Pool spot unavailable");
   const borrowedUtil =
     direction === "long"
       ? snapshot.utilizationSol
       : snapshot.utilizationProject;
-  const positionNotionalSol =
-    direction === "long" ? marginUi : marginUi * spot;
-  const referenceDepthSol = leverageReferenceDepthSol({
-    reserveSol,
-    cashReserveSol,
-    utilization: borrowedUtil,
-  });
-  const sizeBandMax = poolMaxLeverage(reserveSol, {
-    utilization: borrowedUtil,
-    fixedCfBps: snapshot.fixedCfBps,
-    positionNotionalSol,
-    referenceDepthSol,
-    cashReserveSol,
-  });
-  const liquidityMax = maxLeverageFromBorrowHeadroom({
+  const maxLev = maxLeverageFromBorrowHeadroom({
     direction,
     marginUi,
     snapshot,
     protocol: snapshot.protocol ?? "v1",
   });
-  const maxLev = Math.min(sizeBandMax, liquidityMax);
   const lev = clampLeverage(leverage, maxLev);
   const dec = snapshot.projectTokenDecimals;
   const longHeadroomSol = longBorrowHeadroomSol(snapshot);

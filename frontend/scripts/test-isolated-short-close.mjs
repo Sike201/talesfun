@@ -13,6 +13,8 @@ import { Connection, Keypair, Transaction } from "@solana/web3.js";
 import { NATIVE_MINT, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
   sizeBasedMaxLeverage,
+  sizeBasedInitialMargin,
+  maxLeverageForMargin,
   poolMaxLeverage,
 } from "../src/lib/poolMaxLeverage.ts";
 import { fetchOmnipairPoolSnapshot } from "../src/lib/omnipairPoolState.ts";
@@ -61,19 +63,36 @@ async function tokBal(connection, mint, owner) {
   assert.ok(mid >= large, "mid size must allow >= leverage than large");
   assert.ok(tiny >= 9.5 && tiny <= 10, `tiny≈10× got ${tiny}`);
   assert.ok(large <= 6.1 && large >= 5.5, `large≈6× got ${large}`);
+  // Crowding: c=1000 onto E=2000 → IM 20% → 5× (docs row 4).
+  const crowded = sizeBasedMaxLeverage({
+    positionNotionalSol: 1_000,
+    referenceDepthSol: L,
+    sideBookCollateralSol: 2_000,
+  });
+  assert.ok(crowded <= 5.1 && crowded >= 4.5, `crowded≈5× got ${crowded}`);
+  // Margin solver: deposit m, collateral c≈m·L must still meet IM.
+  const mTiny = maxLeverageForMargin({ marginSol: 30, referenceDepthSol: L });
+  assert.ok(mTiny >= 9.5, `margin 30 on L=10k → ~10× got ${mTiny}`);
+  const mLarge = maxLeverageForMargin({ marginSol: 500, referenceDepthSol: L });
+  assert.ok(mLarge < mTiny, "larger margin must unlock lower max than tiny");
+  const imCheck = sizeBasedInitialMargin({
+    positionNotionalSol: 300,
+    referenceDepthSol: L,
+  });
+  assert.ok(imCheck.im >= 0.099 && imCheck.im <= 0.101, `IM≈10% got ${imCheck.im}`);
   // Tiny deposit vs thin pool must still unlock high size-based max (not CF-flattened).
   const tinyThin = poolMaxLeverage(2.5, {
-    positionNotionalSol: 0.01,
+    marginSol: 0.01,
     referenceDepthSol: 2.5,
     utilization: 0.3,
   });
-  assert.ok(tinyThin >= 9.5, `0.01 SOL on 2.5 SOL depth → ~10× got ${tinyThin}`);
+  assert.ok(tinyThin >= 9.5, `0.01 SOL margin on 2.5 SOL depth → ~10× got ${tinyThin}`);
   const mixed = poolMaxLeverage(5, {
     positionNotionalSol: 300,
     referenceDepthSol: L,
   });
   assert.equal(mixed, tiny, "poolMaxLeverage follows size bands (no CF flatten)");
-  console.log("[size-lev] OK", { mixed, tinyThin });
+  console.log("[size-lev] OK", { mixed, tinyThin, crowded, mTiny, mLarge });
 }
 
 const exc = Keypair.fromSecretKey(

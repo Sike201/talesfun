@@ -194,6 +194,43 @@ export async function fetchDuskPoolSnapshot(
 
     const token0 = baseMint;
     const token1 = quoteMint;
+    const baseCash = bn(market.baseSide.reserves.cashReserve ?? 0);
+    const quoteCash = bn(market.quoteSide.reserves.cashReserve ?? 0);
+    const baseLive = bn(market.baseSide.reserves.liveReserve ?? 0);
+    const quoteLive = bn(market.quoteSide.reserves.liveReserve ?? 0);
+    const isolBase = bn(market.debt?.isolatedBasePrincipal ?? 0);
+    const isolQuote = bn(market.debt?.isolatedQuotePrincipal ?? 0);
+    const levBaseColl = bn(market.debt?.leverageBaseCollateral ?? 0);
+    const levQuoteColl = bn(market.debt?.leverageQuoteCollateral ?? 0);
+    const cashProjectRaw = projectIsBase ? baseCash : quoteCash;
+    const cashSolRaw = projectIsBase ? quoteCash : baseCash;
+    const virtProjectRaw = projectIsBase
+      ? baseLive > BigInt(0)
+        ? baseLive
+        : BigInt(reserveProjectRaw)
+      : quoteLive > BigInt(0)
+        ? quoteLive
+        : BigInt(reserveProjectRaw);
+    const virtSolRaw = projectIsBase
+      ? quoteLive > BigInt(0)
+        ? quoteLive
+        : BigInt(reserveSolRaw)
+      : baseLive > BigInt(0)
+        ? baseLive
+        : BigInt(reserveSolRaw);
+    const debtProjectRaw = projectIsBase ? isolBase : isolQuote;
+    const debtSolRaw = projectIsBase ? isolQuote : isolBase;
+    const utilSol =
+      virtSolRaw > BigInt(0) ? Number(debtSolRaw) / Number(virtSolRaw) : 0;
+    const utilProj =
+      virtProjectRaw > BigInt(0)
+        ? Number(debtProjectRaw) / Number(virtProjectRaw)
+        : 0;
+    // Crowding book E in SOL-notional (docs). Quote coll is already SOL atoms;
+    // base coll is project atoms → convert via spot.
+    const levQuoteSol = Number(levQuoteColl) / 1e9;
+    const levBaseTok = Number(levBaseColl) / 10 ** projectDecimals;
+    const levBaseSol = levBaseTok * spotPriceSol;
     return {
       ok: true,
       data: {
@@ -217,6 +254,16 @@ export async function fetchDuskPoolSnapshot(
         spotPriceSol,
         token0Decimals: baseBal.value.decimals,
         token1Decimals: quoteBal.value.decimals,
+        virtualReserveProjectRaw: virtProjectRaw.toString(),
+        virtualReserveSolRaw: virtSolRaw.toString(),
+        cashReserveProjectRaw: cashProjectRaw.toString(),
+        cashReserveSolRaw: cashSolRaw.toString(),
+        totalDebtProjectRaw: debtProjectRaw.toString(),
+        totalDebtSolRaw: debtSolRaw.toString(),
+        utilizationSol: Math.min(1, Math.max(0, utilSol)),
+        utilizationProject: Math.min(1, Math.max(0, utilProj)),
+        leverageQuoteCollateralSol: levQuoteSol,
+        leverageBaseCollateralSol: levBaseSol,
         protocol: "dusk",
       },
     };
