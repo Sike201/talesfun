@@ -17,6 +17,7 @@ import { cn, formatNumber, formatUSD, shortenAddress } from "@/lib/utils";
 import { OmnipairSideCoin } from "@/components/ui/OmnipairSideIcons";
 import {
   dismissOpenPosition,
+  effectiveLeverageFromParts,
   listOpenPositions,
   upsertOpenPosition,
   type OpenLeveragePosition,
@@ -651,22 +652,18 @@ export default function TokenPositionsList({
             });
             continue;
           }
-          // Long margin is SOL and a second deposit raises it. Short margin
-          // is the token deposit — debt/(L−1) overstates it when indexed
-          // debt isn't that multiple, and would resize a 5.3× card.
-          const marginShort =
-            row.direction === "long" && row.marginUi > cur.marginUi * 1.05;
-          const levOff = Math.abs(row.leverage - cur.leverage) > 0.15;
+          // Prefer chain marginAmount-based effective L over stored open
+          // multiplier — add-margin lowers L_eff while multiplierBps stays put.
+          const marginOff = Math.abs(row.marginUi - cur.marginUi) > 1e-6;
+          const levOff = Math.abs(row.leverage - cur.leverage) > 0.05;
           const bookOff =
             cur.debtRaw !== row.debtRaw ||
             cur.collateralRaw !== row.collateralRaw;
-          if (marginShort || levOff || bookOff) {
+          if (marginOff || levOff || bookOff) {
             upsertOpenPosition({
               ...cur,
               leverage: Math.round(row.leverage * 10) / 10,
-              marginUi: marginShort
-                ? Math.max(cur.marginUi, row.marginUi)
-                : cur.marginUi,
+              marginUi: row.marginUi > 0 ? row.marginUi : cur.marginUi,
               debtRaw: row.debtRaw,
               collateralRaw: row.collateralRaw,
               protocol: "dusk",
@@ -1303,10 +1300,13 @@ export default function TokenPositionsList({
     const expanded = expandedId === p.id;
     const busy = busyId === p.id;
     const sideLabel = p.direction === "long" ? "Long" : "Short";
-    // Prefer live leverage from collateral / equity over stale local 10×.
+    // Prefer live (margin+debt)/margin over stored open multiplier.
     const accountingLev =
       live && live.marginCostUi > 0
-        ? (live.marginCostUi + live.debtUi) / live.marginCostUi
+        ? effectiveLeverageFromParts({
+            marginUi: live.marginCostUi,
+            debtUi: live.debtUi,
+          })
         : 0;
     const liveLev =
       accountingLev > 1
@@ -2014,26 +2014,71 @@ export default function TokenPositionsList({
           direction={
             closeTarget.kind === "loan" ? "borrow" : closeTarget.direction
           }
-          leverage={closeTarget.leverage}
+          leverage={(() => {
+            if (closeTarget.kind === "loan") return closeTarget.leverage;
+            const q = pdaCloseQuote(closeTarget.id);
+            if (q && q.marginCostUi > 0) {
+              return Math.min(
+                50,
+                effectiveLeverageFromParts({
+                  marginUi: q.marginCostUi,
+                  debtUi: q.debtUi,
+                })
+              );
+            }
+            if (closeTarget.debtRaw && closeTarget.marginUi > 0) {
+              try {
+                const dec =
+                  closeTarget.direction === "long"
+                    ? 9
+                    : omnipairPoolSnapshot?.projectTokenDecimals || 9;
+                const debtUi = Number(BigInt(closeTarget.debtRaw)) / 10 ** dec;
+                const eff = effectiveLeverageFromParts({
+                  marginUi: closeTarget.marginUi,
+                  debtUi,
+                });
+                if (eff > 0) return Math.min(50, eff);
+              } catch {
+                /* fall through */
+              }
+            }
+            return closeTarget.leverage;
+          })()}
           sizeUi={
             closeTarget.kind === "loan"
               ? closeTarget.marginUi
-              : onChain && omnipairPoolSnapshot
-                ? Number(
-                    onChain.token0.equals(omnipairPoolSnapshot.projectMint)
-                      ? closeTarget.direction === "short"
-                        ? onChain.debt0Raw
-                        : onChain.collateral0
-                      : closeTarget.direction === "short"
-                        ? onChain.debt1Raw
-                        : onChain.collateral1
-                  ) /
-                  10 ** (omnipairPoolSnapshot.projectTokenDecimals || 6)
-                : closeTarget.direction === "long" &&
+              : (() => {
+                  const q = pdaCloseQuote(closeTarget.id);
+                  if (q && q.collateralUi > 0) return q.collateralUi;
+                  const modalLev = (() => {
+                    if (q && q.marginCostUi > 0) {
+                      return effectiveLeverageFromParts({
+                        marginUi: q.marginCostUi,
+                        debtUi: q.debtUi,
+                      });
+                    }
+                    return Math.max(closeTarget.leverage, 1);
+                  })();
+                  if (onChain && omnipairPoolSnapshot) {
+                    return (
+                      Number(
+                        onChain.token0.equals(omnipairPoolSnapshot.projectMint)
+                          ? closeTarget.direction === "short"
+                            ? onChain.debt0Raw
+                            : onChain.collateral0
+                          : closeTarget.direction === "short"
+                            ? onChain.debt1Raw
+                            : onChain.collateral1
+                      ) /
+                      10 ** (omnipairPoolSnapshot.projectTokenDecimals || 6)
+                    );
+                  }
+                  return closeTarget.direction === "long" &&
                     closeTarget.entrySpotSol > 0
-                  ? (closeTarget.marginUi * Math.max(closeTarget.leverage, 1)) /
-                    closeTarget.entrySpotSol
-                  : closeTarget.marginUi * Math.max(closeTarget.leverage, 1)
+                    ? (closeTarget.marginUi * modalLev) /
+                        closeTarget.entrySpotSol
+                    : closeTarget.marginUi * modalLev;
+                })()
           }
           realizedPnlUsd={
             closeTarget.kind === "loan"

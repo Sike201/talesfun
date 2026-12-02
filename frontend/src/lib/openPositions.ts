@@ -122,6 +122,24 @@ export function dismissOpenPosition(id: string) {
 }
 
 /**
+ * Live effective leverage after deposits / debt changes.
+ * Prefer this over on-chain `multiplierBps`, which stays at the open multiple
+ * even after add-margin lowers the real ratio.
+ *
+ * L_eff = (margin + debt) / margin  in debt-asset units.
+ */
+export function effectiveLeverageFromParts(params: {
+  marginUi: number;
+  debtUi: number;
+}): number {
+  const marginUi = params.marginUi;
+  const debtUi = params.debtUi;
+  if (!(marginUi > 0) || !Number.isFinite(marginUi)) return 0;
+  if (!(debtUi > 0) || !Number.isFinite(debtUi)) return 1;
+  return (marginUi + debtUi) / marginUi;
+}
+
+/**
  * Mark-to-market **equity** (USD), not notional.
  *
  * Omnipair isolated leverage: entry equity ≈ margin m; at spot ratio r = spot/entry,

@@ -60,6 +60,7 @@ import {
 } from "@/lib/leverageSizePreview";
 import {
   dismissOpenPosition,
+  effectiveLeverageFromParts,
   listOpenPositions,
   markPositionValueUsd,
   upsertOpenPosition,
@@ -1855,7 +1856,8 @@ function LeveragePanel({
           : addedToExisting
             ? (existing?.marginUi ?? 0) + marginUi
             : marginUi;
-      // Persist fillable leverage from live debt / total margin.
+      // Persist effective leverage from live debt / total margin — not the
+      // open multiplier (that stays on-chain after add-margin).
       let effLev = displayLev;
       if (debtRaw != null && totalMarginUi > 0) {
         const debtUi =
@@ -1865,7 +1867,10 @@ function LeveragePanel({
               10 ** (omnipairPoolSnapshot.projectTokenDecimals || 6);
         if (debtUi >= 0) {
           effLev = clampLeverage(
-            1 + debtUi / totalMarginUi,
+            effectiveLeverageFromParts({
+              marginUi: totalMarginUi,
+              debtUi,
+            }),
             Math.max(maxLev, 10)
           );
         }

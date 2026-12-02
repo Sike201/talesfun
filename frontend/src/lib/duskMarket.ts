@@ -86,9 +86,12 @@ function duskFor(connection: Connection, wallet: AnchorWallet) {
 export type OwnerDuskLeverageRow = {
   positionId: string;
   direction: "long" | "short";
-  /** On-chain multiplier (2.85 → 2.8 on the slider). */
+  /**
+   * Effective leverage = (margin + debt) / margin.
+   * Not `multiplierBps` — that stays at the open multiple after add-margin.
+   */
   leverage: number;
-  /** Implied from debt ÷ (L−1). 0 when the position is unlevered. */
+  /** Posted margin in debt-asset units (SOL long / TOKEN short). */
   marginUi: number;
   debtRaw: string;
   collateralRaw: string;
@@ -126,6 +129,7 @@ export async function fetchOwnerDuskLeveragePositions(params: {
       debtShares?: { toString(): string };
       debtPrincipal?: { toString(): string };
       collateralAmount?: { toString(): string };
+      marginAmount?: { toString(): string };
     };
     if (!acct.owner?.equals?.(owner) || !acct.market?.equals?.(snapshot.pair)) {
       continue;
@@ -141,15 +145,25 @@ export async function fetchOwnerDuskLeveragePositions(params: {
     const debtRaw =
       shares > BigInt(0) ? (shares * index) / BigInt(1_000_000_000) : principal;
     const collRaw = BigInt(acct.collateralAmount?.toString?.() ?? "0");
+    const marginRaw = BigInt(acct.marginAmount?.toString?.() ?? "0");
     if (debtRaw === BigInt(0) && collRaw === BigInt(0)) {
       seizedPositionIds.push(acct.positionId.toBase58());
       continue;
     }
+    // Margin and debt share the debt-asset mint (SOL long / TOKEN short).
     const debtDec = debtIsQuote ? 9 : snapshot.projectTokenDecimals || 9;
     const debtUi = Number(debtRaw) / 10 ** debtDec;
-    const leverage = multBps > 0 ? multBps / 10_000 : 1;
-    const marginUi =
-      leverage > 1.001 && debtUi > 0 ? debtUi / (leverage - 1) : 0;
+    const openMult = multBps > 0 ? multBps / 10_000 : 1;
+    const chainMarginUi =
+      marginRaw > BigInt(0) ? Number(marginRaw) / 10 ** debtDec : 0;
+    // Fallback only when marginAmount is missing on older account shapes.
+    const impliedMarginUi =
+      openMult > 1.001 && debtUi > 0 ? debtUi / (openMult - 1) : 0;
+    const marginUi = Math.max(chainMarginUi, impliedMarginUi);
+    const leverage =
+      marginUi > 0
+        ? Math.max(1, (marginUi + Math.max(0, debtUi)) / marginUi)
+        : openMult;
     rows.push({
       positionId: acct.positionId.toBase58(),
       direction,
