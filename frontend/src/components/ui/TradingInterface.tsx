@@ -22,7 +22,6 @@ import {
   type OmnipairUserPositionView,
 } from "@/lib/omnipairLending";
 import {
-  sendDuskBorrowTx,
   sendDuskCloseBorrowTx,
   sendDuskCloseLeverageTx,
   sendDuskOpenLeverageTx,
@@ -67,16 +66,14 @@ import {
   OmnipairShortIcon,
   OmnipairSideCoin,
 } from "@/components/ui/OmnipairSideIcons";
-type Mode = "swap" | "leverage" | "borrow";
+type Mode = "swap" | "leverage";
 
-/** Mode icons scraped from beta.omnipair.fi trade tabs (Leverage / Borrow / Swap). */
+/** Mode icons scraped from beta.omnipair.fi trade tabs (Leverage / Swap). */
 function OmnipairTabIcon({ mode }: { mode: Mode }) {
   const src =
     mode === "leverage"
       ? "/icons/omnipair/tab-leverage.svg"
-      : mode === "borrow"
-        ? "/icons/omnipair/tab-borrow.svg"
-        : "/icons/omnipair/tab-swap.svg";
+      : "/icons/omnipair/tab-swap.svg";
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
@@ -501,7 +498,6 @@ export default function TradingInterface({
   const { connected } = useWallet();
   const allTabs: { id: Mode; label: string }[] = [
     { id: "swap", label: "Swap" },
-    { id: "borrow", label: "Borrow" },
     { id: "leverage", label: "Leverage" },
   ];
   const tabs =
@@ -534,9 +530,7 @@ export default function TradingInterface({
               mode === t.id
                 ? t.id === "swap"
                   ? "bg-[#ff5a1f]/18 text-[#ff8a55] ring-1 ring-[#ff5a1f]/35"
-                  : t.id === "leverage"
-                    ? "bg-[#3b82f6]/18 text-[#93c5fd] ring-1 ring-[#3b82f6]/35"
-                    : "bg-white/[0.08] text-white ring-1 ring-white/15"
+                  : "bg-[#3b82f6]/18 text-[#93c5fd] ring-1 ring-[#3b82f6]/35"
                 : "text-white/40 hover:bg-white/[0.04] hover:text-white/70"
             )}
           >
@@ -560,13 +554,6 @@ export default function TradingInterface({
             token={token}
             connected={connected}
             initialDirection={initialLeverageDirection}
-            omnipairPoolSnapshot={omnipairSwapReady ? omnipairPoolSnapshot! : null}
-          />
-        ) : null}
-        {mode === "borrow" ? (
-          <BorrowPanel
-            token={token}
-            connected={connected}
             omnipairPoolSnapshot={omnipairSwapReady ? omnipairPoolSnapshot! : null}
           />
         ) : null}
@@ -774,10 +761,10 @@ function SwapPanel({
         token.chainRealTokenReserveRaw!
       );
       if (q) {
-        estimatedTokens = Number(q.tokensOutCappedRaw.toString()) / 1e6;
+        estimatedTokens = Number(q.tokensOutCappedRaw.toString()) / 1e9;
       }
     } else if (token.chainRealSolReserveLamports != null) {
-      const raw = Math.floor(num * 1e6);
+      const raw = Math.floor(num * 1e9);
       if (raw > 0) {
         const q = quoteBondingSellSolUi(
           new BN(String(raw)),
@@ -2276,404 +2263,4 @@ function formatNumberCompact(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1000) return Math.floor(n).toLocaleString();
   return Number(n.toPrecision(4)).toString();
-}
-
-function BorrowLtvSlider({
-  ltvPct,
-  maxBorrowPct,
-  liqPct,
-  onChange,
-  depthSol,
-}: {
-  ltvPct: number;
-  maxBorrowPct: number;
-  liqPct: number;
-  onChange: (pct: number) => void;
-  depthSol: number;
-}) {
-  return (
-    <TalesPoolRangeSlider
-      label="Loan to value"
-      labelHint="Debt ÷ collateral value. Higher LTV borrows more SOL but leaves less room before liquidation."
-      value={ltvPct}
-      min={1}
-      max={maxBorrowPct}
-      step={0.1}
-      formatValue={v => `${v.toFixed(1)}%`}
-      ariaLabel="Loan to value"
-      onChange={onChange}
-      footerLeft="1%"
-      footerCenter={
-        <span className="inline-flex items-center gap-1">
-          Pool max{" "}
-          <span className="font-semibold text-white/80">
-            {maxBorrowPct.toFixed(0)}%
-          </span>
-          {depthSol > 0 ? (
-            <FieldHint
-              text={`Max borrow LTV scales with pool depth (${depthSol.toFixed(2)} SOL) and live utilization.`}
-            />
-          ) : null}
-        </span>
-      }
-      footerRight={
-        <span className="text-red-400/80">
-          Liq <span className="font-semibold">{liqPct.toFixed(0)}%</span>
-        </span>
-      }
-    />
-  );
-}
-
-/* ─── Borrow ─────────────────────────────────────────────────────── */
-
-function BorrowPanel({
-  token,
-  connected,
-  omnipairPoolSnapshot,
-}: {
-  token: Token;
-  connected: boolean;
-  omnipairPoolSnapshot: OmnipairPoolSnapshot | null;
-}) {
-  const { connection } = useConnection();
-  const walletAdapter = useWallet();
-  const { solUsd } = useSolUsd();
-  const [collateral, setCollateral] = useState("");
-  const [ltvPct, setLtvPct] = useState(12);
-  const [loading, setLoading] = useState(false);
-  const [hasActiveLeverage, setHasActiveLeverage] = useState(false);
-
-  useEffect(() => {
-    const sync = () => {
-      const pk = walletAdapter.publicKey?.toBase58();
-      if (!pk) {
-        setHasActiveLeverage(false);
-        return;
-      }
-      const active = listOpenPositions(token.mint).some(
-        p => p.wallet === pk && (p.kind ?? "trade") === "trade"
-      );
-      setHasActiveLeverage(active);
-    };
-    sync();
-    window.addEventListener("higher:positions-changed", sync);
-    window.addEventListener("higher:trade-complete", sync);
-    return () => {
-      window.removeEventListener("higher:positions-changed", sync);
-      window.removeEventListener("higher:trade-complete", sync);
-    };
-  }, [token.mint, walletAdapter.publicKey]);
-  const {
-    tokenBalanceRaw,
-    tokenDecimals,
-  } = useWalletBalances(connected ? token.mint : undefined);
-
-  const collNum = parseFloat(collateral) || 0;
-  const spot =
-    omnipairPoolSnapshot?.spotPriceSol && omnipairPoolSnapshot.spotPriceSol > 0
-      ? omnipairPoolSnapshot.spotPriceSol
-      : token.currentPrice;
-  const usd = solUsd ?? 140;
-  const reserveSol = omnipairPoolSnapshot
-    ? Number(
-        omnipairPoolSnapshot.virtualReserveSolRaw ??
-          omnipairPoolSnapshot.reserveSolRaw
-      ) / 1e9
-    : 0;
-  const cashReserveSol = omnipairPoolSnapshot
-    ? Number(
-        omnipairPoolSnapshot.cashReserveSolRaw ??
-          omnipairPoolSnapshot.reserveSolRaw
-      ) / 1e9
-    : 0;
-  const reserveProjectUi = omnipairPoolSnapshot
-    ? Number(
-        omnipairPoolSnapshot.virtualReserveProjectRaw ??
-          omnipairPoolSnapshot.reserveProjectRaw
-      ) /
-      10 ** Math.max(0, omnipairPoolSnapshot.projectTokenDecimals || 6)
-    : 0;
-  // Docs: Borrow CF = Liq CF × 0.95; scales with pool depth and contracts with utilization.
-  const maxBorrowCf = poolSafeCf(reserveSol, {
-    utilization: omnipairPoolSnapshot?.utilizationSol ?? 0,
-    fixedCfBps: omnipairPoolSnapshot?.fixedCfBps,
-  });
-  const maxBorrowPct = Math.round(maxBorrowCf * 1000) / 10;
-  const liqPct = Math.min(85, Math.round((maxBorrowCf / 0.95) * 1000) / 10);
-
-  useEffect(() => {
-    setLtvPct(prev => Math.min(prev, maxBorrowPct));
-  }, [maxBorrowPct]);
-
-  const walletTokens =
-    Number(tokenBalanceRaw || "0") / 10 ** Math.max(0, tokenDecimals || 6);
-  const impactCap =
-    reserveProjectUi > 0 ? reserveProjectUi * 0.15 : walletTokens;
-  const maxCollateral = Math.min(
-    walletTokens > 0 ? walletTokens * 0.98 : 0,
-    impactCap
-  );
-
-  const collValueSol = collNum * spot;
-  const collValueUsd = collValueSol * usd;
-  const ltv = Math.min(ltvPct, maxBorrowPct) / 100;
-  // Don't request more SOL than available cash band.
-  const poolBorrowCapSol = Math.max(0, cashReserveSol * 0.25);
-  const borrowSolRaw = collValueSol * ltv;
-  const borrowSol = Math.min(borrowSolRaw, poolBorrowCapSol);
-  const priceUSD = spot * usd;
-  // Debt SOL / (coll × liqCf) ≈ spot at liquidation (token price falls).
-  const liqSpotSol =
-    collNum > 0 && liqPct > 0 ? (borrowSol / collNum) / (liqPct / 100) : 0;
-  const liqPriceUsd = liqSpotSol * usd;
-
-  const displayTicker = token.ticker;
-
-  const handleBorrow = async () => {
-    if (!connected || !collateral || !omnipairPoolSnapshot) {
-      toast.error("Connect wallet and wait for the Omnipair pool");
-      return;
-    }
-    const coll = parseFloat(collateral);
-    if (!(coll > 0)) {
-      toast.error("Enter collateral amount");
-      return;
-    }
-    if (Number.isFinite(maxCollateral) && coll > maxCollateral + 1e-9) {
-      toast.error(
-        `Max collateral for this pool is ${maxCollateral.toPrecision(4)} ${displayTicker}`
-      );
-      return;
-    }
-    if (!(borrowSol > 0)) {
-      toast.error("Borrow amount too small — raise collateral or LTV");
-      return;
-    }
-    setLoading(true);
-    try {
-      const wallet = {
-        publicKey: walletAdapter.publicKey!,
-        signTransaction: walletAdapter.signTransaction!.bind(walletAdapter),
-        signAllTransactions: walletAdapter.signAllTransactions!.bind(walletAdapter),
-      } as AnchorWallet;
-      const useDusk = omnipairPoolSnapshot.protocol === "dusk";
-      if (!useDusk) {
-        toast.error(
-          "This pool is Omnipair V1. Isolated borrow needs a Dusk V2 market — open/graduate a new token on Dusk."
-        );
-        return;
-      }
-      let borrowSig: string;
-      let addedCollateralRaw: bigint;
-      let borrowedSolUi: number;
-      let duskPositionId: string | undefined;
-      const opened = await sendDuskBorrowTx({
-        connection,
-        wallet,
-        snapshot: omnipairPoolSnapshot,
-        collateralTokenUi: coll,
-        borrowSolUi: borrowSol,
-      });
-      borrowSig = opened.signature;
-      addedCollateralRaw = opened.addedCollateralRaw;
-      borrowedSolUi = opened.borrowedSolUi;
-      duskPositionId = opened.positionId;
-      const dec = omnipairPoolSnapshot.projectTokenDecimals ?? 6;
-      const addedUi = Number(addedCollateralRaw) / 10 ** dec;
-      toast.success(
-        `Deposited ${formatNumberCompact(addedUi)} ${displayTicker}, borrowed ${borrowedSolUi.toFixed(4)} SOL`
-      );
-      console.info("[borrow]", {
-        borrowSig,
-        ltvPct,
-        borrowSol: borrowedSolUi,
-        protocol: useDusk ? "dusk" : "v1",
-        addedCollateralRaw: addedCollateralRaw.toString(),
-      });
-      if (walletAdapter.publicKey) {
-        upsertOpenPosition({
-          mint: token.mint,
-          wallet: walletAdapter.publicKey.toBase58(),
-          kind: "loan",
-          direction: "long",
-          leverage: 0,
-          marginUi: Math.max(coll, addedUi),
-          entrySpotSol: spot,
-          entrySolUsd: usd,
-          signature: borrowSig,
-          borrowSolUi: borrowedSolUi,
-          collateralRaw: addedCollateralRaw.toString(),
-          debtRaw: BigInt(Math.floor(borrowedSolUi * 1e9)).toString(),
-          positionId: duskPositionId,
-          protocol: useDusk ? "dusk" : "v1",
-        });
-        window.dispatchEvent(new Event("tales:positions-updated"));
-        void persistLaunchpadTrade({
-          mint: token.mint,
-          signature: borrowSig,
-          side: "borrow",
-          sol_amount_raw: BigInt(Math.floor(borrowedSolUi * 1e9)).toString(),
-          token_amount_raw: addedCollateralRaw.toString(),
-          timestamp: new Date().toISOString(),
-          wallet: walletAdapter.publicKey.toBase58(),
-          price_sol: spot,
-          source: "omnipair",
-        });
-      }
-      window.dispatchEvent(
-        new CustomEvent("higher:trade-complete", {
-          detail: {
-            mint: token.mint,
-            source: "omnipair-borrow",
-            side: "borrow",
-            signature: borrowSig,
-          },
-        })
-      );
-    } catch (e) {
-      if (!isLikelyBenignWalletOrRpcNoise(e)) {
-        toast.error(e instanceof Error ? e.message : String(e));
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const projectIcon = token.imageUrl?.trim() || null;
-
-  return (
-    <div className="space-y-2.5">
-      <div className="flex items-center justify-between px-0.5 pt-0.5">
-        <span className="text-[12px] font-medium text-white/45">
-          <LabelWithHint hint="Isolated borrow: only this token’s collateral backs the SOL loan. Other positions stay separate.">
-            Borrow SOL
-          </LabelWithHint>
-        </span>
-        <span className="text-[11px] text-white/35">Isolated</span>
-      </div>
-
-      <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2">
-        <div className="mb-1 flex items-center justify-between">
-          <span className="text-[11px] font-medium text-white/45">You borrow</span>
-        </div>
-        <div className="flex items-center gap-2">
-          <p className="min-w-0 flex-1 text-[22px] font-semibold tabular-nums tracking-tight text-white">
-            {collNum > 0 ? borrowSol.toFixed(6) : "0"}
-          </p>
-          <SwapTokenChip symbol="SOL" iconUrl={SOL_TOKEN_ICON} />
-        </div>
-        <p className="mt-1 text-[10px] tabular-nums text-white/35">
-          {collNum > 0 ? `≈ ${formatUSD(borrowSol * usd)}` : "—"}
-        </p>
-      </div>
-
-      <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2">
-        <div className="mb-1 flex items-center justify-between gap-2">
-          <span className="text-[11px] font-medium text-white/45">Collateral</span>
-          <div className="flex items-center gap-2">
-            <span className="text-[10px] tabular-nums text-white/35">
-              {walletTokens > 0 ? formatNumberCompact(walletTokens) : "0"}{" "}
-              {displayTicker}
-            </span>
-            <button
-              type="button"
-              disabled={!(maxCollateral > 0)}
-              onClick={() =>
-                setCollateral(
-                  maxCollateral >= 1000
-                    ? String(Math.floor(maxCollateral))
-                    : String(Number(maxCollateral.toPrecision(6)))
-                )
-              }
-              className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-semibold text-white/55 hover:text-white disabled:opacity-40"
-            >
-              Max
-            </button>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          <input
-            type="number"
-            value={collateral}
-            onChange={e => setCollateral(e.target.value)}
-            placeholder="0"
-            className="min-w-0 flex-1 bg-transparent text-[22px] font-semibold tabular-nums tracking-tight text-white placeholder:text-white/20 focus:outline-none"
-          />
-          <SwapTokenChip symbol={displayTicker} iconUrl={projectIcon} />
-        </div>
-        <div className="mt-1.5 flex items-center justify-between gap-2">
-          <div className="flex gap-1">
-            {([25, 50, 100] as const).map(pct => (
-              <button
-                key={pct}
-                type="button"
-                disabled={!(maxCollateral > 0)}
-                onClick={() => {
-                  const v = (maxCollateral * pct) / 100;
-                  setCollateral(
-                    v >= 1000
-                      ? String(Math.floor(v))
-                      : String(Number(v.toPrecision(6)))
-                  );
-                }}
-                className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold text-white/40 transition-colors hover:bg-white/[0.06] hover:text-white/75 disabled:pointer-events-none disabled:opacity-40"
-              >
-                {pct}%
-              </button>
-            ))}
-          </div>
-          <span className="text-[10px] tabular-nums text-white/35">
-            {collNum > 0 ? `≈ ${formatUSD(collValueUsd)}` : "—"}
-          </span>
-        </div>
-      </div>
-
-      <BorrowLtvSlider
-        ltvPct={Math.min(ltvPct, maxBorrowPct)}
-        maxBorrowPct={maxBorrowPct}
-        liqPct={liqPct}
-        depthSol={reserveSol}
-        onChange={setLtvPct}
-      />
-
-      {!omnipairPoolSnapshot ? (
-        <p className="px-0.5 text-[10px] text-amber-200/70">Waiting for Omnipair pool…</p>
-      ) : null}
-
-      {connected ? (
-        <button
-          type="button"
-          onClick={handleBorrow}
-          disabled={
-            loading ||
-            !(collNum > 0) ||
-            !(borrowSol > 0) ||
-            !omnipairPoolSnapshot
-          }
-          className="w-full rounded-lg bg-[#f4f4f5] py-3 text-sm font-semibold text-[#0a0a0a] transition-[filter] hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
-        >
-          {loading
-            ? "Borrowing…"
-            : collNum > 0
-              ? `Borrow ${borrowSol.toFixed(4)} SOL`
-              : "Borrow SOL"}
-        </button>
-      ) : (
-        <WalletMultiButton />
-      )}
-
-      {collNum > 0 && liqPriceUsd > 0 ? (
-        <p
-          className="px-0.5 pb-0.5 text-center text-[11px] leading-snug text-white/45"
-          title={`Liq price: ${formatTokenPriceUsd(liqPriceUsd)}`}
-        >
-          Liquidates at{" "}
-          <span className="font-semibold tabular-nums text-red-400/90">
-            {formatCompactMcap(liqPriceUsd * (token.totalSupply || 1_000_000_000))} MC
-          </span>
-        </p>
-      ) : null}
-    </div>
-  );
 }

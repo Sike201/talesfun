@@ -1353,7 +1353,7 @@ export default function TokenPositionsList({
           <div className="mt-3 space-y-2">
             {openCount === 0 ? (
               <p className="py-8 text-center text-[12px] text-white/35">
-                No open positions. Use Leverage or Borrow to open one.
+                No open positions. Use Leverage to open one.
               </p>
             ) : (
               <>
@@ -1369,7 +1369,7 @@ export default function TokenPositionsList({
       <div>
         <div className="mb-2 flex items-baseline justify-between gap-2">
           <p className="text-[13px] font-medium text-white/55">
-            <LabelWithHint hint="Your buys, sells, leverage opens, and borrows for this token from the connected wallet.">
+            <LabelWithHint hint="Your buys, sells, and leverage opens for this token from the connected wallet.">
               History
             </LabelWithHint>
           </p>

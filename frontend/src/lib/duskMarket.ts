@@ -69,7 +69,7 @@ const INDEXER =
   "https://api.indexer.omnipair.fi/api/v1";
 
 /** Launchpad historically minted 6-dec tokens; Dusk+WSOL needs matching 9-dec. */
-const TOKEN_DECIMALS_FALLBACK = 6;
+const TOKEN_DECIMALS_FALLBACK = 9;
 
 function duskFor(connection: Connection, wallet: AnchorWallet) {
   const provider = new AnchorProvider(connection, wallet, { commitment: "confirmed" });
@@ -92,10 +92,20 @@ async function sendLegacy(
   connection: Connection,
   wallet: AnchorWallet,
   instructions: TransactionInstruction[],
-  extra: Keypair[] = []
+  extra: Keypair[] = [],
+  computeUnits = 400_000
 ): Promise<string> {
   const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
   const tx = new Transaction({ feePayer: wallet.publicKey, blockhash, lastValidBlockHeight });
+  const hasComputeBudget = instructions.some((ix) =>
+    ix.programId.equals(ComputeBudgetProgram.programId)
+  );
+  if (!hasComputeBudget) {
+    tx.add(
+      ComputeBudgetProgram.setComputeUnitLimit({ units: computeUnits }),
+      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 50_000 })
+    );
+  }
   tx.add(...instructions);
   for (const kp of extra) tx.partialSign(kp);
   const signed = await wallet.signTransaction(tx);
@@ -548,28 +558,39 @@ async function lockBootstrapSrlpAtIncinerator(params: {
     );
   }
 
-  // Token-2022 transfer-hook aware: resolves ExtraAccountMetaList for hooked srLP.
-  const transferIx = await createTransferCheckedWithTransferHookInstruction(
-    connection,
-    ownerSrlp,
-    srlpMint,
-    incineratorAta,
-    wallet.publicKey,
-    amount,
-    decimals,
-    [],
-    "confirmed",
-    TOKEN_2022_PROGRAM_ID
-  );
+  try {
+    // Token-2022 transfer-hook aware: resolves ExtraAccountMetaList for hooked srLP.
+    const transferIx = await createTransferCheckedWithTransferHookInstruction(
+      connection,
+      ownerSrlp,
+      srlpMint,
+      incineratorAta,
+      wallet.publicKey,
+      amount,
+      decimals,
+      [],
+      "confirmed",
+      TOKEN_2022_PROGRAM_ID
+    );
 
-  const sig = await sendLegacy(connection, wallet, [...setup, transferIx]);
-  console.info("[dusk] locked bootstrap srLP at incinerator", {
-    srlpMint: srlpMint.toBase58(),
-    amount: raw,
-    incinerator: SRLP_INCINERATOR.toBase58(),
-    signature: sig,
-  });
-  return sig;
+    const sig = await sendLegacy(connection, wallet, [...setup, transferIx]);
+    console.info("[dusk] locked bootstrap srLP at incinerator", {
+      srlpMint: srlpMint.toBase58(),
+      amount: raw,
+      incinerator: SRLP_INCINERATOR.toBase58(),
+      signature: sig,
+    });
+    return sig;
+  } catch (error) {
+    // Hooked Token-2022 transfers can fail if ExtraAccountMetaList isn't ready yet.
+    // Market is already seeded — continue to link; operator can re-lock later.
+    console.warn("[dusk] srLP incinerator lock skipped", {
+      srlpMint: srlpMint.toBase58(),
+      amount: raw,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
 }
 
 /**
@@ -625,9 +646,10 @@ export async function graduateToDuskMarket(params: {
     maxDailyBorrowBps: 3_000,
   });
   const symbol = ticker.replace(/[^A-Za-z0-9]/g, "").slice(0, 8) || "TOKEN";
+  // Deterministic label so resume after a failed seed finds the same market PDA.
   const paramsHash = await deriveMarketParamsHash({
     namespace: "higher.run",
-    label: `${symbol}-${Date.now().toString(36)}`,
+    label: `${symbol}-${mint.toBase58().slice(0, 8)}`,
     baseMint: mint,
     quoteMint: NATIVE_MINT,
   });
@@ -746,6 +768,42 @@ export async function graduateToDuskMarket(params: {
       connection.getTokenAccountBalance(ownerBase, "confirmed"),
       connection.getTokenAccountBalance(ownerQuote, "confirmed"),
     ]);
+    // Deployer often still holds bonding-curve buy inventory. Seeding the full
+    // balances skews quote/base vs the market's launch settlement price
+    // (InvalidSettlementPrice). Size the deposit to match launchReferencePriceNad.
+    const amm = marketAccount.amm as {
+      launchReferencePriceNad?: { toString(): string };
+      centerPriceNad?: { toString(): string };
+    };
+    const settlementNad = BigInt(
+      amm.launchReferencePriceNad?.toString?.() ||
+        amm.centerPriceNad?.toString?.() ||
+        priceNad.toString()
+    );
+    if (settlementNad <= BigInt(0)) {
+      throw new Error("Dusk market has no launch settlement price for seeding");
+    }
+    const baseAvail = BigInt(baseBal.value.amount);
+    const quoteAvail = BigInt(quoteBal.value.amount);
+    let quoteDeposit = quoteAvail;
+    let baseDeposit = (quoteDeposit * BigInt(1_000_000_000)) / settlementNad;
+    if (baseDeposit > baseAvail) {
+      baseDeposit = baseAvail;
+      quoteDeposit = (baseDeposit * settlementNad) / BigInt(1_000_000_000);
+    }
+    if (baseDeposit <= BigInt(0) || quoteDeposit <= BigInt(0)) {
+      throw new Error(
+        `Cannot seed Dusk market — need matching base/quote at NAD=${settlementNad} ` +
+          `(have base=${baseAvail} quote=${quoteAvail})`
+      );
+    }
+    console.info("[dusk] seeding openLiquidityGates", {
+      settlementNad: settlementNad.toString(),
+      baseDeposit: baseDeposit.toString(),
+      quoteDeposit: quoteDeposit.toString(),
+      baseAvail: baseAvail.toString(),
+      quoteAvail: quoteAvail.toString(),
+    });
     const [baseReserveVault] = deriveMarketReserveVaultAddress(market, mint);
     const [quoteReserveVault] = deriveMarketReserveVaultAddress(market, NATIVE_MINT);
     const [baseYield] = deriveYieldAccountAddress(market, owner, srlpMint, mint, "srlp");
@@ -756,11 +814,21 @@ export async function graduateToDuskMarket(params: {
       NATIVE_MINT,
       "srlp"
     );
+    // Token-2022 srLP ATA must exist before OpenLiquidityGates (AccountNotInitialized otherwise).
+    lastSig = await sendLegacy(connection, wallet, [
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerSrlp,
+        owner,
+        srlpMint,
+        TOKEN_2022_PROGRAM_ID
+      ),
+    ]);
     const seedTx = await dusk.write.transaction(
       "openLiquidityGates",
       {
-        baseDepositAmount: baseBal.value.amount,
-        quoteDepositAmount: quoteBal.value.amount,
+        baseDepositAmount: baseDeposit.toString(),
+        quoteDepositAmount: quoteDeposit.toString(),
         minSrlpAmount: "1",
       },
       {
@@ -780,7 +848,13 @@ export async function graduateToDuskMarket(params: {
         },
       }
     );
-    lastSig = await sendLegacy(connection, wallet, seedTx.instructions);
+    lastSig = await sendLegacy(
+      connection,
+      wallet,
+      seedTx.instructions,
+      [],
+      1_400_000
+    );
 
     // Lock 100% of claimable bootstrap srLP forever (do NOT remove_liquidity).
     const burnSig = await lockBootstrapSrlpAtIncinerator({

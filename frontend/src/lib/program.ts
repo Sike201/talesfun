@@ -122,16 +122,26 @@ export function chainPhaseLabelFromTokenState(state: any): "bonding" | "ready_to
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+function uiFromTokenRaw(raw: { toString(): string } | null | undefined): number {
+  try {
+    return Number(BigInt(raw?.toString?.() ?? "0") / 1_000_000_000n);
+  } catch {
+    return 0;
+  }
+}
+
 export function tokenStateToToken(
   state: any,
   mintAddress: string,
   options?: TokenStateToTokenOptions
 ): Token {
-  const vSol = state.virtualSolReserve.toNumber();
-  const vToken = state.virtualTokenReserve.toNumber();
-  // price = (vSol / 1e9) / (vToken / 1e6)  →  SOL per 1 UI token
-  const currentPrice = vToken > 0 ? vSol / (vToken * 1000) : 0;
-  const solRaised = state.solRaised.toNumber() / 1e9;
+  const vSolBn = state.virtualSolReserve;
+  const vTokBn = state.virtualTokenReserve;
+  const vSol = BigInt(vSolBn?.toString?.() ?? "0");
+  const vToken = BigInt(vTokBn?.toString?.() ?? "0");
+  // price = (vSol / 1e9) / (vToken / 1e9)  →  SOL per 1 UI token (9-dec mint)
+  const currentPrice = vToken > 0n ? Number(vSol) / Number(vToken) : 0;
+  const solRaised = Number(BigInt(state.solRaised?.toString?.() ?? "0")) / 1e9;
 
   const usdMult =
     options?.solUsd != null && Number.isFinite(options.solUsd) && options.solUsd > 0
@@ -143,10 +153,10 @@ export function tokenStateToToken(
   const uri =
     typeof state.uri === "string" ? state.uri.trim() : "";
 
-  const realSol = state.realSolReserve?.toNumber?.() ?? 0;
-  const realTok = state.realTokenReserve?.toNumber?.() ?? 0;
-  const vSolBn = state.virtualSolReserve;
-  const vTokBn = state.virtualTokenReserve;
+  const realSol = Number(BigInt(state.realSolReserve?.toString?.() ?? "0"));
+  const realTok = BigInt(state.realTokenReserve?.toString?.() ?? "0");
+  const totalSupplyUi = uiFromTokenRaw(state.totalSupply);
+  const tokensSoldUi = uiFromTokenRaw(state.tokensSold);
   return {
     id: mintAddress,
     mint: mintAddress,
@@ -157,25 +167,25 @@ export function tokenStateToToken(
     metadataUri: uri || undefined,
     creator: state.creator.toBase58(),
     creatorFeeRecipient: state.creatorFeeRecipient.toBase58(),
-    createdAt: new Date(state.createdAt.toNumber() * 1000),
+    createdAt: new Date(Number(state.createdAt?.toString?.() ?? "0") * 1000),
     phase,
     solRaised,
     targetSOL: GRADUATION_SOL,
-    tokensSold: state.tokensSold.toNumber() / 1e6,
-    totalSupply: state.totalSupply.toNumber() / 1e6,
+    tokensSold: tokensSoldUi,
+    totalSupply: totalSupplyUi,
     currentPrice,
     // Bonding FDV uses 1B; graduated pages enrich with live circulating supply.
     marketCap: launchpadMarketCapUsd({
       spotSol: currentPrice,
       solUsd: usdMult,
       phase,
-      totalSupply: state.totalSupply.toNumber() / 1e6,
+      totalSupply: totalSupplyUi,
     }),
-    launchPrice: 30_000_000_000 / (1_073_000_191_000_000 * 1000),
+    launchPrice: 30_000_000_000 / 1_073_000_191_000_000_000,
     funders: 0,
     chainRealSolReserveSol: realSol / 1e9,
     chainRealSolReserveLamports: state.realSolReserve?.toString?.() ?? "0",
-    chainRealTokenReserveRaw: String(realTok),
+    chainRealTokenReserveRaw: realTok.toString(),
     chainVirtualSolLamports: vSolBn?.toString?.() ?? "0",
     chainVirtualTokenReserveRaw: vTokBn?.toString?.() ?? "0",
     gammPool: state.gammPool.toBase58() === PublicKey.default.toBase58()

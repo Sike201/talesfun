@@ -153,7 +153,7 @@ export function parseBondingTradeFromTx(
     if (solRaw <= BigInt(0) && tokenRaw <= BigInt(0)) continue;
 
     const solUi = Number(solRaw) / 1e9;
-    const tokUi = Number(tokenRaw) / 1e6;
+    const tokUi = Number(tokenRaw) / 1e9;
     const price_sol =
       tokUi > 0 && Number.isFinite(solUi / tokUi) ? solUi / tokUi : 0;
 

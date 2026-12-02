@@ -938,7 +938,7 @@ export default function TradePanel({ token }: Props) {
                   ) : buyQuote ? (
                     <>
                       {(
-                        Number(buyQuote.tokensOutCappedRaw.toString()) / 1e6
+                        Number(buyQuote.tokensOutCappedRaw.toString()) / 1e9
                       ).toLocaleString(undefined, {
                         maximumFractionDigits: 2,
                       })}{" "}

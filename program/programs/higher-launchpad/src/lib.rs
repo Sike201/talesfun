@@ -35,17 +35,22 @@ pub const OMNIPAIR_PROGRAM_ID: Pubkey = pubkey!("GP5yjX245UK28bLJQgG4WSHGT9ZyeoC
 
 /// Omnipair V2 (Dusk) market program. Graduation links `gamm_pool` to a market
 /// this program owns. Legacy `bootstrap_omnipair_pool` still targets V1.
+/// Devnet (public / Helius): `9gEvWS…`. Mainnet: `DuskWhsw…` — flip via `dusk-mainnet` feature.
+#[cfg(feature = "dusk-mainnet")]
 pub const DUSK_PROGRAM_ID: Pubkey = pubkey!("DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj");
+#[cfg(not(feature = "dusk-mainnet"))]
+pub const DUSK_PROGRAM_ID: Pubkey = pubkey!("9gEvWS1Vqxmd9qr9w5KpEN2PGcn9DN1rE5NptD1ZcqXH");
 
 pub const TOKEN_2022_PROGRAM_ID: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 pub const MPL_TOKEN_METADATA_ID: Pubkey = pubkey!("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-/// Every token has exactly 1,000,000,000 units (with 6 decimals = 1_000_000_000_000_000 raw)
-pub const FIXED_SUPPLY: u64 = 1_000_000_000_000_000; // 1B * 10^6
+/// Every token has exactly 1,000,000,000 units (with 9 decimals = 1_000_000_000_000_000_000 raw).
+/// 9 decimals match WSOL so Dusk V2 LP / market init accepts the pair.
+pub const FIXED_SUPPLY: u64 = 1_000_000_000_000_000_000; // 1B * 10^9
 pub const FIXED_SUPPLY_UI: u64 = 1_000_000_000;
-pub const TOKEN_DECIMALS: u8 = 6;
+pub const TOKEN_DECIMALS: u8 = 9;
 
 /// Net SOL into the curve (after creator fee) cumulated in `token_state.sol_raised` before graduation.
 /// Production: **85 SOL** — exhausts ~793.1M bonding tokens (Pump-like completion).
@@ -64,14 +69,14 @@ pub const LP_FEE_BPS: u16 = 100;
 /// Total bonding-curve fee: 100 bps = 1% (all LP; no creator cut).
 pub const TOTAL_FEE_BPS: u16 = 100;
 
-/// Virtual token reserve for smooth curve — matches pump.fun math
-pub const VIRTUAL_TOKEN_RESERVE_INITIAL: u64 = 1_073_000_191_000_000; // 1.073B * 10^6
+/// Virtual token reserve for smooth curve — matches pump.fun math (scaled to 9 decimals)
+pub const VIRTUAL_TOKEN_RESERVE_INITIAL: u64 = 1_073_000_191_000_000_000; // 1.073B * 10^9
 
 /// Bonding curve — tokens available for sale (~79.3% of supply)
-pub const BONDING_CURVE_ALLOCATION: u64 = 793_100_000_000_000; // 793.1M * 10^6
+pub const BONDING_CURVE_ALLOCATION: u64 = 793_100_000_000_000_000; // 793.1M * 10^9
 
 /// Tokens seeded into GAMM pool at graduation (~20.7% of supply)
-pub const GAMM_POOL_ALLOCATION: u64 = 206_900_000_000_000; // 206.9M * 10^6
+pub const GAMM_POOL_ALLOCATION: u64 = 206_900_000_000_000_000; // 206.9M * 10^9
 
 /// Platform fee on graduation: 2% of raised SOL
 pub const PLATFORM_FEE_BPS: u16 = 200;

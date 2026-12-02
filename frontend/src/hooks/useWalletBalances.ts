@@ -11,7 +11,7 @@ import {
 } from "@solana/spl-token";
 
 /** Default when mint is missing or unreadable. */
-const DEFAULT_TOKEN_DECIMALS = 6;
+const DEFAULT_TOKEN_DECIMALS = 9;
 
 export type WalletBalancesState = {
   /** SOL in lamports */

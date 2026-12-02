@@ -242,7 +242,7 @@ export default function CreatePage() {
       metaUri: string,
       imgUrl: string
     ) => {
-      const totalSupplyRaw = FIXED_SUPPLY * 1_000_000;
+      const totalSupplyRaw = FIXED_SUPPLY * 1_000_000_000;
       const persistPayload = {
         mint: mintPk.toBase58(),
         creator: publicKey!.toBase58(),

@@ -83,6 +83,18 @@ function normalizeTokenUpsert(body: Record<string, unknown>) {
     row.total_supply = body.total_supply;
   }
 
+  const gammPool = optStr(body.gamm_pool ?? body.gammPool);
+  if (gammPool) {
+    row.gamm_pool = gammPool;
+  }
+
+  if (body.sol_raised != null && body.sol_raised !== "") {
+    row.sol_raised = body.sol_raised;
+  }
+  if (body.current_price != null && body.current_price !== "") {
+    row.current_price = body.current_price;
+  }
+
   return { row };
 }
 

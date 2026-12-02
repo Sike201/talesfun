@@ -135,7 +135,7 @@ export async function sendBondingSwapTx(params: {
 
   let rawStr = tokenAmountRaw;
   if (!rawStr) {
-    const raw = Math.floor(amountUi * 1e6);
+    const raw = Math.floor(amountUi * 1e9);
     if (!(raw > 0)) throw new Error("Invalid token amount");
     rawStr = String(raw);
   }

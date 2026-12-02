@@ -76,6 +76,9 @@ export interface CreatorStats {
 }
 
 export const FIXED_SUPPLY = 1_000_000_000;
+/** Must match on-chain `TOKEN_DECIMALS` (9 so Dusk+WSOL markets can open). */
+export const TOKEN_DECIMALS = 9;
+export const TOKEN_RAW_PER_UI = 10 ** TOKEN_DECIMALS;
 
 /** Display / progress target; must match deployed program threshold. Default 85 (prod). Set `NEXT_PUBLIC_GRADUATION_SOL=0.5` when using a `dev-graduation` program build. */
 export const GRADUATION_SOL: number = (() => {

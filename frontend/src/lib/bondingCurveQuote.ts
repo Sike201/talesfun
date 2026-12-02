@@ -160,8 +160,8 @@ export function logBondingQuoteDebug(
 ): void {
   if (process.env.NEXT_PUBLIC_DEBUG_BONDING_UI !== "1") return;
   const rem = token.chainRealTokenReserveRaw ?? "0";
-  const remUi = Number(rem) / 1e6;
-  const outUi = Number(q.tokensOutCappedRaw.toString()) / 1e6;
+  const remUi = Number(rem) / 1e9;
+  const outUi = Number(q.tokensOutCappedRaw.toString()) / 1e9;
   const progress = calcBondingCurveProgress(token.solRaised, token.targetSOL);
   console.log(`[higher:bonding-ui] ${label}`, {
     gross_sol_input: q.grossSolUi,
