@@ -330,34 +330,27 @@ async function main() {
     )
   );
 
-  let running = false;
-  const tick = async () => {
-    if (running) {
-      console.warn("[liquidator] previous pass still running — skip");
-      return;
-    }
-    running = true;
-    const t0 = Date.now();
-    try {
-      const summary = await onePass(connection, keeper);
-      console.log(
-        `[liquidator] ${new Date().toISOString()} pools=${summary.pools} dusk=${summary.dusk} scanned=${summary.scanned} liquidatable=${summary.liquidatable} seized=${summary.liquidated} skipped=${summary.skipped} ${Date.now() - t0}ms`,
-        summary.sigs.length ? summary.sigs : ""
-      );
-    } catch (e) {
-      console.error(
-        `[liquidator] pass failed ${Date.now() - t0}ms`,
-        e instanceof Error ? e.message : e
-      );
-    } finally {
-      running = false;
+  // Sequential loop: wait for each pass to finish, then sleep INTERVAL_MS.
+  // setInterval overlapped when a pass took ≈ the interval (~3s).
+  const loop = async () => {
+    for (;;) {
+      const t0 = Date.now();
+      try {
+        const summary = await onePass(connection, keeper);
+        console.log(
+          `[liquidator] ${new Date().toISOString()} pools=${summary.pools} dusk=${summary.dusk} scanned=${summary.scanned} liquidatable=${summary.liquidatable} seized=${summary.liquidated} skipped=${summary.skipped} ${Date.now() - t0}ms`,
+          summary.sigs.length ? summary.sigs : ""
+        );
+      } catch (e) {
+        console.error(
+          `[liquidator] pass failed ${Date.now() - t0}ms`,
+          e instanceof Error ? e.message : e
+        );
+      }
+      await new Promise(r => setTimeout(r, INTERVAL_MS));
     }
   };
-
-  await tick();
-  setInterval(() => {
-    void tick();
-  }, INTERVAL_MS);
+  await loop();
 }
 
 main().catch(e => {
