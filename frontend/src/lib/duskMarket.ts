@@ -2033,9 +2033,35 @@ export async function sendDuskCloseBorrowTx(params: {
   return { signature };
 }
 
+export type DuskCloseQuote = import("./omnipairLending").ClosePositionQuote & {
+  /** Posted margin in settlement units (SOL for long, TOKEN for short). */
+  marginCostUi: number;
+  /** (receive − marginCost) in USD — same basis as Phantom residual. */
+  realizedPnlUsd: number;
+};
+
+function duskClosePnlUsd(params: {
+  direction: "long" | "short";
+  receiveUi: number;
+  marginCostUi: number;
+  markSpotSol: number;
+  solUsd: number;
+}): number {
+  const { direction, receiveUi, marginCostUi, markSpotSol, solUsd } = params;
+  if (!(solUsd > 0)) return 0;
+  if (direction === "long") {
+    return (receiveUi - marginCostUi) * solUsd;
+  }
+  // Short residual is project tokens; cost basis is token margin.
+  const spot = markSpotSol > 0 ? markSpotSol : 0;
+  return (receiveUi - marginCostUi) * spot * solUsd;
+}
+
 /**
- * Client-side close preview for Dusk leverage positions (no V1 onChain PDA).
- * Residual settles in the debt asset: long → SOL, short → project token.
+ * Sync close preview for Dusk leverage.
+ * Uses **cash** reserves (not virtual) so impact matches thin books, and never
+ * invents profit via an optimistic virtual CPMM. Prefer `quoteDuskCloseLive`
+ * when a positionId is available — that path uses previewSwap + live debt.
  */
 export function quoteDuskCloseFromPosition(params: {
   direction: "long" | "short";
@@ -2050,7 +2076,7 @@ export function quoteDuskCloseFromPosition(params: {
   totalSupply?: number;
   /** Live UI spot — pool snapshot spot is sometimes 0/stale on first paint. */
   markSpotSol?: number;
-}): import("./omnipairLending").ClosePositionQuote {
+}): DuskCloseQuote {
   const {
     direction,
     leverage,
@@ -2073,64 +2099,67 @@ export function quoteDuskCloseFromPosition(params: {
   const markSpotSol = spot;
   const markPriceUsd = markSpotSol * solUsd;
   const markMcapUsd = markPriceUsd * totalSupply;
-  const swapFeeBps =
-    (snapshot.swapFeeBps ?? OMNIPAIR_SWAP_FEE_BPS) + 30; /* platform */
+  // Dusk close fees are market swap fees only — no site platform skim on close.
+  const swapFeeBps = snapshot.swapFeeBps ?? OMNIPAIR_SWAP_FEE_BPS;
+  const feeRate = swapFeeBps / 10_000;
 
   let collProjUi = 0;
   let collSolUi = 0;
   let debtSolUi = 0;
   let debtProjUi = 0;
 
-  if (params.collateralRaw && params.debtRaw) {
+  // Accept debt/coll independently — open stores debtRaw but often not coll.
+  if (params.debtRaw) {
     if (direction === "long") {
-      collProjUi = Number(BigInt(params.collateralRaw)) / scale;
       debtSolUi = Number(BigInt(params.debtRaw)) / 1e9;
     } else {
-      collSolUi = Number(BigInt(params.collateralRaw)) / 1e9;
       debtProjUi = Number(BigInt(params.debtRaw)) / scale;
     }
-  } else if (direction === "long") {
-    debtSolUi = marginUi * Math.max(0, L - 1);
-    const spendSol = marginUi * L;
-    const px = entrySpotSol > 0 ? entrySpotSol : spot;
-    collProjUi = px > 0 ? spendSol / px : 0;
-  } else {
-    debtProjUi = marginUi * Math.max(0, L - 1);
-    const notionalTok = marginUi * L;
-    const px = entrySpotSol > 0 ? entrySpotSol : spot;
-    collSolUi = px > 0 ? notionalTok * px : 0;
+  }
+  if (params.collateralRaw) {
+    if (direction === "long") {
+      collProjUi = Number(BigInt(params.collateralRaw)) / scale;
+    } else {
+      collSolUi = Number(BigInt(params.collateralRaw)) / 1e9;
+    }
   }
 
-  // Equity fallback when reserves/spot are thin — still show a non-zero receive
-  // so the modal never paints "0.0000 SOL" next to a real realised PnL.
-  const equitySolFallback =
-    direction === "long"
-      ? (() => {
-          const ratio =
-            entrySpotSol > 0 && spot > 0 ? spot / entrySpotSol : 1;
-          return Math.max(0, marginUi * (1 + L * (ratio - 1)));
-        })()
-      : 0;
+  if (direction === "long") {
+    if (!(debtSolUi > 0)) debtSolUi = marginUi * Math.max(0, L - 1);
+    if (!(collProjUi > 0)) {
+      const px = entrySpotSol > 0 ? entrySpotSol : spot;
+      collProjUi = px > 0 ? (marginUi * L) / px : 0;
+    }
+  } else {
+    if (!(debtProjUi > 0)) debtProjUi = marginUi * Math.max(0, L - 1);
+    if (!(collSolUi > 0)) {
+      const px = entrySpotSol > 0 ? entrySpotSol : spot;
+      collSolUi = px > 0 ? marginUi * L * px : 0;
+    }
+  }
+
+  // Cash book for impact — virtuals understate exit drag on thin Dusk markets.
+  const cashSol =
+    Number(snapshot.reserveSolRaw ?? snapshot.virtualReserveSolRaw ?? 0) / 1e9;
+  const cashTok =
+    Number(
+      snapshot.reserveProjectRaw ?? snapshot.virtualReserveProjectRaw ?? 0
+    ) / scale;
 
   if (direction === "short") {
-    const xSol =
-      Number(snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
-    const yTok =
-      Number(snapshot.virtualReserveProjectRaw ?? snapshot.reserveProjectRaw) /
-      scale;
-    const feeRate = (snapshot.swapFeeBps ?? 30) / 10_000;
-    const platRate = 30 / 10_000;
     let tokensFromColl = 0;
     let impactPct = 0;
-    if (collSolUi > 0 && xSol > 0 && yTok > 0) {
-      const dxGross = collSolUi * (1 - platRate);
-      const dxNet = dxGross * (1 - feeRate);
-      tokensFromColl = (dxNet * yTok) / (xSol + dxNet);
+    if (collSolUi > 0 && cashSol > 0 && cashTok > 0) {
+      const dxNet = collSolUi * (1 - feeRate);
+      tokensFromColl = (dxNet * cashTok) / (cashSol + dxNet);
       const midTok = markSpotSol > 0 ? collSolUi / markSpotSol : 0;
       impactPct =
         midTok > 0
           ? Math.max(0, ((midTok - tokensFromColl) / midTok) * 100)
           : 0;
+    } else if (collSolUi > 0 && markSpotSol > 0) {
+      // No cash depth — mid minus fee only (still no phantom profit).
+      tokensFromColl = (collSolUi / markSpotSol) * (1 - feeRate);
     }
     const residualTok = Math.max(0, tokensFromColl - debtProjUi);
     const slipFactor = 1 + Math.max(0.5, slippagePercent) / 100;
@@ -2138,6 +2167,13 @@ export function quoteDuskCloseFromPosition(params: {
       0,
       tokensFromColl / slipFactor - debtProjUi
     );
+    const realizedPnlUsd = duskClosePnlUsd({
+      direction: "short",
+      receiveUi: residualTok,
+      marginCostUi: marginUi,
+      markSpotSol,
+      solUsd,
+    });
     return {
       direction,
       collateralUi: collSolUi,
@@ -2149,42 +2185,40 @@ export function quoteDuskCloseFromPosition(params: {
       receiveSymbol: "TOKEN",
       grossSwapOutUi: tokensFromColl,
       swapFeeBps,
-      swapFeeUi: collSolUi * (swapFeeBps / 10_000),
+      swapFeeUi: collSolUi * feeRate,
       priceImpactPct: impactPct,
       markSpotSol,
       markPriceUsd,
       markMcapUsd,
       singleSignatureLikely: true,
+      marginCostUi: marginUi,
+      realizedPnlUsd,
     };
   }
 
-  // Long: sell collateral tokens → SOL, residual = SOL − debt (inline CPMM).
-  const xTok =
-    Number(snapshot.virtualReserveProjectRaw ?? snapshot.reserveProjectRaw) /
-    scale;
-  const ySol =
-    Number(snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
-  const feeRate = (snapshot.swapFeeBps ?? 30) / 10_000;
-  const platRate = 30 / 10_000;
+  // Long: sell collateral tokens → SOL on cash book, residual = SOL − debt.
   let grossSol = 0;
   let impactPct = 0;
-  if (collProjUi > 0 && xTok > 0 && ySol > 0) {
-    const dxGross = collProjUi * (1 - platRate);
-    const dxNet = dxGross * (1 - feeRate);
-    grossSol = (dxNet * ySol) / (xTok + dxNet);
+  if (collProjUi > 0 && cashTok > 0 && cashSol > 0) {
+    const dxNet = collProjUi * (1 - feeRate);
+    grossSol = (dxNet * cashSol) / (cashTok + dxNet);
     const midSol = markSpotSol * collProjUi;
     impactPct =
       midSol > 0 ? Math.max(0, ((midSol - grossSol) / midSol) * 100) : 0;
+  } else if (collProjUi > 0 && markSpotSol > 0) {
+    grossSol = collProjUi * markSpotSol * (1 - feeRate);
   }
   const slipFactor = 1 + Math.max(0.5, slippagePercent) / 100;
   const minGrossSol = grossSol / slipFactor;
-  let receiveUi = Math.max(0, grossSol - debtSolUi);
-  let minReceiveUi = Math.max(0, minGrossSol - debtSolUi);
-  // If CPMM quote collapsed (empty reserves / bad spot) use equity fallback.
-  if (!(receiveUi > 0) && equitySolFallback > 0) {
-    receiveUi = equitySolFallback;
-    minReceiveUi = equitySolFallback * (1 - Math.max(0.5, slippagePercent) / 100);
-  }
+  const receiveUi = Math.max(0, grossSol - debtSolUi);
+  const minReceiveUi = Math.max(0, minGrossSol - debtSolUi);
+  const realizedPnlUsd = duskClosePnlUsd({
+    direction: "long",
+    receiveUi,
+    marginCostUi: marginUi,
+    markSpotSol,
+    solUsd,
+  });
   return {
     direction,
     collateralUi: collProjUi,
@@ -2196,12 +2230,209 @@ export function quoteDuskCloseFromPosition(params: {
     receiveSymbol: "SOL",
     grossSwapOutUi: grossSol > 0 ? grossSol : receiveUi + debtSolUi,
     swapFeeBps,
-    swapFeeUi: grossSol * (swapFeeBps / 10_000),
+    swapFeeUi: grossSol * feeRate,
     priceImpactPct: impactPct,
     markSpotSol,
     markPriceUsd,
     markMcapUsd,
     singleSignatureLikely: true,
+    marginCostUi: marginUi,
+    realizedPnlUsd,
   };
+}
+
+/**
+ * Authoritative Dusk close quote: live leverage PDA + `previewSwap`.
+ * Matches what Phantom nets far better than the ideal margin×L CPMM.
+ */
+export async function quoteDuskCloseLive(params: {
+  connection: Connection;
+  wallet?: AnchorWallet | null;
+  snapshot: OmnipairPoolSnapshot;
+  direction: "long" | "short";
+  positionId: string;
+  owner: PublicKey;
+  marginUi: number;
+  leverage: number;
+  entrySpotSol: number;
+  slippagePercent?: number;
+  solUsd: number;
+  totalSupply?: number;
+  markSpotSol?: number;
+  /** Fallback when PDA fetch fails. */
+  collateralRaw?: string;
+  debtRaw?: string;
+}): Promise<DuskCloseQuote> {
+  const {
+    connection,
+    snapshot,
+    direction,
+    owner,
+    marginUi,
+    leverage,
+    entrySpotSol,
+    slippagePercent = 8,
+    solUsd,
+    totalSupply = 1_000_000_000,
+  } = params;
+  const fallback = () =>
+    quoteDuskCloseFromPosition({
+      direction,
+      leverage,
+      marginUi,
+      entrySpotSol,
+      collateralRaw: params.collateralRaw,
+      debtRaw: params.debtRaw,
+      snapshot,
+      slippagePercent,
+      solUsd,
+      totalSupply,
+      markSpotSol: params.markSpotSol,
+    });
+
+  try {
+    const wallet = params.wallet ?? readOnlyWallet(connection);
+    const dusk = duskFor(connection, wallet);
+    const positionId = new PublicKey(params.positionId);
+    const [leveragePosition] = deriveLeveragePositionAddress(
+      snapshot.pair,
+      owner,
+      positionId
+    );
+    const [pos, market] = await Promise.all([
+      dusk.get.leveragePosition(leveragePosition),
+      dusk.get.market(snapshot.pair),
+    ]);
+
+    const collRaw = BigInt(
+      (pos as { collateralAmount?: { toString(): string } }).collateralAmount?.toString?.() ??
+        "0"
+    );
+    const debtShares = BigInt(
+      (pos as { debtShares?: { toString(): string } }).debtShares?.toString?.() ??
+        "0"
+    );
+    const debtPrincipal = BigInt(
+      (pos as { debtPrincipal?: { toString(): string } }).debtPrincipal?.toString?.() ??
+        "0"
+    );
+    const marginRaw = BigInt(
+      (pos as { marginAmount?: { toString(): string } }).marginAmount?.toString?.() ??
+        "0"
+    );
+    // debtAsset: 0 = base, 1 = quote (WSOL on our markets for longs).
+    const debtAssetNum = Number(
+      (pos as { debtAsset?: number }).debtAsset ?? (direction === "long" ? 1 : 0)
+    );
+    const baseMint = asPubkey(market.baseSide.assetMint);
+    const quoteMint = asPubkey(market.quoteSide.assetMint);
+    const debtIsQuote = debtAssetNum === 1;
+    const debtMint = debtIsQuote ? quoteMint : baseMint;
+    const collMint = debtIsQuote ? baseMint : quoteMint;
+    const indexNad = BigInt(
+      debtIsQuote
+        ? (market.debt as { quoteBorrowIndexNad?: { toString(): string } })
+            .quoteBorrowIndexNad?.toString?.() ?? "1000000000"
+        : (market.debt as { baseBorrowIndexNad?: { toString(): string } })
+            .baseBorrowIndexNad?.toString?.() ?? "1000000000"
+    );
+    const debtRaw =
+      debtShares > BigInt(0)
+        ? (debtShares * indexNad) / BigInt(1_000_000_000)
+        : debtPrincipal;
+
+    if (collRaw <= BigInt(0)) return fallback();
+
+    const dec = snapshot.projectTokenDecimals || 9;
+    const collDec = collMint.equals(NATIVE_MINT) ? 9 : dec;
+    const debtDec = debtMint.equals(NATIVE_MINT) ? 9 : dec;
+    const marginCostUi =
+      marginRaw > BigInt(0)
+        ? Number(marginRaw) / 10 ** (direction === "long" ? 9 : dec)
+        : marginUi;
+
+    let netOut = BigInt(0);
+    let feeAtoms = BigInt(0);
+    try {
+      const quote = await dusk.get.previewSwap({
+        market: snapshot.pair,
+        assetInMint: collMint,
+        assetOutMint: debtMint,
+        exactAssetIn: new BN(collRaw.toString()),
+      });
+      netOut = bn(quote.netAmountOut);
+      const feeField =
+        (quote as { feeAmount?: { toString(): string } }).feeAmount ??
+        (quote as { totalFeeAmount?: { toString(): string } }).totalFeeAmount;
+      if (feeField != null) feeAtoms = bn(feeField);
+    } catch (e) {
+      console.warn("[dusk] close previewSwap failed — sync fallback", e);
+      return fallback();
+    }
+
+    const residual = netOut > debtRaw ? netOut - debtRaw : BigInt(0);
+    const receiveUi = Number(residual) / 10 ** debtDec;
+    const collUi = Number(collRaw) / 10 ** collDec;
+    const debtUi = Number(debtRaw) / 10 ** debtDec;
+    const grossOutUi = Number(netOut) / 10 ** debtDec;
+    const spot = Math.max(
+      params.markSpotSol ?? 0,
+      snapshot.spotPriceSol ?? 0,
+      entrySpotSol > 0 ? entrySpotSol : 0,
+      0
+    );
+    const midOut =
+      direction === "long"
+        ? collUi * spot
+        : spot > 0
+          ? collUi / spot
+          : 0;
+    const impactPct =
+      midOut > 0
+        ? Math.max(0, ((midOut - grossOutUi) / midOut) * 100)
+        : 0;
+    const slipFactor = 1 + Math.max(0.5, slippagePercent) / 100;
+    const minGross = grossOutUi / slipFactor;
+    const minReceiveUi = Math.max(0, minGross - debtUi);
+    const swapFeeBps = snapshot.swapFeeBps ?? OMNIPAIR_SWAP_FEE_BPS;
+    const swapFeeUi =
+      feeAtoms > BigInt(0)
+        ? Number(feeAtoms) / 10 ** debtDec
+        : direction === "long"
+          ? collUi * spot * (swapFeeBps / 10_000)
+          : collUi * (swapFeeBps / 10_000);
+    const markPriceUsd = spot * solUsd;
+    const realizedPnlUsd = duskClosePnlUsd({
+      direction,
+      receiveUi,
+      marginCostUi,
+      markSpotSol: spot,
+      solUsd,
+    });
+
+    return {
+      direction,
+      collateralUi: collUi,
+      collateralSymbol: direction === "long" ? "TOKEN" : "SOL",
+      debtUi,
+      debtSymbol: direction === "long" ? "SOL" : "TOKEN",
+      receiveUi,
+      minReceiveUi,
+      receiveSymbol: direction === "long" ? "SOL" : "TOKEN",
+      grossSwapOutUi: grossOutUi,
+      swapFeeBps,
+      swapFeeUi,
+      priceImpactPct: impactPct,
+      markSpotSol: spot,
+      markPriceUsd,
+      markMcapUsd: markPriceUsd * totalSupply,
+      singleSignatureLikely: true,
+      marginCostUi,
+      realizedPnlUsd,
+    };
+  } catch (e) {
+    console.warn("[dusk] quoteDuskCloseLive failed", e);
+    return fallback();
+  }
 }
 

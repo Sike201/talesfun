@@ -31,9 +31,12 @@ import {
 } from "@/lib/omnipairLending";
 import {
   quoteDuskCloseFromPosition,
+  quoteDuskCloseLive,
+  type DuskCloseQuote,
   sendDuskCloseBorrowTx,
   sendDuskCloseLeverageTx,
 } from "@/lib/duskMarket";
+import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import {
   executableTradePnlUsd,
   longMarginSolUi,
@@ -237,6 +240,9 @@ export default function TokenPositionsList({
     null
   );
   const [closeSlippage, setCloseSlippage] = useState(8);
+  const [duskLiveQuote, setDuskLiveQuote] = useState<DuskCloseQuote | null>(
+    null
+  );
 
   useEffect(() => {
     if (!pendingClosePositionId) return;
@@ -254,6 +260,71 @@ export default function TokenPositionsList({
 
   const usd = solUsd ?? 140;
   const supply = totalSupply > 0 ? totalSupply : 1_000_000_000;
+
+  // Authoritative Dusk close quote (previewSwap + live debt) when modal opens.
+  useEffect(() => {
+    if (
+      !closeTarget ||
+      closeTarget.kind !== "trade" ||
+      !omnipairPoolSnapshot ||
+      !(
+        omnipairPoolSnapshot.protocol === "dusk" ||
+        closeTarget.protocol === "dusk" ||
+        Boolean(closeTarget.positionId)
+      ) ||
+      !closeTarget.positionId ||
+      !connectedWallet
+    ) {
+      setDuskLiveQuote(null);
+      return;
+    }
+    let cancelled = false;
+    const owner = new PublicKey(connectedWallet);
+    const anchorWallet = walletAdapter.publicKey
+      ? ({
+          publicKey: walletAdapter.publicKey,
+          signTransaction: walletAdapter.signTransaction?.bind(walletAdapter),
+          signAllTransactions:
+            walletAdapter.signAllTransactions?.bind(walletAdapter),
+        } as AnchorWallet)
+      : null;
+    void quoteDuskCloseLive({
+      connection,
+      wallet: anchorWallet,
+      snapshot: omnipairPoolSnapshot,
+      direction: closeTarget.direction,
+      positionId: closeTarget.positionId,
+      owner,
+      marginUi: closeTarget.marginUi,
+      leverage: closeTarget.leverage,
+      entrySpotSol: closeTarget.entrySpotSol,
+      slippagePercent: closeSlippage,
+      solUsd: usd,
+      totalSupply: supply,
+      markSpotSol: spotSol,
+      collateralRaw: closeTarget.collateralRaw,
+      debtRaw: closeTarget.debtRaw,
+    })
+      .then(q => {
+        if (!cancelled) setDuskLiveQuote(q);
+      })
+      .catch(() => {
+        if (!cancelled) setDuskLiveQuote(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    closeTarget?.id,
+    closeTarget?.positionId,
+    closeSlippage,
+    spotSol,
+    omnipairPoolSnapshot?.pair?.toBase58?.(),
+    connectedWallet,
+    usd,
+    supply,
+  ]);
   const projectIcon = imageUrl?.trim() || null;
 
   const refresh = useCallback(async () => {
@@ -531,14 +602,43 @@ export default function TokenPositionsList({
     const duskMarket = omnipairPoolSnapshot?.protocol === "dusk";
     for (const p of displayTrades) {
       const duskRow = duskMarket || p.protocol === "dusk";
-      const exec = executableTradePnlUsd({
-        pos: p,
-        onChain: duskRow ? null : onChain,
-        snapshot: omnipairPoolSnapshot,
-        spotSol,
-        solUsd: usd,
-        totalSupply: supply,
-      });
+      const duskQuote =
+        duskRow && omnipairPoolSnapshot
+          ? quoteDuskCloseFromPosition({
+              direction: p.direction,
+              leverage: p.leverage,
+              marginUi: p.marginUi,
+              entrySpotSol: p.entrySpotSol,
+              collateralRaw: p.collateralRaw,
+              debtRaw: p.debtRaw,
+              snapshot: omnipairPoolSnapshot,
+              slippagePercent: 8,
+              solUsd: usd,
+              totalSupply: supply,
+              markSpotSol: spotSol,
+            })
+          : null;
+      const exec = duskQuote
+        ? {
+            entryUsd:
+              p.direction === "long"
+                ? p.marginUi * usd
+                : p.marginUi * spotSol * usd,
+            pnlUsd: duskQuote.realizedPnlUsd,
+            markUsd:
+              duskQuote.receiveSymbol === "SOL"
+                ? duskQuote.receiveUi * usd
+                : duskQuote.receiveUi * spotSol * usd,
+            isExecutable: true,
+          }
+        : executableTradePnlUsd({
+            pos: p,
+            onChain: duskRow ? null : onChain,
+            snapshot: omnipairPoolSnapshot,
+            spotSol,
+            solUsd: usd,
+            totalSupply: supply,
+          });
       // Size = gross collateral notional; Value = equity (coll − debt).
       // Never blend V1 shared PDA into Dusk isolated leverage equity.
       const rowRisk = duskRow ? null : risk;
@@ -839,15 +939,44 @@ export default function TokenPositionsList({
   const renderTradeRow = (p: OpenLeveragePosition) => {
     const duskRow =
       p.protocol === "dusk" || omnipairPoolSnapshot?.protocol === "dusk";
-    const execMark = executableTradePnlUsd({
-      pos: p,
-      // Dusk leverage is a separate PDA — never mark it with the V1 shared account.
-      onChain: duskRow ? null : onChain,
-      snapshot: omnipairPoolSnapshot,
-      spotSol,
-      solUsd: usd,
-      totalSupply: supply,
-    });
+    const duskQuote =
+      duskRow && omnipairPoolSnapshot
+        ? quoteDuskCloseFromPosition({
+            direction: p.direction,
+            leverage: p.leverage,
+            marginUi: p.marginUi,
+            entrySpotSol: p.entrySpotSol,
+            collateralRaw: p.collateralRaw,
+            debtRaw: p.debtRaw,
+            snapshot: omnipairPoolSnapshot,
+            slippagePercent: 8,
+            solUsd: usd,
+            totalSupply: supply,
+            markSpotSol: spotSol,
+          })
+        : null;
+    const execMark = duskQuote
+      ? {
+          entryUsd:
+            p.direction === "long"
+              ? p.marginUi * usd
+              : p.marginUi * spotSol * usd,
+          markUsd:
+            duskQuote.receiveSymbol === "SOL"
+              ? duskQuote.receiveUi * usd
+              : duskQuote.receiveUi * spotSol * usd,
+          pnlUsd: duskQuote.realizedPnlUsd,
+          isExecutable: true,
+        }
+      : executableTradePnlUsd({
+          pos: p,
+          // Dusk leverage is a separate PDA — never mark it with the V1 shared account.
+          onChain: duskRow ? null : onChain,
+          snapshot: omnipairPoolSnapshot,
+          spotSol,
+          solUsd: usd,
+          totalSupply: supply,
+        });
     // Prefer on-chain equity (coll − debt) only for V1 shared PDA rows.
     const rowRisk = duskRow ? null : risk;
     const collUsd = rowRisk?.collateralUsd ?? 0;
@@ -863,11 +992,13 @@ export default function TokenPositionsList({
             : execMark.markUsd
           : 0;
     const pnlUsd =
-      equityFromRisk > 0
-        ? markUsd - execMark.entryUsd
-        : execMark.markUsd > 0 || execMark.isExecutable
-          ? execMark.pnlUsd
-          : 0;
+      duskQuote != null
+        ? duskQuote.realizedPnlUsd
+        : equityFromRisk > 0
+          ? markUsd - execMark.entryUsd
+          : execMark.markUsd > 0 || execMark.isExecutable
+            ? execMark.pnlUsd
+            : 0;
     const expanded = expandedId === p.id;
     const busy = busyId === p.id;
     const sideLabel = p.direction === "long" ? "Long" : "Short";
@@ -1508,14 +1639,34 @@ export default function TokenPositionsList({
           realizedPnlUsd={
             closeTarget.kind === "loan"
               ? 0
-              : executableTradePnlUsd({
-                  pos: closeTarget,
-                  onChain,
-                  snapshot: omnipairPoolSnapshot,
-                  spotSol,
-                  solUsd: usd,
-                  totalSupply: supply,
-                }).pnlUsd
+              : duskLiveQuote
+                ? duskLiveQuote.realizedPnlUsd
+                : closeTarget.kind === "trade" &&
+                    omnipairPoolSnapshot &&
+                    (omnipairPoolSnapshot.protocol === "dusk" ||
+                      closeTarget.protocol === "dusk" ||
+                      Boolean(closeTarget.positionId))
+                  ? quoteDuskCloseFromPosition({
+                      direction: closeTarget.direction,
+                      leverage: closeTarget.leverage,
+                      marginUi: closeTarget.marginUi,
+                      entrySpotSol: closeTarget.entrySpotSol,
+                      collateralRaw: closeTarget.collateralRaw,
+                      debtRaw: closeTarget.debtRaw,
+                      snapshot: omnipairPoolSnapshot,
+                      slippagePercent: closeSlippage,
+                      solUsd: usd,
+                      totalSupply: supply,
+                      markSpotSol: spotSol,
+                    }).realizedPnlUsd
+                  : executableTradePnlUsd({
+                      pos: closeTarget,
+                      onChain,
+                      snapshot: omnipairPoolSnapshot,
+                      spotSol,
+                      solUsd: usd,
+                      totalSupply: supply,
+                    }).pnlUsd
           }
           quote={
             closeTarget.kind === "trade" &&
@@ -1523,7 +1674,8 @@ export default function TokenPositionsList({
             (omnipairPoolSnapshot.protocol === "dusk" ||
               closeTarget.protocol === "dusk" ||
               Boolean(closeTarget.positionId))
-              ? quoteDuskCloseFromPosition({
+              ? duskLiveQuote ??
+                quoteDuskCloseFromPosition({
                   direction: closeTarget.direction,
                   leverage: closeTarget.leverage,
                   marginUi: closeTarget.marginUi,

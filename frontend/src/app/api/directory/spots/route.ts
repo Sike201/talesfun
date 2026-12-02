@@ -1,12 +1,14 @@
 import { Connection, PublicKey } from "@solana/web3.js";
-import { fetchGraduatedOmnipairMintsFromChain } from "@/lib/program";
 import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { supabase } from "@/lib/supabase";
 
 export const dynamic = "force-dynamic";
 
-const SPOT_CONCURRENCY = 6;
+/** Higher concurrency — each snapshot is independent RPC. */
+const SPOT_CONCURRENCY = 12;
 const DEFAULT_PK = PublicKey.default.toBase58();
+/** Cap priced markets so cold starts stay under ~1s. */
+const MAX_SPOTS = 40;
 
 function rpcConnection(): Connection {
   const rpc =
@@ -18,33 +20,25 @@ function rpcConnection(): Connection {
 
 /**
  * GET /api/directory/spots
- * Live Omnipair/Dusk mid (SOL per UI token) for every graduated mint with a
- * real gamm_pool — combining current-program chain accounts AND Supabase rows
- * (so older deployments/curves also show live Omnipair market caps).
+ * Live Omnipair/Dusk mid for graduated Supabase rows with a real gamm_pool.
+ * Skips chain GPA (slow) — indexer already stores linked pool addresses.
  */
 export async function GET() {
   try {
     const connection = rpcConnection();
-    const [chainGraduated, sbRes] = await Promise.all([
-      fetchGraduatedOmnipairMintsFromChain(connection).catch(() => []),
-      supabase
-        .from("tokens")
-        .select("mint, gamm_pool, phase")
-        .eq("phase", "graduated")
-        .not("gamm_pool", "is", null)
-        .limit(200),
-    ]);
+    const sbRes = await supabase
+      .from("tokens")
+      .select("mint, gamm_pool, phase, updated_at")
+      .eq("phase", "graduated")
+      .not("gamm_pool", "is", null)
+      .order("updated_at", { ascending: false })
+      .limit(MAX_SPOTS);
 
     const poolByMint = new Map<string, string>();
     for (const row of sbRes.data ?? []) {
       const m = typeof row.mint === "string" ? row.mint.trim() : "";
       const p = typeof row.gamm_pool === "string" ? row.gamm_pool.trim() : "";
       if (m && p && p !== DEFAULT_PK) poolByMint.set(m, p);
-    }
-    for (const row of chainGraduated) {
-      if (row.mint && row.gammPool && row.gammPool !== DEFAULT_PK) {
-        poolByMint.set(row.mint, row.gammPool);
-      }
     }
 
     const targets = Array.from(poolByMint.entries()).map(([mint, gammPool]) => ({

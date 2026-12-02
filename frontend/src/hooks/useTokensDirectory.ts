@@ -208,16 +208,15 @@ export function useTokensDirectory() {
         // Kick chain GPA in parallel — don't block first paint on it.
         const chainPromise = fetchChainWithSu(undefined);
 
-        // Wait for spots + ranking before first paint — avoids ~1s flash of
-        // Supabase stubs with bonding-virtual mcaps / wrong Trending order.
-        const [solUsdJson, sbJson, serverSpotsJson, recentJson, devRecentJson, chainFirst] =
+        // Fast path (~300–500ms): Supabase + ranking only.
+        // Spots API can take seconds — apply in background so the grid paints
+        // immediately with correct order; graduated mcaps show $— then fill in.
+        const [solUsdJson, sbJson, recentJson, devRecentJson] =
           await Promise.all([
             solUsdPromise,
             sbPromise,
-            spotsPromise,
             recentPromise,
             devRecentPromise,
-            chainPromise,
           ]);
         if (cancelled) return;
 
@@ -232,12 +231,6 @@ export function useTokensDirectory() {
           t => !isDemoMarketMint(t.mint)
         );
         const byMint = supabaseTokensByMint(sbRows);
-
-        let chainRaw =
-          chainFirst.length > 0
-            ? chainFirst
-            : await fetchChainWithSu(su);
-        if (cancelled) return;
 
         const apiRecent =
           recentJson?.byMint && typeof recentJson.byMint === "object"
@@ -263,26 +256,14 @@ export function useTokensDirectory() {
           }
         }
         setLastTradeByMint(mergedRecent);
-        setRankingReady(true);
 
-        const chainList = chainRaw.filter(t => !isDemoMarketMint(t.mint));
-        const chainBacked = chainList.length > 0;
-        const serverSpotByMint: Record<string, number> =
-          serverSpotsJson?.byMint && typeof serverSpotsJson.byMint === "object"
-            ? (serverSpotsJson.byMint as Record<string, number>)
-            : {};
-
-        const unioned = unionDirectoryTokens({
-          chain: chainList,
-          supabase: quick,
-          previous: null,
-          byMintSb: byMint,
-          solUsd: su,
-        }).map(t =>
+        // Strip graduated bonding virtuals so we never flash inflated FDV.
+        const quickStripped = quick.map(t =>
           t.phase === "graduated" ? stripGraduatedCurvePricing(t) : t
         );
-        let merged = applySpotMapToTokens(unioned, serverSpotByMint, su);
         let volCache: Record<string, string> = {};
+        let chainBacked = false;
+        let serverSpotByMint: Record<string, number> = {};
         const writeCache = (toks: Token[], vol?: Record<string, string>) => {
           if (vol) volCache = vol;
           setExploreListCache({
@@ -293,7 +274,51 @@ export function useTokensDirectory() {
             chainBacked,
           });
         };
+        let merged = quickStripped;
+        if (quickStripped.length > 0) {
+          setTokens(quickStripped);
+          setRankingReady(true);
+          writeCache(quickStripped);
+        }
+
+        // Spots fill graduated mcaps without blocking first paint.
+        void spotsPromise.then(serverSpotsJson => {
+          if (cancelled) return;
+          serverSpotByMint =
+            serverSpotsJson?.byMint &&
+            typeof serverSpotsJson.byMint === "object"
+              ? (serverSpotsJson.byMint as Record<string, number>)
+              : {};
+          if (!Object.keys(serverSpotByMint).length) return;
+          setTokens(prev => {
+            const base = prev?.length ? prev : merged;
+            merged = applySpotMapToTokens(base, serverSpotByMint, su);
+            writeCache(merged);
+            return merged;
+          });
+        });
+
+        const chainFirst = await chainPromise;
+        if (cancelled) return;
+        let chainRaw =
+          chainFirst.length > 0 ? chainFirst : await fetchChainWithSu(su);
+        if (cancelled) return;
+
+        const chainList = chainRaw.filter(t => !isDemoMarketMint(t.mint));
+        chainBacked = chainList.length > 0;
+
+        const unioned = unionDirectoryTokens({
+          chain: chainList,
+          supabase: quick,
+          previous: null,
+          byMintSb: byMint,
+          solUsd: su,
+        }).map(t =>
+          t.phase === "graduated" ? stripGraduatedCurvePricing(t) : t
+        );
+        merged = applySpotMapToTokens(unioned, serverSpotByMint, su);
         setTokens(merged);
+        setRankingReady(true);
         writeCache(merged);
 
         // Client-side spot fill for any graduated mint the server missed

@@ -22,6 +22,7 @@ import {
   type OmnipairUserPositionView,
 } from "@/lib/omnipairLending";
 import {
+  quoteDuskCloseFromPosition,
   sendDuskCloseBorrowTx,
   sendDuskCloseLeverageTx,
   sendDuskOpenLeverageTx,
@@ -142,7 +143,7 @@ function TalesSegmentToggle<T extends string>({
   );
 }
 
-/** Compact Long / Short picker — density matches Swap segment chrome. */
+/** Separate Long / Short buttons — slightly smaller than the old tickets. */
 function TalesSideTickets({
   value,
   onChange,
@@ -158,28 +159,25 @@ function TalesSideTickets({
       label: "Long",
       Icon: OmnipairLongIcon,
       active:
-        "border-emerald-400/30 bg-emerald-500/[0.14] text-emerald-300",
-      idle: "border-transparent bg-transparent text-white/40 hover:text-emerald-300/80",
+        "border-emerald-400/35 bg-gradient-to-b from-emerald-500/[0.2] to-emerald-500/[0.07] text-emerald-300",
+      idle: "border-white/[0.07] bg-white/[0.03] text-white/45 hover:border-emerald-400/20 hover:bg-emerald-500/[0.06] hover:text-emerald-300/80",
       coinActive: "bg-emerald-400 text-black",
-      coinIdle: "bg-white/[0.06] text-white/40",
+      coinIdle: "bg-white/[0.06] text-white/45",
     },
     {
       id: "short" as const,
       label: "Short",
       Icon: OmnipairShortIcon,
-      active: "border-red-400/30 bg-red-500/[0.14] text-red-300",
-      idle: "border-transparent bg-transparent text-white/40 hover:text-red-300/80",
+      active:
+        "border-red-400/35 bg-gradient-to-b from-red-500/[0.2] to-red-500/[0.07] text-red-300",
+      idle: "border-white/[0.07] bg-white/[0.03] text-white/45 hover:border-red-400/20 hover:bg-red-500/[0.06] hover:text-red-300/80",
       coinActive: "bg-red-400 text-black",
-      coinIdle: "bg-white/[0.06] text-white/40",
+      coinIdle: "bg-white/[0.06] text-white/45",
     },
   ];
 
   return (
-    <div
-      role="group"
-      aria-label="Side"
-      className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-white/[0.08] bg-white/[0.06]"
-    >
+    <div role="group" aria-label="Side" className="grid grid-cols-2 gap-2">
       {sides.map(side => {
         const active = value === side.id;
         return (
@@ -190,9 +188,9 @@ function TalesSideTickets({
             disabled={disabled}
             onClick={() => onChange(side.id)}
             className={cn(
-              "group relative flex h-9 items-center justify-center gap-1.5 border px-2 text-[13px] font-semibold tracking-tight transition-colors duration-150",
-              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/25",
-              "disabled:pointer-events-none disabled:opacity-45",
+              "group relative flex h-9 items-center justify-center gap-2 overflow-hidden rounded-xl border px-2.5 text-[13px] font-semibold tracking-tight transition-colors duration-150",
+              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25",
+              "active:scale-[0.985] disabled:pointer-events-none disabled:opacity-45",
               active ? side.active : side.idle
             )}
           >
@@ -1351,15 +1349,53 @@ function LeveragePanel({
   // position (that account is public-borrow only and can include a separate loan).
   const duskIsolated = poolProtocol === "dusk";
   const openMark = openPos
-    ? executableTradePnlUsd({
-        pos: openPos,
-        onChain: duskIsolated ? null : onChainPos,
-        snapshot: omnipairPoolSnapshot,
-        spotSol: spot,
-        solUsd: usd,
-        totalSupply: token.totalSupply || 1_000_000_000,
-      })
-    : { entryUsd: 0, markUsd: 0, pnlUsd: 0, pnlPct: 0, exitImpactPct: 0, receiveSol: 0, isExecutable: false };
+    ? duskIsolated && omnipairPoolSnapshot
+      ? (() => {
+          const q = quoteDuskCloseFromPosition({
+            direction: openPos.direction,
+            leverage: openPos.leverage,
+            marginUi: openPos.marginUi,
+            entrySpotSol: openPos.entrySpotSol,
+            snapshot: omnipairPoolSnapshot,
+            solUsd: usd,
+            totalSupply: token.totalSupply || 1_000_000_000,
+            markSpotSol: spot,
+          });
+          const markUsd =
+            q.receiveSymbol === "SOL"
+              ? q.receiveUi * usd
+              : q.receiveUi * spot * usd;
+          const entryUsd =
+            openPos.direction === "long"
+              ? openPos.marginUi * usd
+              : openPos.marginUi * spot * usd;
+          return {
+            entryUsd,
+            markUsd,
+            pnlUsd: q.realizedPnlUsd,
+            pnlPct: entryUsd > 0 ? (q.realizedPnlUsd / entryUsd) * 100 : 0,
+            exitImpactPct: q.priceImpactPct,
+            receiveSol: q.receiveUi,
+            isExecutable: true,
+          };
+        })()
+      : executableTradePnlUsd({
+          pos: openPos,
+          onChain: duskIsolated ? null : onChainPos,
+          snapshot: omnipairPoolSnapshot,
+          spotSol: spot,
+          solUsd: usd,
+          totalSupply: token.totalSupply || 1_000_000_000,
+        })
+    : {
+        entryUsd: 0,
+        markUsd: 0,
+        pnlUsd: 0,
+        pnlPct: 0,
+        exitImpactPct: 0,
+        receiveSol: 0,
+        isExecutable: false,
+      };
   const openPnl = openMark.pnlUsd;
 
   // Raw balances only — never parse locale strings ("194,659" → 194).
