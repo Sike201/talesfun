@@ -122,9 +122,11 @@ export function chainPhaseLabelFromTokenState(state: any): "bonding" | "ready_to
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+const TOKEN_RAW_PER_UI = BigInt(1_000_000_000);
+
 function uiFromTokenRaw(raw: { toString(): string } | null | undefined): number {
   try {
-    return Number(BigInt(raw?.toString?.() ?? "0") / 1_000_000_000n);
+    return Number(BigInt(raw?.toString?.() ?? "0") / TOKEN_RAW_PER_UI);
   } catch {
     return 0;
   }
@@ -140,7 +142,7 @@ export function tokenStateToToken(
   const vSol = BigInt(vSolBn?.toString?.() ?? "0");
   const vToken = BigInt(vTokBn?.toString?.() ?? "0");
   // price = (vSol / 1e9) / (vToken / 1e9)  →  SOL per 1 UI token (9-dec mint)
-  const currentPrice = vToken > 0n ? Number(vSol) / Number(vToken) : 0;
+  const currentPrice = vToken > BigInt(0) ? Number(vSol) / Number(vToken) : 0;
   const solRaised = Number(BigInt(state.solRaised?.toString?.() ?? "0")) / 1e9;
 
   const usdMult =

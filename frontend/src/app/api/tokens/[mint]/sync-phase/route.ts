@@ -66,7 +66,9 @@ export async function POST(
       req.nextUrl.searchParams.get("bootstrap") !== "0" &&
       req.headers.get("x-auto-bootstrap") !== "0";
 
-    const gammIsDefault = (state.gammPool as PublicKey).equals(PublicKey.default);
+    const gammPk = state.gammPool as PublicKey;
+    const gammIsDefault = gammPk.equals(PublicKey.default);
+    const gammPool = gammIsDefault ? null : gammPk.toBase58();
 
     const shouldAttemptBootstrapNow = () => {
       const now = Date.now();
@@ -76,12 +78,29 @@ export async function POST(
       return true;
     };
 
+    const patchRow = async (fields: Record<string, unknown>) => {
+      const { error: upErr } = await supabaseAdmin
+        .from("tokens")
+        .update(fields)
+        .eq("mint", mint);
+      return upErr;
+    };
+
     if (row.phase === chainPhase) {
       const out: Record<string, unknown> = {
         ok: true,
         synced: false,
         phase: chainPhase,
       };
+      // Keep gamm_pool fresh even when phase already matches (Dusk link often lands later).
+      if (gammPool) {
+        const gammErr = await patchRow({ gamm_pool: gammPool });
+        if (gammErr) {
+          out.gammPoolSyncError = gammErr.message;
+        } else {
+          out.gammPool = gammPool;
+        }
+      }
       if (chainPhase === "graduated") {
         try {
           out.graduation = await syncGraduationMetricsForMint({
@@ -115,7 +134,10 @@ export async function POST(
 
     const { error: upErr } = await supabaseAdmin
       .from("tokens")
-      .update({ phase: chainPhase })
+      .update({
+        phase: chainPhase,
+        ...(gammPool ? { gamm_pool: gammPool } : {}),
+      })
       .eq("mint", mint);
 
     if (upErr) {

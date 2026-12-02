@@ -897,6 +897,15 @@ export async function graduateToDuskMarket(params: {
       .rpc();
   }
 
+  // Push phase + gamm_pool into Supabase immediately so the directory indexes the market.
+  if (typeof fetch !== "undefined") {
+    void fetch(`/api/tokens/${encodeURIComponent(mint.toBase58())}/sync-phase`, {
+      method: "POST",
+    }).catch((err) => {
+      console.warn("[dusk] post-link sync-phase failed", err);
+    });
+  }
+
   return lastSig;
 }
 

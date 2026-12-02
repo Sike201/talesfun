@@ -71,6 +71,8 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
     const totalSupplyRaw = Number(r.total_supply ?? 0);
     const rawToUi = (raw: number) => {
       if (!(Number.isFinite(raw) && raw > 0)) return null;
+      // 9-dec launchpad mints (1B * 1e9 raw). Legacy 6-dec rows still divide by 1e6.
+      if (raw >= FIXED_SUPPLY * 1e9 * 0.5) return raw / 1e9;
       if (raw >= FIXED_SUPPLY * 1e6 * 0.5) return raw / 1e6;
       if (raw >= FIXED_SUPPLY * 0.5 && raw < 1e12) return raw;
       if (raw > 1e6) return raw / 1e6;
@@ -178,27 +180,32 @@ export function useTokensDirectory() {
 
     (async () => {
       try {
-        // One paint after chain + spots — never flash ancient Supabase stubs
-        // (test4 / tarikcoin / …) before live program accounts arrive.
         const fetchChainWithSu = (su: number | undefined) =>
           fetchAllTokenStatesAsTokens(connection, su).catch(() => [] as Token[]);
 
-        const [solUsdJson, sbJson, serverSpotsJson, recentJson, devRecentJson, chainFirst] =
-          await Promise.all([
-            fetch("/api/sol-usd").then(r => r.json()).catch(() => ({})),
-            fetch("/api/tokens?limit=200").then(r => r.json()).catch(() => []),
-            fetch("/api/directory/spots")
-              .then(r => r.json())
-              .catch(() => ({ byMint: {} })),
-            fetch("/api/trades/recent-activity")
-              .then(r => r.json())
-              .catch(() => ({ byMint: {} })),
-            fetch("/dev-recent-activity.json")
-              .then(r => (r.ok ? r.json() : {}))
-              .catch(() => ({})),
-            // Kick GPA immediately; retry below if empty once solUsd is known.
-            fetchChainWithSu(undefined),
-          ]);
+        // Paint Supabase first so new launches show up without waiting on GPA.
+        const sbPromise = fetch("/api/tokens?limit=200")
+          .then(r => r.json())
+          .catch(() => []);
+        const solUsdPromise = fetch("/api/sol-usd")
+          .then(r => r.json())
+          .catch(() => ({}));
+        const spotsPromise = fetch("/api/directory/spots")
+          .then(r => r.json())
+          .catch(() => ({ byMint: {} }));
+        const recentPromise = fetch("/api/trades/recent-activity")
+          .then(r => r.json())
+          .catch(() => ({ byMint: {} }));
+        const devRecentPromise = fetch("/dev-recent-activity.json")
+          .then(r => (r.ok ? r.json() : {}))
+          .catch(() => ({}));
+        // Kick chain GPA in parallel — don't block first paint on it.
+        const chainPromise = fetchChainWithSu(undefined);
+
+        const [solUsdJson, sbJson] = await Promise.all([
+          solUsdPromise,
+          sbPromise,
+        ]);
         if (cancelled) return;
 
         let su: number | undefined;
@@ -212,6 +219,21 @@ export function useTokensDirectory() {
           t => !isDemoMarketMint(t.mint)
         );
         const byMint = supabaseTokensByMint(sbRows);
+
+        // Immediate directory paint from Supabase (new mints appear here first).
+        if (quick.length > 0) {
+          setTokens(quick);
+          setRankingReady(true);
+        }
+
+        const [serverSpotsJson, recentJson, devRecentJson, chainFirst] =
+          await Promise.all([
+            spotsPromise,
+            recentPromise,
+            devRecentPromise,
+            chainPromise,
+          ]);
+        if (cancelled) return;
 
         let chainRaw =
           chainFirst.length > 0

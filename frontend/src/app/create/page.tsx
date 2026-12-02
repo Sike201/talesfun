@@ -242,7 +242,8 @@ export default function CreatePage() {
       metaUri: string,
       imgUrl: string
     ) => {
-      const totalSupplyRaw = FIXED_SUPPLY * 1_000_000_000;
+      // String — 1B * 1e9 exceeds Number.MAX_SAFE_INTEGER.
+      const totalSupplyRaw = `${FIXED_SUPPLY}000000000`;
       const persistPayload = {
         mint: mintPk.toBase58(),
         creator: publicKey!.toBase58(),
@@ -282,12 +283,20 @@ export default function CreatePage() {
       }
     };
 
-    const finishSuccess = async (mint: PublicKey) => {
+    const finishSuccess = async (
+      mint: PublicKey,
+      opts?: { alreadyConfirmed?: boolean }
+    ) => {
       setLaunchStep("submitted");
-      const exists = await confirmTokenStateExists(connection, mint);
-      if (!exists) {
-        toast.error("Transaction may have succeeded but the token account was not found yet. Check the explorer or try again in a moment.");
-        return;
+      // After a polled tx confirm, skip the slow re-fetch loop — index + navigate ASAP.
+      if (!opts?.alreadyConfirmed) {
+        const exists = await confirmTokenStateExists(connection, mint, 4, 250);
+        if (!exists) {
+          toast.error(
+            "Transaction may have succeeded but the token account was not found yet. Check the explorer or try again in a moment."
+          );
+          return;
+        }
       }
       toast.success("Token launched");
       router.push(`/token/${mint.toBase58()}`);
@@ -449,9 +458,17 @@ export default function CreatePage() {
 
       console.log("[create] final decision: SUCCESS (polled confirmation)", createSig);
 
-      await persistLaunchedTokenToApi(mint, feeRecipient, metadataUri, imageUrl);
-
-      await finishSuccess(mint);
+      // Persist + navigate in parallel so the token lands in Supabase while the UI routes.
+      const persistPromise = persistLaunchedTokenToApi(
+        mint,
+        feeRecipient,
+        metadataUri,
+        imageUrl
+      );
+      await Promise.all([
+        persistPromise,
+        finishSuccess(mint, { alreadyConfirmed: true }),
+      ]);
     } catch (error) {
       console.error("[higher.run] Launch failed:", error);
       if (
