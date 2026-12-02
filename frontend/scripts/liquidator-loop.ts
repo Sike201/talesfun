@@ -117,7 +117,7 @@ async function sendV0(
   return signature;
 }
 
-async function listTargets(): Promise<{ pair: string; mint: string }[]> {
+function supabaseAdmin() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
   if (!url || !key) {
@@ -125,9 +125,13 @@ async function listTargets(): Promise<{ pair: string; mint: string }[]> {
       "NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required"
     );
   }
-  const sb = createClient(url, key, {
+  return createClient(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
+}
+
+async function listTargets(): Promise<{ pair: string; mint: string }[]> {
+  const sb = supabaseAdmin();
   const { data, error } = await sb
     .from("tokens")
     .select("mint, gamm_pool")
@@ -145,6 +149,48 @@ async function listTargets(): Promise<{ pair: string; mint: string }[]> {
     }
   }
   return out;
+}
+
+/** Write Activity / History row so UI shows Liquidate after a VPS seize. */
+async function persistLiquidation(row: {
+  mint: string;
+  signature: string;
+  side: "long" | "short";
+  owner: string;
+  collRaw: bigint;
+  debtRaw: bigint;
+  priceSol: number;
+}) {
+  const sol_amount_raw =
+    row.side === "short" ? row.collRaw.toString() : row.debtRaw.toString();
+  const token_amount_raw =
+    row.side === "short" ? row.debtRaw.toString() : row.collRaw.toString();
+  try {
+    const { error } = await supabaseAdmin()
+      .from("trades")
+      .upsert(
+        {
+          mint: row.mint,
+          signature: row.signature,
+          side: "liquidate",
+          sol_amount_raw,
+          token_amount_raw,
+          timestamp: new Date().toISOString(),
+          wallet: row.owner,
+          price_sol: Number.isFinite(row.priceSol) ? row.priceSol : 0,
+          source: "omnipair",
+        },
+        { onConflict: "signature" }
+      );
+    if (error) {
+      console.warn("[liquidator] trades upsert failed", error.message);
+    }
+  } catch (e) {
+    console.warn(
+      "[liquidator] trades upsert error",
+      e instanceof Error ? e.message : e
+    );
+  }
 }
 
 type MarketMeta = {
@@ -294,6 +340,15 @@ async function onePass(connection: Connection, keeper: Keypair) {
     console.log(
       `[liquidator] seized ${side} ${owner.toBase58().slice(0, 8)}… ${signature}`
     );
+    await persistLiquidation({
+      mint: meta.mint.toBase58(),
+      signature: signature!,
+      side,
+      owner: owner.toBase58(),
+      collRaw,
+      debtRaw,
+      priceSol: 0,
+    });
   }
 
   return {
