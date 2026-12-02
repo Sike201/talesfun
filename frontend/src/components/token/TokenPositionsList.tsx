@@ -784,94 +784,59 @@ export default function TokenPositionsList({
     let value = 0;
     let pnl = 0;
     let exposure = 0;
+    let waiting = 0;
+    let priced = 0;
     const duskMarket = omnipairPoolSnapshot?.protocol === "dusk";
     for (const p of displayTrades) {
       const duskRow = duskMarket || p.protocol === "dusk";
-      const live =
-        duskRow && duskQuotes[p.id]?.quotedFrom === "pda"
-          ? duskQuotes[p.id]
-          : undefined;
-      const duskQuote =
-        live ??
-        (duskRow && omnipairPoolSnapshot
-          ? quoteDuskCloseFromPosition({
-              direction: p.direction,
-              leverage: p.leverage,
-              marginUi: p.marginUi,
-              entrySpotSol: p.entrySpotSol,
-              collateralRaw: p.collateralRaw,
-              debtRaw: p.debtRaw,
-              snapshot: omnipairPoolSnapshot,
-              slippagePercent: 8,
-              solUsd: usd,
-              totalSupply: supply,
-              markSpotSol: spotSol,
-            })
-          : null);
-      const exec = duskQuote
-        ? {
-            entryUsd:
-              p.direction === "long"
-                ? p.marginUi * usd
-                : p.marginUi * spotSol * usd,
-            pnlUsd: duskQuote.realizedPnlUsd,
-            markUsd: Math.max(
-              0,
-              duskQuote.receiveSymbol === "SOL"
-                ? duskQuote.receiveUi * usd
-                : duskQuote.receiveUi * spotSol * usd
-            ),
-            isExecutable: true,
-          }
-        : executableTradePnlUsd({
-            pos: p,
-            onChain: duskRow ? null : onChain,
-            snapshot: omnipairPoolSnapshot,
-            spotSol,
-            solUsd: usd,
-            totalSupply: supply,
-          });
-      // Size = gross collateral notional; Value = equity (coll − debt).
-      // Never blend V1 shared PDA into Dusk isolated leverage equity.
-      const rowRisk = duskRow ? null : risk;
+      const card = duskQuotes[p.id];
+      if (duskRow) {
+        // Stored margin/leverage is not the position. Wait for the PDA quote.
+        if (!p.positionId) continue;
+        if (card == null) {
+          waiting += 1;
+          continue;
+        }
+        if (card.quotedFrom !== "pda") continue;
+        const liveValueUsd = Math.max(
+          0,
+          card.receiveSymbol === "SOL"
+            ? card.receiveUi * usd
+            : card.receiveUi * spotSol * usd
+        );
+        const liveSizeUsd =
+          card.collateralSymbol === "SOL"
+            ? card.collateralUi * usd
+            : card.collateralUi * spotSol * usd;
+        value += liveValueUsd;
+        pnl += card.realizedPnlUsd;
+        exposure += liveSizeUsd > 0 ? liveSizeUsd : liveValueUsd;
+        priced += 1;
+        continue;
+      }
+      const exec = executableTradePnlUsd({
+        pos: p,
+        onChain,
+        snapshot: omnipairPoolSnapshot,
+        spotSol,
+        solUsd: usd,
+        totalSupply: supply,
+      });
+      const rowRisk = risk;
       const collUsd =
         rowRisk?.collateralUsd != null && rowRisk.collateralUsd > 0
           ? rowRisk.collateralUsd
           : tradeExposureUsd(p);
       const debtUsd = rowRisk?.debtUsd != null ? Math.max(0, rowRisk.debtUsd) : 0;
-      const liveCard =
-        duskQuotes[p.id]?.quotedFrom === "pda" ? duskQuotes[p.id] : undefined;
-      const liveValueUsd = liveCard
-        ? Math.max(
-            0,
-            liveCard.receiveSymbol === "SOL"
-              ? liveCard.receiveUi * usd
-              : liveCard.receiveUi * spotSol * usd
-          )
-        : 0;
-      const liveSizeUsd = liveCard
-        ? liveCard.collateralSymbol === "SOL"
-          ? liveCard.collateralUi * usd
-          : liveCard.collateralUi * spotSol * usd
-        : 0;
       const equityUsd =
-        liveCard != null
-          ? liveValueUsd
-          : rowRisk != null
-            ? Math.max(0, collUsd - debtUsd)
-            : Math.min(exec.markUsd, collUsd > 0 ? collUsd : exec.markUsd);
-      const sizeUsd =
-        liveCard != null && liveSizeUsd > 0
-          ? liveSizeUsd
-          : Math.max(collUsd, equityUsd);
+        rowRisk != null
+          ? Math.max(0, collUsd - debtUsd)
+          : Math.min(exec.markUsd, collUsd > 0 ? collUsd : exec.markUsd);
+      const sizeUsd = Math.max(collUsd, equityUsd);
       value += equityUsd;
-      pnl +=
-        liveCard != null
-          ? liveCard.realizedPnlUsd
-          : rowRisk != null
-            ? equityUsd - exec.entryUsd
-            : exec.pnlUsd;
+      pnl += rowRisk != null ? equityUsd - exec.entryUsd : exec.pnlUsd;
       exposure += sizeUsd;
+      priced += 1;
     }
     for (const p of displayLoans) {
       const duskLoan = duskMarket || p.protocol === "dusk";
@@ -887,8 +852,9 @@ export default function TokenPositionsList({
       const equity = Math.max(0, coll - debt);
       value += equity;
       exposure += Math.max(coll, equity);
+      priced += 1;
     }
-    return { value, pnl, exposure };
+    return { value, pnl, exposure, waiting, priced };
   }, [displayTrades, displayLoans, onChain, omnipairPoolSnapshot, spotSol, risk, usd, supply, duskQuotes]);
 
   const anchorWallet = () => {
@@ -1270,39 +1236,24 @@ export default function TokenPositionsList({
   const renderTradeRow = (p: OpenLeveragePosition) => {
     const duskRow =
       p.protocol === "dusk" || omnipairPoolSnapshot?.protocol === "dusk";
+    const quoteCard = duskQuotes[p.id];
     const live =
-      duskRow && duskQuotes[p.id]?.quotedFrom === "pda"
-        ? duskQuotes[p.id]
-        : undefined;
-    const duskQuote =
-      live ??
-      (duskRow && omnipairPoolSnapshot
-        ? quoteDuskCloseFromPosition({
-            direction: p.direction,
-            leverage: p.leverage,
-            marginUi: p.marginUi,
-            entrySpotSol: p.entrySpotSol,
-            collateralRaw: p.collateralRaw,
-            debtRaw: p.debtRaw,
-            snapshot: omnipairPoolSnapshot,
-            slippagePercent: 8,
-            solUsd: usd,
-            totalSupply: supply,
-            markSpotSol: spotSol,
-          })
-        : null);
+      duskRow && quoteCard?.quotedFrom === "pda" ? quoteCard : undefined;
+    const duskPending = duskRow && Boolean(p.positionId) && quoteCard == null;
+    const duskQuote = live ?? null;
     const clearMargin = marginToClear(p, duskQuote);
     const clearUnit = p.direction === "long" ? "SOL" : ticker;
     const markMcapNow = spotSol > 0 && usd > 0 ? spotSol * usd * supply : 0;
     const liqMcapNow = estimatedLiqMcap(p);
     const liquidatable =
       (p.kind ?? "trade") === "trade" &&
-      ((duskQuote?.receiveUi ?? 0) < -1e-9 ||
-        isPastLiquidationMcap({
-          direction: p.direction,
-          markMcapUsd: markMcapNow,
-          liqMcapUsd: liqMcapNow,
-        }));
+      (duskRow
+        ? (live?.receiveUi ?? 0) < -1e-9
+        : isPastLiquidationMcap({
+            direction: p.direction,
+            markMcapUsd: markMcapNow,
+            liqMcapUsd: liqMcapNow,
+          }));
     const execMark = duskQuote
       ? {
           entryUsd:
@@ -1366,7 +1317,11 @@ export default function TokenPositionsList({
             ? (execMark.entryUsd + debtUsd) / execMark.entryUsd
             : p.leverage;
     const lev =
-      liveLev > 0 ? `${Math.min(liveLev, 50).toFixed(1)}x ` : "";
+      duskRow && !live
+        ? ""
+        : liveLev > 0
+          ? `${Math.min(liveLev, 50).toFixed(1)}x `
+          : "";
 
     return (
       <div
@@ -1393,19 +1348,30 @@ export default function TokenPositionsList({
                   {sideLabel} {ticker}
                 </span>
                 <span className="flex items-center gap-2 text-[11px] tabular-nums">
-                  <span className="text-white/65">
-                    {markUsd > 0 ? formatUSD(markUsd) : "—"}
-                  </span>
-                  <span
-                    className={cn(
-                      "font-semibold",
-                      pnlUsd >= 0 ? "text-emerald-400" : "text-red-400"
-                    )}
-                  >
-                    {pnlUsd >= 0 ? "+" : ""}
-                    {formatUSD(pnlUsd)}
-                  </span>
-                  {liquidatable ? (
+                  {duskPending ? (
+                    <span
+                      className="inline-block h-3 w-24 animate-pulse rounded bg-white/10"
+                      aria-label="Loading live position"
+                    />
+                  ) : duskRow && !live ? (
+                    <span className="text-white/35">—</span>
+                  ) : (
+                    <>
+                      <span className="text-white/65">
+                        {markUsd > 0 ? formatUSD(markUsd) : "—"}
+                      </span>
+                      <span
+                        className={cn(
+                          "font-semibold",
+                          pnlUsd >= 0 ? "text-emerald-400" : "text-red-400"
+                        )}
+                      >
+                        {pnlUsd >= 0 ? "+" : ""}
+                        {formatUSD(pnlUsd)}
+                      </span>
+                    </>
+                  )}
+                  {!duskPending && liquidatable ? (
                     <span className="font-medium text-red-400">
                       · Liquidatable
                       {clearMargin != null ? (
@@ -1434,7 +1400,7 @@ export default function TokenPositionsList({
           </button>
           <button
             type="button"
-            disabled={busy || !omnipairPoolSnapshot}
+            disabled={busy || !omnipairPoolSnapshot || (duskRow && !live)}
             onClick={() => setCloseTarget(p)}
             className="shrink-0 rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-semibold text-black transition-[filter] hover:brightness-95 disabled:opacity-40"
           >
@@ -1560,7 +1526,7 @@ export default function TokenPositionsList({
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      disabled={busy || !omnipairPoolSnapshot}
+                      disabled={busy || !omnipairPoolSnapshot || (duskRow && !live)}
                       className="rounded-lg bg-white px-3.5 py-1.5 text-[11px] font-semibold text-black hover:brightness-95 disabled:opacity-40"
                       onClick={() => setCloseTarget(p)}
                     >
@@ -1872,6 +1838,21 @@ export default function TokenPositionsList({
               <FieldHint text="Open leverage longs/shorts from the Leverage tab. Market close unwinds debt + collateral in one flow." />
             </div>
             {openCount > 0 ? (
+              tradesSummary.waiting > 0 ? (
+                <div
+                  className="mt-2 flex items-center gap-3"
+                  aria-busy="true"
+                  aria-label="Loading live position"
+                >
+                  <span className="inline-block h-7 w-28 animate-pulse rounded-md bg-white/10" />
+                  <span className="inline-block h-4 w-16 animate-pulse rounded bg-white/10" />
+                  <span className="inline-block h-4 w-24 animate-pulse rounded bg-white/10" />
+                </div>
+              ) : tradesSummary.priced === 0 ? (
+                <div className="mt-2 text-[20px] font-semibold tabular-nums text-white/35">
+                  —
+                </div>
+              ) : (
               <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[12px]">
                 <span className="text-[20px] font-semibold tabular-nums text-white">
                   {formatUSD(tradesSummary.value)}
@@ -1889,10 +1870,11 @@ export default function TokenPositionsList({
                 {tradesSummary.exposure > 0 ? (
                   <span className="inline-flex items-center gap-1 text-white/40">
                     Size {formatUSD(tradesSummary.exposure)}
-                    <FieldHint text="Collateral notional at risk (live on-chain when available)." />
+                    <FieldHint text="Collateral notional at risk, from the live position account." />
                   </span>
                 ) : null}
               </div>
+              )
             ) : null}
           </div>
           <ChevronDown

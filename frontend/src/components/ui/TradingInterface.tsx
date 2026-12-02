@@ -488,6 +488,31 @@ function LeverageRangeControl({
   );
 }
 
+function curveFilled(token: Token): boolean {
+  return (
+    token.phase === "graduated" ||
+    token.phase === "ready_to_graduate" ||
+    (token.targetSOL > 0 && token.solRaised >= token.targetSOL - 1e-8)
+  );
+}
+
+/** Sits in the swap card until the graduated market can actually be traded. */
+function GraduationHold() {
+  return (
+    <div
+      className="flex min-h-[240px] flex-col items-center justify-center gap-3 px-6 py-8 text-center"
+      role="status"
+      aria-live="polite"
+    >
+      <span
+        className="h-5 w-5 animate-spin rounded-full border-2 border-white/15 border-t-white/80 motion-reduce:animate-none"
+        aria-hidden
+      />
+      <p className="text-sm font-medium text-white">Something is happening...</p>
+    </div>
+  );
+}
+
 /* ── Root component ────────────────────────────────────────────────── */
 
 export default function TradingInterface({
@@ -520,6 +545,7 @@ export default function TradingInterface({
     usingPoolSpot &&
     omnipairPoolSnapshot != null &&
     omnipairPoolSnapshot.spotPriceSol > 0;
+  const holdForMarket = curveFilled(token) && !omnipairSwapReady;
 
   return (
     <div className="rounded-2xl border border-white/[0.08] bg-[#0c0c0c]">
@@ -545,24 +571,30 @@ export default function TradingInterface({
       </div>
 
       <div className="space-y-3 p-4">
-        {mode === "swap" ? (
-          <SwapPanel
-            token={token}
-            connected={connected}
-            spotPriceSol={usingPoolSpot ? spotPriceSol! : null}
-            omnipairPoolSnapshot={omnipairSwapReady ? omnipairPoolSnapshot! : null}
-            poolResolving={poolResolving}
-          />
-        ) : null}
-        {mode === "leverage" ? (
-          <LeveragePanel
-            token={token}
-            connected={connected}
-            initialDirection={initialLeverageDirection}
-            omnipairPoolSnapshot={omnipairSwapReady ? omnipairPoolSnapshot! : null}
-            poolResolving={poolResolving}
-          />
-        ) : null}
+        {holdForMarket ? (
+          <GraduationHold />
+        ) : (
+          <>
+            {mode === "swap" ? (
+              <SwapPanel
+                token={token}
+                connected={connected}
+                spotPriceSol={usingPoolSpot ? spotPriceSol! : null}
+                omnipairPoolSnapshot={omnipairSwapReady ? omnipairPoolSnapshot! : null}
+                poolResolving={poolResolving}
+              />
+            ) : null}
+            {mode === "leverage" ? (
+              <LeveragePanel
+                token={token}
+                connected={connected}
+                initialDirection={initialLeverageDirection}
+                omnipairPoolSnapshot={omnipairSwapReady ? omnipairPoolSnapshot! : null}
+                poolResolving={poolResolving}
+              />
+            ) : null}
+          </>
+        )}
       </div>
     </div>
   );

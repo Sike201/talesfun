@@ -41,33 +41,6 @@ import TokenPositionsList from "@/components/token/TokenPositionsList";
 import { listOpenPositions } from "@/lib/openPositions";
 import { Token, Trade, TOKEN_DECIMALS, TOKEN_RAW_PER_UI } from "@/types";
 import { Copy, CheckCircle2 } from "lucide-react";
-
-/** Curve has hit its raise, and the graduated market is not linked yet. */
-function curveFilledAwaitingMarket(token: Token): boolean {
-  const filled =
-    token.phase === "graduated" ||
-    token.phase === "ready_to_graduate" ||
-    (token.targetSOL > 0 && token.solRaised >= token.targetSOL - 1e-8);
-  return filled && !hasRealOmnipairPoolOnChain(token);
-}
-
-function CurveFilledPause() {
-  return (
-    <div
-      className="rounded-2xl border border-white/[0.08] bg-[#0c0c0c] px-6 py-10 text-center"
-      role="status"
-      aria-live="polite"
-    >
-      <div className="mb-3 flex items-center justify-center gap-2">
-        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white/80" />
-        <p className="text-sm font-medium text-white">Something is happening</p>
-      </div>
-      <p className="mx-auto max-w-[16rem] text-[13px] leading-relaxed text-white/45">
-        The curve is full. Swaps are paused while the market opens.
-      </p>
-    </div>
-  );
-}
 import toast from "react-hot-toast";
 import { logTokenStateChainVsSupabase } from "@/lib/debugChainVsSupabase";
 import { logBondingPanelDebug } from "@/lib/bondingCurveQuote";
@@ -472,6 +445,71 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     // marketOpenAttempt retries the same mint. gammPool ends the loop once the pool exists.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connection, token?.mint, token?.phase, token?.gammPool, marketOpenAttempt]);
+
+  // Bonding pages otherwise stay frozen until a manual reload, so a curve that
+  // fills while you are sitting on it never swaps the trade panel.
+  useEffect(() => {
+    if (!token?.mint) return;
+    if (token.phase === "graduated" && hasRealOmnipairPoolOnChain(token)) return;
+    const mint = token.mint;
+    let cancelled = false;
+
+    const pullChain = async () => {
+      const program = getReadOnlyProgram(connection);
+      const [pda] = getTokenStatePDA(new PublicKey(mint));
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const stateRes = await (program.account as any).tokenState.fetch(pda);
+      if (cancelled) return;
+      const su = solUsdRef.current;
+      const next = tokenStateToToken(stateRes, mint, { solUsd: su });
+      let becameGraduated = false;
+      setToken(prev => {
+        if (!prev || prev.mint !== mint) return prev;
+        becameGraduated =
+          prev.phase !== "graduated" && next.phase === "graduated";
+        const same =
+          prev.phase === next.phase &&
+          (prev.gammPool ?? "") === (next.gammPool ?? "") &&
+          Math.abs(prev.solRaised - next.solRaised) < 1e-6 &&
+          Math.abs(prev.currentPrice - next.currentPrice) < 1e-12 &&
+          prev.chainRealSolReserveLamports === next.chainRealSolReserveLamports &&
+          prev.chainRealTokenReserveRaw === next.chainRealTokenReserveRaw;
+        if (same) return prev;
+        return applyTokenMarketCapUsd(
+          {
+            ...prev,
+            phase: next.phase,
+            gammPool: next.gammPool,
+            currentPrice: next.currentPrice,
+            marketCap: next.marketCap,
+            solRaised: next.solRaised,
+            tokensSold: next.tokensSold,
+            totalSupply: next.totalSupply,
+            chainRealSolReserveSol: next.chainRealSolReserveSol,
+            chainRealSolReserveLamports: next.chainRealSolReserveLamports,
+            chainRealTokenReserveRaw: next.chainRealTokenReserveRaw,
+            chainVirtualSolLamports: next.chainVirtualSolLamports,
+            chainVirtualTokenReserveRaw: next.chainVirtualTokenReserveRaw,
+            creatorFeesEarned: next.creatorFeesEarned,
+          },
+          su
+        );
+      });
+      if (becameGraduated) {
+        requestTokenPhaseSync(mint);
+        requestTokenGraduationSync(mint);
+      }
+    };
+
+    void pullChain().catch(() => {});
+    const timer = window.setInterval(() => {
+      void pullChain().catch(() => {});
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [connection, token?.mint, token?.phase, token?.gammPool]);
 
   const [trades, setTrades] = useState<Trade[]>([]);
   /** True until first trades API response lands (avoids false "no activity" while volume was slow). */
@@ -955,7 +993,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
 
   const progress = calcBondingCurveProgress(token.solRaised, token.targetSOL);
   const graduated = token.phase === "graduated";
-  const isGraduating = token.phase === "ready_to_graduate";
   const raiseGoal =
     solUsd != null ? formatUSD(token.targetSOL * solUsd) : `${token.targetSOL} SOL`;
   const omnipairPoolLive = hasRealOmnipairPoolOnChain(token);
@@ -1006,40 +1043,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     toast.success("Copied");
     setTimeout(() => setCopied(false), 2000);
   };
-
-  if (isGraduating) {
-    return (
-      <div data-tales-page className="flex min-h-screen flex-col items-center justify-center gap-6 px-4">
-        <div className="op-surface w-full max-w-md rounded-2xl p-10 text-center shadow-lg shadow-black/30">
-          {token.imageUrl?.trim() ? (
-            <div className="relative w-16 h-16 rounded-xl overflow-hidden mx-auto mb-4">
-              <Image src={token.imageUrl} alt={token.name} fill className="object-cover" unoptimized />
-            </div>
-          ) : (
-            <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-xl bg-white/10">
-              <span className="text-xl font-bold text-white/45">{token.ticker.slice(0, 2).toUpperCase()}</span>
-            </div>
-          )}
-          <h2 className="mb-1 text-xl font-semibold text-white">{token.name}</h2>
-          <p className="mb-6 text-sm text-white/45">{token.ticker} · Bonding target reached</p>
-
-          <div className="mb-4 flex items-center justify-center gap-2">
-            <div className="h-1.5 w-1.5 animate-pulse rounded-full bg-white/80" />
-            <span className="text-sm font-medium text-white">Something is happening</span>
-          </div>
-
-          <p className="text-xs leading-relaxed text-white/45">
-            The curve is full. Swaps are paused while the market opens. This page
-            will refresh once trading is available again.
-          </p>
-
-          <div className="mt-6 text-xs text-white/40">
-            {token.solRaised.toFixed(2)} / {token.targetSOL} SOL raised
-          </div>
-        </div>
-      </div>
-    );
-  }
 
   if (!graduated) {
     return (
@@ -1258,9 +1261,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             </div>
 
             {railView === "trade" ? (
-              curveFilledAwaitingMarket(token) ? (
-                <CurveFilledPause />
-              ) : (
               <TradingInterface
                 token={token}
                 spotPriceSol={
@@ -1280,7 +1280,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                 initialMode={tradingInitialMode}
                 initialLeverageDirection={tradingLeverageDir}
               />
-              )
             ) : (
               <div className="rounded-2xl border border-white/[0.08] bg-[#111111] p-3.5">
                 <TokenPositionsList
@@ -1547,11 +1546,7 @@ function BondingPhasePage({
           </div>
 
           <div className="token-layout-rail flex flex-col gap-4">
-            {curveFilledAwaitingMarket(token) ? (
-              <CurveFilledPause />
-            ) : (
-              <TradingInterface token={token} modes={["swap"]} />
-            )}
+            <TradingInterface token={token} modes={["swap"]} />
           </div>
         </div>
       </div>
