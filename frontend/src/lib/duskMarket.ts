@@ -1364,6 +1364,9 @@ export async function sendDuskOpenLeverageTx(params: {
 /**
  * Add margin (+ matching borrow at current multiplier) to an existing Dusk
  * leverage position — keeps a single PDA instead of opening a second long/short.
+ *
+ * Mirrors open: flush leftover WSOL, simulate, step debt down on IM failure
+ * (including margin-only top-up) so Phantom doesn't reject the sim.
  */
 export async function sendDuskAddToLeverageTx(params: {
   connection: Connection;
@@ -1428,12 +1431,21 @@ export async function sendDuskAddToLeverageTx(params: {
     owner,
     positionId
   );
-  const pos = await dusk.get.leveragePosition(leveragePosition);
+  // Fail fast with a clear message if localStorage points at a closed PDA.
+  let pos: Awaited<ReturnType<typeof dusk.get.leveragePosition>>;
+  try {
+    pos = await dusk.get.leveragePosition(leveragePosition);
+  } catch {
+    throw new Error(
+      "That position is no longer open on-chain — refresh and open a new one."
+    );
+  }
   const multiplierBps = BigInt(
     (pos as { multiplierBps?: { toString(): string } }).multiplierBps?.toString?.() ??
       String(Math.max(10_001, Math.round((params.leverage ?? 1.5) * 10_000)))
   );
-  const debtAmount =
+  // Start at position leverage; may step down to margin-only on IM failure.
+  let debtAmount =
     (marginRaw * (multiplierBps - BigInt(10_000))) / BigInt(10_000);
 
   const ownerDebtAta = getAssociatedTokenAddressSync(
@@ -1448,9 +1460,35 @@ export async function sendDuskAddToLeverageTx(params: {
     false,
     TOKEN_PROGRAM_ID
   );
-  const setup: TransactionInstruction[] = [];
-  if (!(await connection.getAccountInfo(ownerDebtAta))) {
-    setup.push(
+
+  const setupBase: TransactionInstruction[] = [];
+  // Flush leftover WSOL so Phantom doesn't show an "Unknown" token debit /
+  // CloseAccount doesn't trip on residual balance after the add.
+  if (await connection.getAccountInfo(ownerWsol)) {
+    setupBase.push(
+      createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID)
+    );
+  }
+  if (debtMint.equals(NATIVE_MINT)) {
+    setupBase.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerDebtAta,
+        owner,
+        debtMint,
+        TOKEN_PROGRAM_ID
+      )
+    );
+    setupBase.push(
+      SystemProgram.transfer({
+        fromPubkey: owner,
+        toPubkey: ownerDebtAta,
+        lamports: Number(marginRaw),
+      })
+    );
+    setupBase.push(createSyncNativeInstruction(ownerDebtAta));
+  } else if (!(await connection.getAccountInfo(ownerDebtAta))) {
+    setupBase.push(
       createAssociatedTokenAccountIdempotentInstruction(
         owner,
         ownerDebtAta,
@@ -1460,18 +1498,8 @@ export async function sendDuskAddToLeverageTx(params: {
       )
     );
   }
-  if (debtMint.equals(NATIVE_MINT)) {
-    setup.push(
-      SystemProgram.transfer({
-        fromPubkey: owner,
-        toPubkey: ownerDebtAta,
-        lamports: Number(marginRaw),
-      })
-    );
-    setup.push(createSyncNativeInstruction(ownerDebtAta));
-  }
   if (!debtMint.equals(NATIVE_MINT)) {
-    setup.push(
+    setupBase.push(
       createAssociatedTokenAccountIdempotentInstruction(
         owner,
         ownerWsol,
@@ -1485,45 +1513,116 @@ export async function sendDuskAddToLeverageTx(params: {
   const slipBps = BigInt(
     Math.min(5000, Math.max(50, Math.round(slippagePercent * 100)))
   );
-  const swapInRaw = marginRaw + debtAmount;
-  let minCollateralOut = BigInt(1);
-  try {
-    const quote = await dusk.get.previewSwap({
+
+  async function buildAddIxs(borrowRaw: bigint): Promise<TransactionInstruction[]> {
+    const swapInRaw = marginRaw + borrowRaw;
+    let minCollateralOut = BigInt(1);
+    try {
+      const quote = await dusk.get.previewSwap({
+        market: snapshot.pair,
+        assetInMint: debtMint,
+        assetOutMint: collateralMint,
+        exactAssetIn: new BN(swapInRaw.toString()),
+      });
+      const netOut = bn(quote.netAmountOut);
+      minCollateralOut =
+        (netOut * (BigInt(10000) - slipBps) * BigInt(95)) /
+        (BigInt(10000) * BigInt(100));
+      if (minCollateralOut < BigInt(1)) minCollateralOut = BigInt(1);
+    } catch {
+      minCollateralOut = BigInt(1);
+    }
+    const addTx = await dusk.write.addToLeverageTransaction({
       market: snapshot.pair,
-      assetInMint: debtMint,
-      assetOutMint: collateralMint,
-      exactAssetIn: new BN(swapInRaw.toString()),
+      positionOwner: owner,
+      positionId,
+      debtMint,
+      collateralMint,
+      debtAsset,
+      owner,
+      leveragePosition,
+      debtAmount: borrowRaw.toString(),
+      marginAmount: marginRaw.toString(),
+      minCollateralOut: minCollateralOut.toString(),
+      ownerDebtAccount: ownerDebtAta,
     });
-    const netOut = bn(quote.netAmountOut);
-    minCollateralOut =
-      (netOut * (BigInt(10000) - slipBps) * BigInt(95)) /
-      (BigInt(10000) * BigInt(100));
-    if (minCollateralOut < BigInt(1)) minCollateralOut = BigInt(1);
-  } catch {
-    minCollateralOut = BigInt(1);
+    return [
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+      ...setupBase,
+      ...addTx.instructions,
+      createCloseAccountInstruction(
+        ownerWsol,
+        owner,
+        owner,
+        [],
+        TOKEN_PROGRAM_ID
+      ),
+    ];
   }
 
-  const addTx = await dusk.write.addToLeverageTransaction({
-    market: snapshot.pair,
-    positionOwner: owner,
-    positionId,
-    debtMint,
-    collateralMint,
-    debtAsset,
-    owner,
-    leveragePosition,
-    debtAmount: debtAmount.toString(),
-    marginAmount: marginRaw.toString(),
-    minCollateralOut: minCollateralOut.toString(),
-    ownerDebtAccount: ownerDebtAta,
-  });
+  async function simulateOk(ixs: TransactionInstruction[]): Promise<{
+    ok: boolean;
+    imTooLow: boolean;
+    needsIncomeRoll: boolean;
+    logs: string[];
+  }> {
+    const { blockhash } = await connection.getLatestBlockhash("confirmed");
+    const tx = new Transaction({
+      feePayer: owner,
+      recentBlockhash: blockhash,
+    }).add(...ixs);
+    const sim = await connection.simulateTransaction(tx);
+    const logs = sim.value.logs ?? [];
+    const err = sim.value.err;
+    if (!err) {
+      return { ok: true, imTooLow: false, needsIncomeRoll: false, logs };
+    }
+    const blob = logs.join("\n") + JSON.stringify(err);
+    return {
+      ok: false,
+      imTooLow: /LeverageInitialMarginTooLow|0x17ea/i.test(blob),
+      needsIncomeRoll: /IncomeEpochNeedsRollover|0x17fb/i.test(blob),
+      logs,
+    };
+  }
 
-  const signature = await sendLegacy(connection, wallet, [
-    ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
-    ...setup,
-    ...addTx.instructions,
-    createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID),
-  ]);
+  let ixs = await buildAddIxs(debtAmount);
+  let sim = await simulateOk(ixs);
+  if (!sim.ok && sim.needsIncomeRoll) {
+    console.info("[dusk] add needs income epoch rollover — rolling then retry");
+    await ensureDuskIncomeEpochsRolled({
+      connection,
+      wallet,
+      market: snapshot.pair,
+    });
+    ixs = await buildAddIxs(debtAmount);
+    sim = await simulateOk(ixs);
+  }
+  // Step borrow down on IM (including to margin-only) so underwater / tight
+  // pool adds still clear Phantom simulation.
+  while (!sim.ok && sim.imTooLow && debtAmount > BigInt(0)) {
+    const next =
+      debtAmount > marginRaw / BigInt(4)
+        ? (debtAmount * BigInt(70)) / BigInt(100)
+        : BigInt(0);
+    console.info("[dusk] add IM too low — stepping borrow down", {
+      from: debtAmount.toString(),
+      to: next.toString(),
+    });
+    debtAmount = next;
+    ixs = await buildAddIxs(debtAmount);
+    sim = await simulateOk(ixs);
+  }
+  if (!sim.ok) {
+    const tip = sim.imTooLow
+      ? "Pool IM too tight to add at this size — try a smaller deposit."
+      : sim.needsIncomeRoll
+        ? "Market income epoch needs rollover — retry in a moment."
+        : sim.logs.slice(-8).join(" | ") || "Add simulation failed";
+    throw new Error(tip);
+  }
+
+  const signature = await sendLegacy(connection, wallet, ixs);
 
   try {
     await unwrapWsolAta({ connection, wallet });

@@ -1665,9 +1665,10 @@ function LeveragePanel({
       const existing = listOpenPositions(token.mint).find(
         p =>
           p.wallet === wallet.publicKey.toBase58() &&
-          p.kind === "trade" &&
+          (p.kind ?? "trade") === "trade" &&
           p.direction === direction &&
-          p.protocol === "dusk" &&
+          // Older rows may omit protocol; positionId alone means Dusk V2 PDA.
+          (p.protocol === "dusk" || !p.protocol) &&
           Boolean(p.positionId)
       );
       const addedToExisting = Boolean(existing?.positionId);
