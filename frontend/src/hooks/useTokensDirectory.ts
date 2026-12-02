@@ -76,13 +76,12 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
     const totalSupplyRaw = Number(r.total_supply ?? 0);
     const rawToUi = (raw: number) => {
       if (!(Number.isFinite(raw) && raw > 0)) return null;
-      // Prefer 9-dec (current launchpad). Legacy 6-dec rows still divide by 1e6.
-      if (raw >= FIXED_SUPPLY * TOKEN_RAW_PER_UI * 0.5) {
-        return raw / TOKEN_RAW_PER_UI;
-      }
+      // 9-dec raw for ~1M–1B+ UI sits in [1e15, 1e18+]. Post-burn (~0.28B)
+      // is ~2.8e17 — MUST NOT hit the 6-dec branch (that inflated mcap 1000×).
+      if (raw >= 1e15) return raw / TOKEN_RAW_PER_UI;
+      // Legacy 6-dec full / post-burn (~1e12–1e15).
       if (raw >= FIXED_SUPPLY * 1e6 * 0.5) return raw / 1e6;
       if (raw >= FIXED_SUPPLY * 0.5 && raw < 1e12) return raw;
-      // Partial sold amounts: detect scale by magnitude.
       if (raw >= TOKEN_RAW_PER_UI) return raw / TOKEN_RAW_PER_UI;
       if (raw >= 1e6) return raw / 1e6;
       return raw;

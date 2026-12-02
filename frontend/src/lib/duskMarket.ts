@@ -1587,6 +1587,11 @@ export async function sendDuskCloseLeverageTx(params: {
   } = params;
   const owner = wallet.publicKey;
   const dusk = duskFor(connection, wallet);
+  await ensureDuskIncomeEpochsRolled({
+    connection,
+    wallet,
+    market: snapshot.pair,
+  });
   const market = await dusk.get.market(snapshot.pair);
   const baseMint = asPubkey(market.baseSide.assetMint);
   const quoteMint = asPubkey(market.quoteSide.assetMint);
@@ -1634,7 +1639,95 @@ export async function sendDuskCloseLeverageTx(params: {
     positionId
   );
 
-  void slippagePercent;
+  // Underwater longs fail close with InsufficientAmount (0x1798) when the
+  // collateral→debt swap can't cover indexed debt. Prepay the shortfall from
+  // the wallet, then close so the AMM only needs to cover the remainder.
+  const pos = await dusk.get.leveragePosition(leveragePosition);
+  const collRaw = BigInt(
+    (pos as { collateralAmount?: { toString(): string } }).collateralAmount?.toString?.() ??
+      "0"
+  );
+  const debtShares = BigInt(
+    (pos as { debtShares?: { toString(): string } }).debtShares?.toString?.() ??
+      "0"
+  );
+  const debtPrincipal = BigInt(
+    (pos as { debtPrincipal?: { toString(): string } }).debtPrincipal?.toString?.() ??
+      "0"
+  );
+  const indexNad = BigInt(
+    debtAsset === "quote"
+      ? (market.debt as { quoteBorrowIndexNad?: { toString(): string } })
+          .quoteBorrowIndexNad?.toString?.() ?? "1000000000"
+      : (market.debt as { baseBorrowIndexNad?: { toString(): string } })
+          .baseBorrowIndexNad?.toString?.() ?? "1000000000"
+  );
+  const debtRaw =
+    debtShares > BigInt(0)
+      ? (debtShares * indexNad) / BigInt(1_000_000_000)
+      : debtPrincipal;
+
+  let predictedNetOut = BigInt(0);
+  if (collRaw > BigInt(0)) {
+    try {
+      const quote = await dusk.get.previewSwap({
+        market: snapshot.pair,
+        assetInMint: collateralMint,
+        assetOutMint: debtMint,
+        exactAssetIn: new BN(collRaw.toString()),
+      });
+      predictedNetOut = bn(quote.netAmountOut);
+    } catch (e) {
+      console.warn("[dusk] close previewSwap", e);
+    }
+  }
+
+  // Haircut prediction + pad so interest / impact between sim and land can't
+  // re-trip InsufficientAmount.
+  const slipBps = BigInt(
+    Math.min(5000, Math.max(50, Math.round(slippagePercent * 100)))
+  );
+  const conservativeOut =
+    (predictedNetOut * (BigInt(10000) - slipBps)) / BigInt(10000);
+  const pad = debtRaw / BigInt(200) + BigInt(10_000); // 0.5% + dust
+  const shortfall =
+    debtRaw > conservativeOut
+      ? debtRaw - conservativeOut + pad
+      : BigInt(0);
+
+  const repayIxs: TransactionInstruction[] = [];
+  if (shortfall > BigInt(0)) {
+    console.info("[dusk] close prepay shortfall", {
+      debtRaw: debtRaw.toString(),
+      predictedNetOut: predictedNetOut.toString(),
+      shortfall: shortfall.toString(),
+    });
+    if (debtMint.equals(NATIVE_MINT)) {
+      setup.push(
+        SystemProgram.transfer({
+          fromPubkey: owner,
+          toPubkey: ownerDebtAta,
+          lamports: Number(shortfall),
+        })
+      );
+      setup.push(createSyncNativeInstruction(ownerDebtAta));
+    }
+    // For token debt (shorts), caller must already hold the tokens in ATA.
+    const repayTx = await dusk.write.repayLeverageTransaction({
+      market: snapshot.pair,
+      positionOwner: owner,
+      positionId,
+      debtMint,
+      collateralMint,
+      debtAsset,
+      owner,
+      leveragePosition,
+      amount: shortfall.toString(),
+      ownerDebtAccount: ownerDebtAta,
+    });
+    repayIxs.push(...repayTx.instructions);
+  }
+
   const closeTx = await dusk.write.closeLeverageTransaction({
     market: snapshot.pair,
     positionOwner: owner,
@@ -1645,7 +1738,8 @@ export async function sendDuskCloseLeverageTx(params: {
     owner,
     leveragePosition,
     ownerDebtAccount: ownerDebtAta,
-    minAmountOut: "1",
+    // Underwater after prepay may still net ~0; allow dust residual.
+    minAmountOut: "0",
   });
 
   // Long residual is WSOL — always unwrap to native SOL in the same tx.
@@ -1683,6 +1777,7 @@ export async function sendDuskCloseLeverageTx(params: {
   const signature = await sendLegacy(connection, wallet, [
     ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
     ...setup,
+    ...repayIxs,
     ...closeTx.instructions,
     ...cleanup,
   ]);
