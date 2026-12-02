@@ -138,6 +138,8 @@ export async function fetchOwnerDuskLeveragePositions(params: {
     const debtRaw =
       shares > BigInt(0) ? (shares * index) / BigInt(1_000_000_000) : principal;
     const collRaw = BigInt(acct.collateralAmount?.toString?.() ?? "0");
+    // A seized position stays as a zeroed PDA. It is not an open trade.
+    if (debtRaw === BigInt(0) && collRaw === BigInt(0)) continue;
     const debtDec = debtIsQuote ? 9 : snapshot.projectTokenDecimals || 9;
     const debtUi = Number(debtRaw) / 10 ** debtDec;
     const leverage = multBps > 0 ? multBps / 10_000 : 1;
