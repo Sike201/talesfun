@@ -1864,23 +1864,26 @@ export async function sendDuskCloseLeverageTx(params: {
 
   // Longs repay in SOL. Haircut the quote so a tick of interest can't
   // re-trip InsufficientAmount (0x1798) — that prepay is wrapped SOL.
-  // Shorts repay in the project token. A slippage haircut here was
-  // transferring T69 out of the wallet on a close that credits tokens,
-  // so Phantom showed a token debit for "returning" the short. Only
-  // prepay a gap the swap quote itself is short, and never the whole
-  // debt just because previewSwap failed.
+  // Shorts are never topped up from the wallet. If the collateral swap
+  // doesn't cover the token debt, the position stays open for the keeper.
+  if (
+    !debtMint.equals(NATIVE_MINT) &&
+    predictedNetOut > BigInt(0) &&
+    debtRaw > predictedNetOut
+  ) {
+    throw new Error(
+      "This short is underwater. Leave it open — the keeper liquidates it once maintenance is breached. You don't pay tokens to exit."
+    );
+  }
   const slipBps = BigInt(
     Math.min(5000, Math.max(50, Math.round(slippagePercent * 100)))
   );
   const conservativeOut =
     (predictedNetOut * (BigInt(10000) - slipBps)) / BigInt(10000);
   const pad = debtRaw / BigInt(200) + BigInt(10_000); // 0.5% + dust
-  const shortfall = debtMint.equals(NATIVE_MINT)
-    ? debtRaw > conservativeOut
+  const shortfall =
+    debtMint.equals(NATIVE_MINT) && debtRaw > conservativeOut
       ? debtRaw - conservativeOut + pad
-      : BigInt(0)
-    : predictedNetOut > BigInt(0) && debtRaw > predictedNetOut
-      ? debtRaw - predictedNetOut + pad
       : BigInt(0);
 
   const repayIxs: TransactionInstruction[] = [];
@@ -1890,17 +1893,14 @@ export async function sendDuskCloseLeverageTx(params: {
       predictedNetOut: predictedNetOut.toString(),
       shortfall: shortfall.toString(),
     });
-    if (debtMint.equals(NATIVE_MINT)) {
-      setup.push(
-        SystemProgram.transfer({
-          fromPubkey: owner,
-          toPubkey: ownerDebtAta,
-          lamports: Number(shortfall),
-        })
-      );
-      setup.push(createSyncNativeInstruction(ownerDebtAta));
-    }
-    // For token debt (shorts), caller must already hold the tokens in ATA.
+    setup.push(
+      SystemProgram.transfer({
+        fromPubkey: owner,
+        toPubkey: ownerDebtAta,
+        lamports: Number(shortfall),
+      })
+    );
+    setup.push(createSyncNativeInstruction(ownerDebtAta));
     const repayTx = await dusk.write.repayLeverageTransaction({
       market: snapshot.pair,
       positionOwner: owner,

@@ -905,6 +905,18 @@ export default function TokenPositionsList({
         receivedSymbol?: "SOL" | "TOKEN";
         receivedUi?: number;
       };
+      const pdaQuote = pdaCloseQuote(p.id);
+      if (
+        p.kind === "trade" &&
+        p.direction === "short" &&
+        pdaQuote &&
+        pdaQuote.receiveUi < 0
+      ) {
+        toast(
+          "This short is underwater. Leave it open — the keeper liquidates it. You don't pay tokens to exit."
+        );
+        return;
+      }
       if (useDuskClose && p.positionId) {
         if (p.kind === "loan") {
           const debtFromRaw =

@@ -13,8 +13,9 @@
 import { NextResponse } from "next/server";
 import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
-import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
+import { fetchOmnipairPoolSnapshot, type OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { scanAndLiquidatePair } from "@/lib/omnipairLiquidationKeeper";
+import { scanAndLiquidateDuskMarkets } from "@/lib/duskLiquidationKeeper";
 import { supabaseAdmin } from "@/lib/supabase-server";
 
 export const runtime = "nodejs";
@@ -86,6 +87,7 @@ export async function GET(req: Request) {
   }
 
   const results = [];
+  const duskSnapshots: OmnipairPoolSnapshot[] = [];
   for (const t of targets) {
     const snapRes = await fetchOmnipairPoolSnapshot(
       connection,
@@ -97,6 +99,11 @@ export async function GET(req: Request) {
       results.push({ pair: t.pair, mint: t.mint, error: snapRes.message });
       continue;
     }
+    // Dusk leverage shorts/longs are not V1 userPosition accounts.
+    if (snapRes.data.protocol === "dusk") {
+      duskSnapshots.push(snapRes.data);
+      continue;
+    }
     const pass = await scanAndLiquidatePair({
       connection,
       keeperWallet: wallet,
@@ -104,6 +111,22 @@ export async function GET(req: Request) {
       dryRun,
     });
     results.push({ mint: t.mint, ...pass });
+  }
+  if (duskSnapshots.length > 0) {
+    try {
+      const duskPasses = await scanAndLiquidateDuskMarkets({
+        connection,
+        keeper,
+        snapshots: duskSnapshots,
+        dryRun,
+      });
+      results.push(...duskPasses);
+    } catch (e) {
+      results.push({
+        protocol: "dusk",
+        error: e instanceof Error ? e.message : String(e),
+      });
+    }
   }
 
   return NextResponse.json({

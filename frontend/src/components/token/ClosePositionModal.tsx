@@ -153,7 +153,11 @@ export default function ClosePositionModal({
         {/* Hero output */}
         <div className="mt-5">
           <p className="text-[12px] text-white/45">
-            {paying ? "You pay" : "You receive"}
+            {paying && isShort
+              ? "Left for the keeper"
+              : paying
+                ? "You pay"
+                : "You receive"}
           </p>
           <p
             className={cn(
@@ -172,6 +176,12 @@ export default function ClosePositionModal({
               </>
             )}
           </p>
+          {paying && isShort ? (
+            <p className="mt-2 text-[12px] leading-snug text-white/55">
+              This short no longer covers its debt. You don&apos;t pay tokens
+              to get out — it stays open until the keeper liquidates it.
+            </p>
+          ) : null}
           {!isBorrow ? (
             <p
               className={cn(
@@ -299,7 +309,7 @@ export default function ClosePositionModal({
         {/* Primary CTA */}
         <button
           type="button"
-          disabled={submitting}
+          disabled={submitting || (paying && isShort)}
           onClick={() => void handleConfirm()}
           className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-[#f4f4f5] py-3 text-[14px] font-semibold text-[#0a0a0a] transition-[filter] hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-50"
         >
@@ -308,6 +318,8 @@ export default function ClosePositionModal({
               <Loader2 size={15} className="animate-spin" />
               Confirming in wallet…
             </>
+          ) : paying && isShort ? (
+            "Keeper liquidates this"
           ) : (
             isBorrow ? "Repay & Return Tokens" : "Confirm in wallet"
           )}
