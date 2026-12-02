@@ -1,5 +1,5 @@
 import type { Connection } from "@solana/web3.js";
-import type { Token } from "@/types";
+import { FIXED_SUPPLY, type Token } from "@/types";
 import {
   applyTokenMarketCapUsd,
   hasRealOmnipairPoolOnChain,
@@ -9,6 +9,16 @@ import {
   mergeTokenMetadataFromSupabaseRow,
   type SupabaseTokenRow,
 } from "./metadata";
+
+/** Prefer post-burn circulating over chain launch 1B for graduated mcap. */
+function circulatingSupplyUi(a: Token, b?: Token): number {
+  const candidates = [a.totalSupply, b?.totalSupply].filter(
+    (n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0
+  );
+  const postBurn = candidates.find(n => n < FIXED_SUPPLY * 0.99);
+  if (postBurn != null) return postBurn;
+  return candidates[0] ?? FIXED_SUPPLY;
+}
 
 function phaseRank(phase: Token["phase"]): number {
   if (phase === "graduated") return 2;
@@ -92,6 +102,9 @@ export function unionDirectoryTokens(params: {
           twitter: withMeta.twitter || existing.twitter,
           telegram: withMeta.telegram || existing.telegram,
           website: withMeta.website || existing.website,
+          // Chain token_state.totalSupply stays at launch 1B; keep circulating
+          // from Supabase post-burn so landing mcap matches the token page.
+          totalSupply: circulatingSupplyUi(existing, withMeta),
         }
       : withMeta;
     map.set(t.mint, applyTokenMarketCapUsd(merged, solUsd));

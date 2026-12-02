@@ -23,6 +23,7 @@ import {
 } from "@/lib/omnipairLending";
 import {
   quoteDuskCloseFromPosition,
+  sendDuskAddToLeverageTx,
   sendDuskCloseBorrowTx,
   sendDuskCloseLeverageTx,
   sendDuskOpenLeverageTx,
@@ -1661,61 +1662,124 @@ function LeveragePanel({
       let collateralRaw: bigint | undefined;
       let debtRaw: bigint | undefined;
       let duskPositionId: string | undefined;
-      const opened = await sendDuskOpenLeverageTx({
-        connection,
-        wallet,
-        snapshot: omnipairPoolSnapshot,
-        direction,
-        marginUi,
-        leverage: levUsed,
-        slippagePercent: 15,
-      });
-      sigs = opened.sigs;
-      debtRaw = opened.debtRaw;
-      duskPositionId = opened.positionId;
+      const existing = listOpenPositions(token.mint).find(
+        p =>
+          p.wallet === wallet.publicKey.toBase58() &&
+          p.kind === "trade" &&
+          p.direction === direction &&
+          p.protocol === "dusk" &&
+          Boolean(p.positionId)
+      );
+      const addedToExisting = Boolean(existing?.positionId);
+      if (existing?.positionId) {
+        const added = await sendDuskAddToLeverageTx({
+          connection,
+          wallet,
+          snapshot: omnipairPoolSnapshot,
+          direction,
+          positionId: existing.positionId,
+          marginUi,
+          leverage: levUsed,
+          slippagePercent: 15,
+        });
+        sigs = added.sigs;
+        debtRaw = added.debtRaw;
+        collateralRaw = added.collateralRaw;
+        duskPositionId = added.positionId;
+      } else {
+        const opened = await sendDuskOpenLeverageTx({
+          connection,
+          wallet,
+          snapshot: omnipairPoolSnapshot,
+          direction,
+          marginUi,
+          leverage: levUsed,
+          slippagePercent: 15,
+        });
+        sigs = opened.sigs;
+        debtRaw = opened.debtRaw;
+        collateralRaw = opened.collateralRaw;
+        duskPositionId = opened.positionId;
+      }
       const primarySig = sigs[sigs.length - 1] || sigs[0];
-      // Persist fillable leverage, not the pre-clip slider ask.
+      // Combined margin when topping up the same PDA.
+      const totalMarginUi = addedToExisting
+        ? (existing?.marginUi ?? 0) + marginUi
+        : marginUi;
+      // Persist fillable leverage from live debt / total margin.
       let effLev = displayLev;
-      if (debtRaw != null && marginUi > 0) {
+      if (debtRaw != null && totalMarginUi > 0) {
         const debtUi =
           direction === "long"
             ? Number(debtRaw) / 1e9
             : Number(debtRaw) /
               10 ** (omnipairPoolSnapshot.projectTokenDecimals || 6);
         if (debtUi >= 0) {
-          effLev = clampLeverage(1 + debtUi / marginUi, Math.max(maxLev, 10));
+          effLev = clampLeverage(
+            1 + debtUi / totalMarginUi,
+            Math.max(maxLev, 10)
+          );
         }
       }
+      const entrySpotSol = addedToExisting
+        ? existing!.entrySpotSol > 0
+          ? existing!.entrySpotSol
+          : spot
+        : spot;
+      const entrySolUsd = addedToExisting
+        ? existing!.entrySolUsd > 0
+          ? existing!.entrySolUsd
+          : usd
+        : usd;
       const row = upsertOpenPosition({
+        id: addedToExisting ? existing!.id : undefined,
         mint: token.mint,
         wallet: wallet.publicKey.toBase58(),
         kind: "trade",
         direction,
         leverage: effLev,
-        marginUi,
-        entrySpotSol: spot,
-        entrySolUsd: usd,
-        signature: primarySig || "",
+        marginUi: totalMarginUi,
+        entrySpotSol,
+        entrySolUsd,
+        signature: primarySig || existing?.signature || "",
+        openedAt: addedToExisting ? existing!.openedAt : undefined,
         collateralRaw: collateralRaw?.toString(),
         debtRaw: debtRaw?.toString(),
         positionId: duskPositionId,
-        protocol: useDusk ? "dusk" : "v1",
+        protocol: "dusk",
       });
+      // One long / one short per market — drop legacy duplicate local rows.
+      for (const sib of listOpenPositions(token.mint)) {
+        if (
+          sib.id !== row.id &&
+          sib.wallet === wallet.publicKey.toBase58() &&
+          sib.kind === "trade" &&
+          sib.direction === direction &&
+          sib.protocol === "dusk"
+        ) {
+          dismissOpenPosition(sib.id);
+        }
+      }
       window.dispatchEvent(new Event("tales:positions-updated"));
       setOpenPos({
         id: row.id,
         direction,
         leverage: effLev,
-        marginUi,
-        sizeTokenUi: sizeNum,
-        entrySpotSol: spot,
-        entrySolUsd: usd,
+        marginUi: totalMarginUi,
+        sizeTokenUi:
+          direction === "long" && entrySpotSol > 0
+            ? (totalMarginUi * effLev) / entrySpotSol
+            : totalMarginUi * effLev,
+        entrySpotSol,
+        entrySolUsd,
       });
       setOrderAction("close");
       setMargin("");
       maxPinnedRef.current = false;
       toast.success(
-        `${direction === "long" ? "Long" : "Short"} ${effLev.toFixed(1)}x opened`
+        addedToExisting
+          ? `Added to ${direction === "long" ? "Long" : "Short"} · ${effLev.toFixed(1)}x`
+          : `${direction === "long" ? "Long" : "Short"} ${effLev.toFixed(1)}x opened`
       );
       if (primarySig) {
         const solRaw =
@@ -2301,11 +2365,17 @@ function LeveragePanel({
             )}
           >
             {loading
-              ? "Opening…"
+              ? hasOpen && openPos?.direction === direction
+                ? "Adding…"
+                : "Opening…"
               : marginRequired > 0
-                ? direction === "long"
-                  ? `Long ${displayLev.toFixed(1)}x · ${marginRequiredSol.toFixed(4)} SOL`
-                  : `Short ${displayLev.toFixed(1)}x · ${formatNumberCompact(marginRequiredToken)} ${displayTicker}`
+                ? hasOpen && openPos?.direction === direction
+                  ? direction === "long"
+                    ? `Add to Long · ${marginRequiredSol.toFixed(4)} SOL`
+                    : `Add to Short · ${formatNumberCompact(marginRequiredToken)} ${displayTicker}`
+                  : direction === "long"
+                    ? `Long ${displayLev.toFixed(1)}x · ${marginRequiredSol.toFixed(4)} SOL`
+                    : `Short ${displayLev.toFixed(1)}x · ${formatNumberCompact(marginRequiredToken)} ${displayTicker}`
                 : `Open ${displayLev.toFixed(1)}x ${direction === "long" ? "Long" : "Short"}`}
           </button>
         )

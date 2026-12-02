@@ -43,6 +43,11 @@ import {
   riskFromOnChainPosition,
   tradeExposureUsd,
 } from "@/lib/positionMetrics";
+import {
+  estimateLiquidationPriceUsd,
+  leverageReferenceDepthSol,
+  sizeBasedMaintenanceMargin,
+} from "@/lib/poolMaxLeverage";
 import { FieldHint, LabelWithHint } from "@/components/ui/FieldHint";
 import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
 import {
@@ -564,33 +569,29 @@ export default function TokenPositionsList({
       .slice(0, 50);
   }, [trades, connectedWallet]);
 
-  /** Match a history open row to a still-open local position for Close. */
+  /**
+   * Match a history open row to a still-open local position for Close.
+   * Only by open-tx signature — never fall back to "any open long" (that made
+   * already-closed history rows open the current position).
+   */
   const closableFromHistory = useCallback(
     (t: Trade): OpenLeveragePosition | null => {
       if (!connectedWallet) return null;
+      if (
+        t.type !== "long" &&
+        t.type !== "short" &&
+        t.type !== "borrow"
+      ) {
+        return null;
+      }
       const wallet = connectedWallet.toLowerCase();
       const open = [...displayTrades, ...displayLoans].filter(
         p => p.wallet.toLowerCase() === wallet
       );
-      if (open.length === 0) return null;
-      const bySig = t.txSignature
-        ? open.find(p => p.signature && p.signature === t.txSignature)
-        : undefined;
-      if (bySig) return bySig;
-      if (t.type === "long") {
-        return (
-          open.find(p => p.kind === "trade" && p.direction === "long") ?? null
-        );
-      }
-      if (t.type === "short") {
-        return (
-          open.find(p => p.kind === "trade" && p.direction === "short") ?? null
-        );
-      }
-      if (t.type === "borrow") {
-        return open.find(p => p.kind === "loan") ?? null;
-      }
-      return null;
+      if (open.length === 0 || !t.txSignature) return null;
+      return (
+        open.find(p => p.signature && p.signature === t.txSignature) ?? null
+      );
     },
     [connectedWallet, displayTrades, displayLoans]
   );
@@ -1082,16 +1083,71 @@ export default function TokenPositionsList({
               const entryMcapUsd = entryPriceUsd * supply;
               const markPriceUsd = spotSol > 0 ? spotSol * usd : 0;
               const markMcapUsd = markPriceUsd * supply;
+              // Dusk has no V1 shared risk PDA — estimate liq from MM × leverage.
+              let duskLiqSpotSol: number | null = null;
+              if (duskRow && entryPriceUsd > 0 && p.leverage > 1) {
+                const depth = leverageReferenceDepthSol({
+                  reserveSol: omnipairPoolSnapshot
+                    ? Number(omnipairPoolSnapshot.reserveSolRaw) / 1e9
+                    : 1,
+                  cashReserveSol: omnipairPoolSnapshot
+                    ? Number(
+                        omnipairPoolSnapshot.cashReserveSolRaw ??
+                          omnipairPoolSnapshot.reserveSolRaw
+                      ) / 1e9
+                    : undefined,
+                });
+                const marginSol =
+                  p.direction === "long"
+                    ? p.marginUi
+                    : p.marginUi * Math.max(p.entrySpotSol, 0);
+                const mm = sizeBasedMaintenanceMargin({
+                  positionNotionalSol: marginSol * Math.max(p.leverage, 1),
+                  referenceDepthSol: depth,
+                });
+                const liqUsd = estimateLiquidationPriceUsd({
+                  direction: p.direction,
+                  entryPriceUsd,
+                  leverage: p.leverage,
+                  maintenanceMargin: mm,
+                  marginSol,
+                  referenceDepthSol: depth,
+                });
+                duskLiqSpotSol =
+                  usd > 0 && liqUsd > 0 ? liqUsd / usd : null;
+              }
               const liqPriceUsd =
                 rowRisk?.liquidationSpotSol != null
                   ? rowRisk.liquidationSpotSol * usd
-                  : null;
+                  : duskLiqSpotSol != null
+                    ? duskLiqSpotSol * usd
+                    : null;
               const liqMcapUsd =
                 liqPriceUsd != null ? liqPriceUsd * supply : null;
               const mcapDeltaPct =
                 entryMcapUsd > 0 && markMcapUsd > 0
                   ? ((markMcapUsd - entryMcapUsd) / entryMcapUsd) * 100
                   : null;
+              const toLiqPct =
+                rowRisk?.toLiquidationPct ??
+                (liqPriceUsd != null &&
+                markPriceUsd > 0 &&
+                entryPriceUsd > 0
+                  ? (() => {
+                      if (p.direction === "long") {
+                        const room = markPriceUsd - liqPriceUsd;
+                        const span = entryPriceUsd - liqPriceUsd;
+                        return span > 0
+                          ? Math.max(0, Math.min(100, (room / span) * 100))
+                          : 0;
+                      }
+                      const room = liqPriceUsd - markPriceUsd;
+                      const span = liqPriceUsd - entryPriceUsd;
+                      return span > 0
+                        ? Math.max(0, Math.min(100, (room / span) * 100))
+                        : 0;
+                    })()
+                  : null);
               return (
                 <>
                   <div className="flex flex-wrap items-center gap-2 text-[12px]">
@@ -1123,9 +1179,9 @@ export default function TokenPositionsList({
                       </span>
                     ) : null}
                   </div>
-                  {rowRisk ? (
+                  {toLiqPct != null ? (
                     <LiquidationBar
-                      toLiqPct={rowRisk.toLiquidationPct}
+                      toLiqPct={toLiqPct}
                       liqMcapUsd={liqMcapUsd}
                       markMcapUsd={markMcapUsd}
                       direction={p.direction}
@@ -1161,7 +1217,7 @@ export default function TokenPositionsList({
                       </>
                     ) : null}
                   </div>
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <div className="grid grid-cols-3 gap-3">
                     <MetaCell
                       label="Entry MC"
                       title={
@@ -1212,15 +1268,6 @@ export default function TokenPositionsList({
                         <span className="text-red-400/90">
                           {formatCompactMcap(liqMcapUsd)}
                         </span>
-                      }
-                    />
-                    <MetaCell
-                      label="LTV"
-                      hint="Loan-to-value: debt divided by collateral. Rising LTV means less room before liquidation."
-                      value={
-                        risk
-                          ? `${(risk.ltv * 100).toFixed(1)}% / ${(risk.liquidationLtv * 100).toFixed(0)}%`
-                          : "—"
                       }
                     />
                   </div>

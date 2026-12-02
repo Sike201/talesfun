@@ -131,22 +131,19 @@ function matchOpenPosition(
   open: OpenLeveragePosition[]
 ): OpenLeveragePosition | null {
   if (open.length === 0) return null;
-  if (trade.txSignature) {
-    const bySig = open.find(
-      p => p.signature && p.signature === trade.txSignature
-    );
-    if (bySig) return bySig;
+  // Only the open that still carries this exact open-tx signature.
+  // Direction-only fallback made closed history rows "Close" the current long.
+  if (
+    trade.type !== "long" &&
+    trade.type !== "short" &&
+    trade.type !== "borrow"
+  ) {
+    return null;
   }
-  if (trade.type === "long") {
-    return open.find(p => p.kind === "trade" && p.direction === "long") ?? null;
-  }
-  if (trade.type === "short") {
-    return open.find(p => p.kind === "trade" && p.direction === "short") ?? null;
-  }
-  if (trade.type === "borrow") {
-    return open.find(p => p.kind === "loan") ?? null;
-  }
-  return null;
+  if (!trade.txSignature) return null;
+  return (
+    open.find(p => p.signature && p.signature === trade.txSignature) ?? null
+  );
 }
 
 function closeLabel(p: OpenLeveragePosition): string {

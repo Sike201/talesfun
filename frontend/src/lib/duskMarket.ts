@@ -1361,6 +1361,213 @@ export async function sendDuskOpenLeverageTx(params: {
   };
 }
 
+/**
+ * Add margin (+ matching borrow at current multiplier) to an existing Dusk
+ * leverage position — keeps a single PDA instead of opening a second long/short.
+ */
+export async function sendDuskAddToLeverageTx(params: {
+  connection: Connection;
+  wallet: AnchorWallet;
+  snapshot: OmnipairPoolSnapshot;
+  direction: "long" | "short";
+  positionId: string;
+  marginUi: number;
+  /** Target effective leverage for the added slice (uses position multiplier). */
+  leverage?: number;
+  slippagePercent?: number;
+}): Promise<{
+  sigs: string[];
+  positionId: string;
+  leveragePosition: string;
+  debtRaw: bigint;
+  collateralRaw?: bigint;
+  marginRaw: bigint;
+}> {
+  const {
+    connection,
+    wallet,
+    snapshot,
+    direction,
+    marginUi,
+    slippagePercent = 15,
+  } = params;
+  const owner = wallet.publicKey;
+  if (!(marginUi > 0)) throw new Error("Enter margin");
+  const positionId = new PublicKey(params.positionId);
+  const dusk = duskFor(connection, wallet);
+  await ensureDuskIncomeEpochsRolled({
+    connection,
+    wallet,
+    market: snapshot.pair,
+  });
+  const market = await dusk.get.market(snapshot.pair);
+  const baseMint = asPubkey(market.baseSide.assetMint);
+  const quoteMint = asPubkey(market.quoteSide.assetMint);
+  const projectIsBase = baseMint.equals(snapshot.projectMint);
+  const debtAsset: "base" | "quote" =
+    direction === "long"
+      ? projectIsBase
+        ? "quote"
+        : "base"
+      : projectIsBase
+        ? "base"
+        : "quote";
+  const debtMint = debtAsset === "base" ? baseMint : quoteMint;
+  const collateralMint = debtAsset === "base" ? quoteMint : baseMint;
+
+  const marginRaw =
+    debtMint.equals(NATIVE_MINT)
+      ? BigInt(Math.floor(marginUi * 1e9))
+      : BigInt(
+          Math.floor(marginUi * 10 ** snapshot.projectTokenDecimals)
+        );
+  if (marginRaw <= BigInt(0)) throw new Error("Margin too small");
+
+  const [leveragePosition] = deriveLeveragePositionAddress(
+    snapshot.pair,
+    owner,
+    positionId
+  );
+  const pos = await dusk.get.leveragePosition(leveragePosition);
+  const multiplierBps = BigInt(
+    (pos as { multiplierBps?: { toString(): string } }).multiplierBps?.toString?.() ??
+      String(Math.max(10_001, Math.round((params.leverage ?? 1.5) * 10_000)))
+  );
+  const debtAmount =
+    (marginRaw * (multiplierBps - BigInt(10_000))) / BigInt(10_000);
+
+  const ownerDebtAta = getAssociatedTokenAddressSync(
+    debtMint,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  const ownerWsol = getAssociatedTokenAddressSync(
+    NATIVE_MINT,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  const setup: TransactionInstruction[] = [];
+  if (!(await connection.getAccountInfo(ownerDebtAta))) {
+    setup.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerDebtAta,
+        owner,
+        debtMint,
+        TOKEN_PROGRAM_ID
+      )
+    );
+  }
+  if (debtMint.equals(NATIVE_MINT)) {
+    setup.push(
+      SystemProgram.transfer({
+        fromPubkey: owner,
+        toPubkey: ownerDebtAta,
+        lamports: Number(marginRaw),
+      })
+    );
+    setup.push(createSyncNativeInstruction(ownerDebtAta));
+  }
+  if (!debtMint.equals(NATIVE_MINT)) {
+    setup.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerWsol,
+        owner,
+        NATIVE_MINT,
+        TOKEN_PROGRAM_ID
+      )
+    );
+  }
+
+  const slipBps = BigInt(
+    Math.min(5000, Math.max(50, Math.round(slippagePercent * 100)))
+  );
+  const swapInRaw = marginRaw + debtAmount;
+  let minCollateralOut = BigInt(1);
+  try {
+    const quote = await dusk.get.previewSwap({
+      market: snapshot.pair,
+      assetInMint: debtMint,
+      assetOutMint: collateralMint,
+      exactAssetIn: new BN(swapInRaw.toString()),
+    });
+    const netOut = bn(quote.netAmountOut);
+    minCollateralOut =
+      (netOut * (BigInt(10000) - slipBps) * BigInt(95)) /
+      (BigInt(10000) * BigInt(100));
+    if (minCollateralOut < BigInt(1)) minCollateralOut = BigInt(1);
+  } catch {
+    minCollateralOut = BigInt(1);
+  }
+
+  const addTx = await dusk.write.addToLeverageTransaction({
+    market: snapshot.pair,
+    positionOwner: owner,
+    positionId,
+    debtMint,
+    collateralMint,
+    debtAsset,
+    owner,
+    leveragePosition,
+    debtAmount: debtAmount.toString(),
+    marginAmount: marginRaw.toString(),
+    minCollateralOut: minCollateralOut.toString(),
+    ownerDebtAccount: ownerDebtAta,
+  });
+
+  const signature = await sendLegacy(connection, wallet, [
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+    ...setup,
+    ...addTx.instructions,
+    createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID),
+  ]);
+
+  try {
+    await unwrapWsolAta({ connection, wallet });
+  } catch (e) {
+    console.warn("[dusk] post-add WSOL unwrap", e);
+  }
+
+  let collateralRaw: bigint | undefined;
+  let liveDebt = debtAmount;
+  try {
+    const live = await dusk.get.leveragePosition(leveragePosition);
+    collateralRaw = BigInt(
+      (live as { collateralAmount?: { toString(): string } }).collateralAmount?.toString?.() ??
+        "0"
+    );
+    const shares = BigInt(
+      (live as { debtShares?: { toString(): string } }).debtShares?.toString?.() ??
+        "0"
+    );
+    const indexNad = BigInt(
+      debtAsset === "quote"
+        ? (market.debt as { quoteBorrowIndexNad?: { toString(): string } })
+            .quoteBorrowIndexNad?.toString?.() ?? "1000000000"
+        : (market.debt as { baseBorrowIndexNad?: { toString(): string } })
+            .baseBorrowIndexNad?.toString?.() ?? "1000000000"
+    );
+    if (shares > BigInt(0)) {
+      liveDebt = (shares * indexNad) / BigInt(1_000_000_000);
+    }
+  } catch {
+    /* keep estimated debt */
+  }
+
+  return {
+    sigs: [signature],
+    positionId: positionId.toBase58(),
+    leveragePosition: leveragePosition.toBase58(),
+    debtRaw: liveDebt,
+    collateralRaw:
+      collateralRaw && collateralRaw > BigInt(0) ? collateralRaw : undefined,
+    marginRaw,
+  };
+}
+
 /** Owner-signed full close of a Dusk leverage position. Residual = debt token. */
 export async function sendDuskCloseLeverageTx(params: {
   connection: Connection;
