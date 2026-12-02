@@ -50,7 +50,7 @@ import {
   poolMaxMarginUi,
   poolSafeCf,
   sizeBasedMaintenanceMargin,
-  shortTokensToExitLiquidation,
+  marginToExitLiquidation,
 } from "@/lib/poolMaxLeverage";
 import {
   estimateLongOpenFlows,
@@ -1141,6 +1141,13 @@ function formatLevSizeInput(n: number): string {
   return n.toFixed(4).replace(/\.?0+$/, "");
 }
 
+function formatClearSol(n: number): string {
+  if (!(n > 0) || !Number.isFinite(n)) return "—";
+  if (n >= 1) return n.toFixed(4);
+  const digits = Math.min(6, Math.max(4, Math.ceil(-Math.log10(n)) + 2));
+  return n.toFixed(digits);
+}
+
 function LeveragePanel({
   token,
   connected,
@@ -1453,52 +1460,65 @@ function LeveragePanel({
   const isOneX = marginCap.borrowFraction < 1e-8;
   const marginUnit = direction === "long" ? "SOL" : token.ticker;
   const hasOpen = openPos != null;
-  const shortTokensToClear = (() => {
-    if (!hasOpen || openPos.direction !== "short" || !(spot > 0)) return null;
+  const marginToClear = (() => {
+    if (!hasOpen || !(spot > 0)) return null;
+    if (openPos.direction !== direction) return null;
+    if (openPos.direction !== "long" && openPos.direction !== "short") return null;
     const wallet = walletAdapter.publicKey?.toBase58();
     if (!wallet) return null;
     const stored = listOpenPositions(token.mint).find(
       p =>
         p.wallet === wallet &&
         (p.kind ?? "trade") === "trade" &&
-        p.direction === "short"
+        p.direction === openPos.direction
     );
     const dec = Math.max(0, omnipairPoolSnapshot?.projectTokenDecimals || 9);
-    let collSol = 0;
-    let debtTok = 0;
+    let collateralUi = 0;
+    let debtUi = 0;
     if (stored?.collateralRaw && stored?.debtRaw) {
       try {
         const c = BigInt(stored.collateralRaw);
         const d = BigInt(stored.debtRaw);
         if (c > BigInt(0) && d > BigInt(0)) {
-          collSol = Number(c) / 1e9;
-          debtTok = Number(d) / 10 ** dec;
+          if (openPos.direction === "long") {
+            collateralUi = Number(c) / 10 ** dec;
+            debtUi = Number(d) / 1e9;
+          } else {
+            collateralUi = Number(c) / 1e9;
+            debtUi = Number(d) / 10 ** dec;
+          }
         }
       } catch {
-        collSol = 0;
-        debtTok = 0;
+        collateralUi = 0;
+        debtUi = 0;
       }
     }
-    if (!(collSol > 0) || !(debtTok > 0)) {
+    if (!(collateralUi > 0) || !(debtUi > 0)) {
       const m = openPos.marginUi;
       const lev = Math.max(openPos.leverage, 1);
       const entry = openPos.entrySpotSol;
       if (m > 0 && lev > 1 && entry > 0) {
-        debtTok = m * (lev - 1);
-        collSol = m * lev * entry * 0.997;
+        if (openPos.direction === "long") {
+          debtUi = m * (lev - 1);
+          collateralUi = (m * lev) / entry * 0.997;
+        } else {
+          debtUi = m * (lev - 1);
+          collateralUi = m * lev * entry * 0.997;
+        }
       }
     }
-    const marginSol = openPos.marginUi * Math.max(openPos.entrySpotSol, 0);
+    const marginSol =
+      openPos.direction === "long"
+        ? openPos.marginUi
+        : openPos.marginUi * Math.max(openPos.entrySpotSol, 0);
     const mm = sizeBasedMaintenanceMargin({
-      positionNotionalSol: Math.max(
-        marginSol * Math.max(openPos.leverage, 1),
-        collSol
-      ),
+      positionNotionalSol: marginSol * Math.max(openPos.leverage, 1),
       referenceDepthSol,
     });
-    return shortTokensToExitLiquidation({
-      collateralSol: collSol,
-      debtTokens: debtTok,
+    return marginToExitLiquidation({
+      direction: openPos.direction,
+      collateralUi,
+      debtUi,
       markSpotSol: spot,
       maintenanceMargin: mm,
     });
@@ -1653,9 +1673,10 @@ function LeveragePanel({
 
   useEffect(() => {
     const onPrefill = (ev: Event) => {
-      const amount = (ev as CustomEvent<{ amount?: number }>).detail?.amount;
+      const detail = (ev as CustomEvent<{ amount?: number; direction?: "long" | "short" }>).detail;
+      const amount = detail?.amount;
       if (!(amount != null && amount > 0) || !Number.isFinite(amount)) return;
-      setDirection("short");
+      setDirection(detail.direction === "long" ? "long" : "short");
       setOrderAction("open");
       maxPinnedRef.current = false;
       setMargin(formatLevSizeInput(amount));
@@ -2349,9 +2370,7 @@ function LeveragePanel({
                 {marginRequired > 0 ? `≈ ${formatUSD(marginValueUsd)}` : "—"}
               </span>
             </div>
-            {direction === "short" &&
-            shortTokensToClear != null &&
-            shortTokensToClear > 0 ? (
+            {marginToClear != null && marginToClear > 0 ? (
               <p className="mt-1.5 text-[11px] leading-snug text-white/55">
                 Add{" "}
                 <button
@@ -2359,12 +2378,14 @@ function LeveragePanel({
                   className="font-mono font-semibold tabular-nums text-white underline-offset-2 hover:underline"
                   onClick={() => {
                     maxPinnedRef.current = false;
-                    setMargin(formatLevSizeInput(shortTokensToClear));
+                    setMargin(formatLevSizeInput(marginToClear));
                   }}
                 >
-                  {formatNumberCompact(shortTokensToClear)} {displayTicker}
+                  {direction === "long"
+                    ? `${formatClearSol(marginToClear)} SOL`
+                    : `${formatNumberCompact(marginToClear)} ${displayTicker}`}
                 </button>{" "}
-                to get this short above liquidation.
+                to get this {direction} above liquidation.
               </p>
             ) : null}
           </div>

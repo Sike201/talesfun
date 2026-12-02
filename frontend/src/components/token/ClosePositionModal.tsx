@@ -29,13 +29,24 @@ type Props = {
   slippagePercent: number;
   onSlippageChange: (pct: number) => void;
   submitting: boolean;
-  /** Tokens to repay so a liquidatable short is back above maintenance. */
+  /** Debt-asset amount that puts the position back above maintenance. */
   tokensToClearLiq?: number | null;
+  /** SOL for a long, the project token for a short. */
+  clearAsset?: "SOL" | "TOKEN";
+  /** Mark has crossed the liquidation market cap. */
+  liquidatable?: boolean;
   /** Fills the trade deposit with `tokensToClearLiq`, then the modal closes. */
   onAddMargin?: () => void;
 };
 
 const SLIPPAGE_PRESETS = [2, 5, 8, 15];
+
+function formatClearSol(n: number): string {
+  if (!(n > 0) || !Number.isFinite(n)) return "—";
+  if (n >= 1) return n.toFixed(4);
+  const digits = Math.min(6, Math.max(4, Math.ceil(-Math.log10(n)) + 2));
+  return n.toFixed(digits);
+}
 
 export default function ClosePositionModal({
   open,
@@ -52,6 +63,8 @@ export default function ClosePositionModal({
   onSlippageChange,
   submitting,
   tokensToClearLiq = null,
+  clearAsset = "TOKEN",
+  liquidatable = false,
   onAddMargin,
 }: Props) {
   const [err, setErr] = useState<string | null>(null);
@@ -77,7 +90,14 @@ export default function ClosePositionModal({
   // Omnipair will not let the owner pay that gap. A keeper closes the
   // position; the owner adds margin to keep it.
   const paying = !quoting && receiveUi < -1e-12;
-  const keeperCloses = paying && isShort;
+  const keeperCloses = !isBorrow && (liquidatable || paying);
+  const clearSym = clearAsset === "SOL" ? "SOL" : ticker;
+  const clearLabel =
+    tokensToClearLiq != null && tokensToClearLiq > 0
+      ? clearAsset === "SOL"
+        ? formatClearSol(tokensToClearLiq)
+        : formatNumber(tokensToClearLiq)
+      : null;
   const shownReceive = Math.abs(receiveUi);
   const shownMin = Math.abs(minReceiveUi);
   const fmtAmt = (v: number, sym: string) =>
@@ -162,14 +182,14 @@ export default function ClosePositionModal({
         <div className="mt-5">
           {keeperCloses ? (
             <p className="text-[14px] leading-relaxed text-white/70">
-              This short is past liquidation. A keeper closes it. You
-              don&apos;t pay tokens.
-              {tokensToClearLiq != null && tokensToClearLiq > 0 ? (
+              This {isShort ? "short" : "long"} is past liquidation. A keeper
+              closes it. You don&apos;t pay {isShort ? ticker : "SOL"}.
+              {clearLabel != null ? (
                 <>
                   {" "}
                   Add{" "}
                   <span className="font-mono font-semibold tabular-nums text-white">
-                    {formatNumber(tokensToClearLiq)} {ticker}
+                    {clearLabel} {clearSym}
                   </span>{" "}
                   to get it above liquidation.
                 </>

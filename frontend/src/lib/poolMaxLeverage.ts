@@ -321,31 +321,69 @@ export function estimateLiquidationPriceUsd(params: {
 }
 
 /**
- * Tokens to repay on a short so it is no longer liquidatable.
+ * Mark has crossed the liquidation market cap.
+ * Longs and borrows liquidate when price falls through it.
+ * Shorts liquidate when price rises through it.
+ * A 1% band keeps a price sitting on the line from flickering.
+ */
+export function isPastLiquidationMcap(params: {
+  direction: "long" | "short" | "borrow";
+  markMcapUsd: number;
+  liqMcapUsd: number | null | undefined;
+}): boolean {
+  const { direction, markMcapUsd, liqMcapUsd } = params;
+  if (liqMcapUsd == null || !(liqMcapUsd > 0) || !(markMcapUsd > 0)) return false;
+  const gap = (markMcapUsd - liqMcapUsd) / markMcapUsd;
+  if (direction === "short") return gap > 0.01;
+  return gap < -0.01;
+}
+
+/**
+ * Debt-asset amount to repay so the position is no longer liquidatable.
+ * Longs repay SOL. Shorts repay project tokens.
  * Health fails when debt ≥ collateral value × (1 − MM); equality counts,
  * so the target sits a hair inside that line.
- * Collateral is SOL; the returned amount is project tokens.
  */
+export function marginToExitLiquidation(params: {
+  direction: "long" | "short";
+  /** Long: token collateral. Short: SOL collateral. */
+  collateralUi: number;
+  /** Long: SOL debt. Short: token debt. */
+  debtUi: number;
+  markSpotSol: number;
+  maintenanceMargin: number;
+}): number | null {
+  const coll = params.collateralUi;
+  const debt = params.debtUi;
+  const spot = params.markSpotSol;
+  const mm = params.maintenanceMargin;
+  if (!(coll > 0) || !(debt > 0) || !(spot > 0)) return null;
+  if (!Number.isFinite(mm) || mm < 0 || mm >= 1) return null;
+  const valueInDebt =
+    params.direction === "short" ? coll / spot : coll * spot;
+  if (!Number.isFinite(valueInDebt) || !(valueInDebt > 0)) return null;
+  const cushion = Math.min(0.02, Math.max(0.005, (1 - mm) * 0.02));
+  const maxDebt = valueInDebt * (1 - mm - cushion);
+  if (!(debt > maxDebt)) return null;
+  const need = debt - maxDebt;
+  if (!Number.isFinite(need) || !(need > 0)) return null;
+  return need;
+}
+
+/** Tokens to repay on a short so it is no longer liquidatable. */
 export function shortTokensToExitLiquidation(params: {
   collateralSol: number;
   debtTokens: number;
   markSpotSol: number;
   maintenanceMargin: number;
 }): number | null {
-  const coll = params.collateralSol;
-  const debt = params.debtTokens;
-  const spot = params.markSpotSol;
-  const mm = params.maintenanceMargin;
-  if (!(coll > 0) || !(debt > 0) || !(spot > 0)) return null;
-  if (!Number.isFinite(mm) || mm < 0 || mm >= 1) return null;
-  const valueTokens = coll / spot;
-  if (!Number.isFinite(valueTokens) || !(valueTokens > 0)) return null;
-  const cushion = Math.min(0.02, Math.max(0.005, (1 - mm) * 0.02));
-  const maxDebt = valueTokens * (1 - mm - cushion);
-  if (!(debt > maxDebt)) return null;
-  const need = debt - maxDebt;
-  if (!Number.isFinite(need) || !(need > 0)) return null;
-  return need;
+  return marginToExitLiquidation({
+    direction: "short",
+    collateralUi: params.collateralSol,
+    debtUi: params.debtTokens,
+    markSpotSol: params.markSpotSol,
+    maintenanceMargin: params.maintenanceMargin,
+  });
 }
 
 export type PoolMarginCapsInput = {

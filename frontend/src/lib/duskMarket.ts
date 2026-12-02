@@ -97,7 +97,7 @@ export async function fetchOwnerDuskLeveragePositions(params: {
   connection: Connection;
   owner: PublicKey;
   snapshot: OmnipairPoolSnapshot;
-}): Promise<OwnerDuskLeverageRow[]> {
+}): Promise<{ open: OwnerDuskLeverageRow[]; seizedPositionIds: string[] }> {
   const { connection, owner, snapshot } = params;
   const dusk = duskFor(connection, readOnlyWallet(connection));
   const market = await dusk.get.market(snapshot.pair);
@@ -113,6 +113,7 @@ export async function fetchOwnerDuskLeveragePositions(params: {
   );
   const all = await dusk.program.account.leveragePosition.all();
   const rows: OwnerDuskLeverageRow[] = [];
+  const seizedPositionIds: string[] = [];
   for (const p of all) {
     const acct = p.account as {
       owner?: PublicKey;
@@ -138,8 +139,10 @@ export async function fetchOwnerDuskLeveragePositions(params: {
     const debtRaw =
       shares > BigInt(0) ? (shares * index) / BigInt(1_000_000_000) : principal;
     const collRaw = BigInt(acct.collateralAmount?.toString?.() ?? "0");
-    // A seized position stays as a zeroed PDA. It is not an open trade.
-    if (debtRaw === BigInt(0) && collRaw === BigInt(0)) continue;
+    if (debtRaw === BigInt(0) && collRaw === BigInt(0)) {
+      seizedPositionIds.push(acct.positionId.toBase58());
+      continue;
+    }
     const debtDec = debtIsQuote ? 9 : snapshot.projectTokenDecimals || 9;
     const debtUi = Number(debtRaw) / 10 ** debtDec;
     const leverage = multBps > 0 ? multBps / 10_000 : 1;
@@ -154,7 +157,7 @@ export async function fetchOwnerDuskLeveragePositions(params: {
       collateralRaw: collRaw.toString(),
     });
   }
-  return rows;
+  return { open: rows, seizedPositionIds };
 }
 
 function readOnlyWallet(connection: Connection): AnchorWallet {
@@ -1927,17 +1930,15 @@ export async function sendDuskCloseLeverageTx(params: {
     }
   }
 
-  // Longs repay in SOL. Haircut the quote so a tick of interest can't
-  // re-trip InsufficientAmount (0x1798) — that prepay is wrapped SOL.
-  // Shorts are never topped up from the wallet. If the collateral swap
-  // doesn't cover the token debt, the position stays open for the keeper.
-  if (
-    !debtMint.equals(NATIVE_MINT) &&
-    predictedNetOut > BigInt(0) &&
-    debtRaw > predictedNetOut
-  ) {
+  // Longs and shorts are never topped up from the wallet once the
+  // collateral swap cannot cover the debt. A keeper closes it; the owner
+  // adds margin to keep it open. A small SOL pad still covers a slippage
+  // haircut when the raw quote already clears the debt.
+  if (predictedNetOut > BigInt(0) && debtRaw > predictedNetOut) {
     throw new Error(
-      "This short is past liquidation. A keeper closes it — you don't pay tokens. Add margin if you want to keep it open."
+      debtMint.equals(NATIVE_MINT)
+        ? "This long is past liquidation. A keeper closes it — you don't pay SOL. Add margin if you want to keep it open."
+        : "This short is past liquidation. A keeper closes it — you don't pay tokens. Add margin if you want to keep it open."
     );
   }
   const slipBps = BigInt(
@@ -1947,7 +1948,9 @@ export async function sendDuskCloseLeverageTx(params: {
     (predictedNetOut * (BigInt(10000) - slipBps)) / BigInt(10000);
   const pad = debtRaw / BigInt(200) + BigInt(10_000); // 0.5% + dust
   const shortfall =
-    debtMint.equals(NATIVE_MINT) && debtRaw > conservativeOut
+    debtMint.equals(NATIVE_MINT) &&
+    debtRaw <= predictedNetOut &&
+    debtRaw > conservativeOut
       ? debtRaw - conservativeOut + pad
       : BigInt(0);
 
@@ -2774,8 +2777,8 @@ export function quoteDuskCloseFromPosition(params: {
   }
   const slipFactor = 1 + Math.max(0.5, slippagePercent) / 100;
   const minGrossSol = grossSol / slipFactor;
-  const receiveUi = Math.max(0, grossSol - debtSolUi);
-  const minReceiveUi = Math.max(0, minGrossSol - debtSolUi);
+  const receiveUi = grossSol - debtSolUi;
+  const minReceiveUi = minGrossSol - debtSolUi;
   const realizedPnlUsd = duskClosePnlUsd({
     direction: "long",
     receiveUi,

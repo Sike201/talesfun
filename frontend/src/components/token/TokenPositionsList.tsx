@@ -46,8 +46,9 @@ import {
 } from "@/lib/positionMetrics";
 import {
   estimateLiquidationPriceUsd,
+  isPastLiquidationMcap,
   leverageReferenceDepthSol,
-  shortTokensToExitLiquidation,
+  marginToExitLiquidation,
   sizeBasedMaintenanceMargin,
 } from "@/lib/poolMaxLeverage";
 import { FieldHint, LabelWithHint } from "@/components/ui/FieldHint";
@@ -60,6 +61,16 @@ import {
 import ClosePositionModal, {
   formatCompactMcap,
 } from "@/components/token/ClosePositionModal";
+
+function formatClearMargin(n: number, unit: string): string {
+  if (!(n > 0) || !Number.isFinite(n)) return "—";
+  if (unit === "SOL") {
+    if (n >= 1) return n.toFixed(4);
+    const digits = Math.min(6, Math.max(4, Math.ceil(-Math.log10(n)) + 2));
+    return n.toFixed(digits);
+  }
+  return formatNumber(n);
+}
 
 type Props = {
   mint: string;
@@ -183,13 +194,16 @@ function LiquidationBar({
       : clamped < 40
         ? "bg-amber-400"
         : "bg-emerald-400";
-  const pctDropToLiq =
+  const pctFromMark =
     liqMcapUsd != null && markMcapUsd > 0
       ? ((liqMcapUsd - markMcapUsd) / markMcapUsd) * 100
       : null;
-  // Mark has crossed the liquidation market cap. Omnipair then lets a keeper
-  // close the position; the owner adds margin to keep it.
-  const pastLiquidation = pctDropToLiq != null && pctDropToLiq < -1;
+  // Longs liquidate below this cap. Shorts liquidate above it.
+  const pastLiquidation = isPastLiquidationMcap({
+    direction,
+    markMcapUsd,
+    liqMcapUsd,
+  });
 
   return (
     <div className="rounded-lg bg-white/[0.02] px-2.5 py-2">
@@ -199,10 +213,10 @@ function LiquidationBar({
           <span className="font-semibold tabular-nums text-red-400">
             {formatCompactMcap(liqMcapUsd)}
           </span>
-          {pctDropToLiq != null && !pastLiquidation ? (
+          {pctFromMark != null && !pastLiquidation ? (
             <span className="ml-1 text-[10px] tabular-nums text-white/35">
-              ({pctDropToLiq >= 0 ? "+" : ""}
-              {pctDropToLiq.toFixed(0)}% from mark)
+              ({pctFromMark >= 0 ? "+" : ""}
+              {pctFromMark.toFixed(0)}% from mark)
             </span>
           ) : null}
         </span>
@@ -608,12 +622,16 @@ export default function TokenPositionsList({
       owner: new PublicKey(connectedWallet),
       snapshot: omnipairPoolSnapshot,
     })
-      .then(rows => {
+      .then(result => {
         if (cancelled) return;
         const known = listOpenPositions(mint).filter(
           p => p.wallet === connectedWallet
         );
-        for (const row of rows) {
+        for (const id of result.seizedPositionIds) {
+          const stale = known.find(p => p.positionId === id);
+          if (stale) dismissOpenPosition(stale.id);
+        }
+        for (const row of result.open) {
           const cur = known.find(p => p.positionId === row.positionId);
           if (!cur) {
             upsertOpenPosition({
@@ -925,12 +943,13 @@ export default function TokenPositionsList({
       const pdaQuote = pdaCloseQuote(p.id);
       if (
         p.kind === "trade" &&
-        p.direction === "short" &&
         pdaQuote &&
         pdaQuote.receiveUi < 0
       ) {
         toast(
-          "This short is past liquidation. A keeper closes it. Add margin in the trade box if you want to keep it open."
+          p.direction === "long"
+            ? "This long is past liquidation. A keeper closes it. Add SOL margin in the trade box if you want to keep it open."
+            : "This short is past liquidation. A keeper closes it. Add margin in the trade box if you want to keep it open."
         );
         return;
       }
@@ -1146,13 +1165,14 @@ export default function TokenPositionsList({
     return cached?.quotedFrom === "pda" ? cached : null;
   };
 
-  const quoteForShort = (p: OpenLeveragePosition): DuskCloseQuote | null => {
+  const quoteForTrade = (p: OpenLeveragePosition): DuskCloseQuote | null => {
+    if (p.direction !== "long" && p.direction !== "short") return null;
     return (
       pdaCloseQuote(p.id) ??
       duskQuotes[p.id] ??
       (omnipairPoolSnapshot
         ? quoteDuskCloseFromPosition({
-            direction: "short",
+            direction: p.direction,
             leverage: p.leverage,
             marginUi: p.marginUi,
             entrySpotSol: p.entrySpotSol,
@@ -1168,14 +1188,14 @@ export default function TokenPositionsList({
     );
   };
 
-  const tokensToClearShort = (
+  const marginToClear = (
     p: OpenLeveragePosition,
     quote: DuskCloseQuote | null
   ): number | null => {
-    if ((p.kind ?? "trade") !== "trade" || p.direction !== "short" || !quote) {
-      return null;
-    }
-    if (quote.collateralSymbol !== "SOL" || !(quote.debtUi > 0)) return null;
+    if ((p.kind ?? "trade") !== "trade" || !quote) return null;
+    if (p.direction !== "long" && p.direction !== "short") return null;
+    const expectedColl = p.direction === "long" ? "TOKEN" : "SOL";
+    if (quote.collateralSymbol !== expectedColl || !(quote.debtUi > 0)) return null;
     const depth = leverageReferenceDepthSol({
       reserveSol: omnipairPoolSnapshot
         ? Number(omnipairPoolSnapshot.reserveSolRaw) / 1e9
@@ -1187,21 +1207,56 @@ export default function TokenPositionsList({
           ) / 1e9
         : undefined,
     });
-    const marginSol = p.marginUi * Math.max(p.entrySpotSol, 0);
+    const marginSol =
+      p.direction === "long"
+        ? p.marginUi
+        : p.marginUi * Math.max(p.entrySpotSol, 0);
     const mm = sizeBasedMaintenanceMargin({
-      positionNotionalSol: Math.max(
-        marginSol * Math.max(p.leverage, 1),
-        quote.collateralUi
-      ),
+      positionNotionalSol: marginSol * Math.max(p.leverage, 1),
       referenceDepthSol: depth,
     });
     const mark = quote.markSpotSol > 0 ? quote.markSpotSol : spotSol;
-    return shortTokensToExitLiquidation({
-      collateralSol: quote.collateralUi,
-      debtTokens: quote.debtUi,
+    return marginToExitLiquidation({
+      direction: p.direction,
+      collateralUi: quote.collateralUi,
+      debtUi: quote.debtUi,
       markSpotSol: mark,
       maintenanceMargin: mm,
     });
+  };
+
+  const estimatedLiqMcap = (p: OpenLeveragePosition): number | null => {
+    const entryPriceUsd =
+      p.entrySpotSol > 0 ? p.entrySpotSol * p.entrySolUsd : 0;
+    if (!(entryPriceUsd > 0) || !(p.leverage > 1) || !(supply > 0)) return null;
+    const depth = leverageReferenceDepthSol({
+      reserveSol: omnipairPoolSnapshot
+        ? Number(omnipairPoolSnapshot.reserveSolRaw) / 1e9
+        : 1,
+      cashReserveSol: omnipairPoolSnapshot
+        ? Number(
+            omnipairPoolSnapshot.cashReserveSolRaw ??
+              omnipairPoolSnapshot.reserveSolRaw
+          ) / 1e9
+        : undefined,
+    });
+    const marginSol =
+      p.direction === "long"
+        ? p.marginUi
+        : p.marginUi * Math.max(p.entrySpotSol, 0);
+    const mm = sizeBasedMaintenanceMargin({
+      positionNotionalSol: marginSol * Math.max(p.leverage, 1),
+      referenceDepthSol: depth,
+    });
+    const liqUsd = estimateLiquidationPriceUsd({
+      direction: p.direction,
+      entryPriceUsd,
+      leverage: p.leverage,
+      maintenanceMargin: mm,
+      marginSol,
+      referenceDepthSol: depth,
+    });
+    return liqUsd > 0 ? liqUsd * supply : null;
   };
 
   if (!connectedWallet) {
@@ -1236,8 +1291,18 @@ export default function TokenPositionsList({
             markSpotSol: spotSol,
           })
         : null);
-    const clearTokens =
-      p.direction === "short" ? tokensToClearShort(p, duskQuote) : null;
+    const clearMargin = marginToClear(p, duskQuote);
+    const clearUnit = p.direction === "long" ? "SOL" : ticker;
+    const markMcapNow = spotSol > 0 && usd > 0 ? spotSol * usd * supply : 0;
+    const liqMcapNow = estimatedLiqMcap(p);
+    const liquidatable =
+      (p.kind ?? "trade") === "trade" &&
+      ((duskQuote?.receiveUi ?? 0) < -1e-9 ||
+        isPastLiquidationMcap({
+          direction: p.direction,
+          markMcapUsd: markMcapNow,
+          liqMcapUsd: liqMcapNow,
+        }));
     const execMark = duskQuote
       ? {
           entryUsd:
@@ -1340,14 +1405,14 @@ export default function TokenPositionsList({
                     {pnlUsd >= 0 ? "+" : ""}
                     {formatUSD(pnlUsd)}
                   </span>
-                  {p.direction === "short" &&
-                  (duskQuote?.receiveUi ?? 0) < -1e-9 ? (
+                  {liquidatable ? (
                     <span className="font-medium text-red-400">
                       · Liquidatable
-                      {clearTokens != null ? (
+                      {clearMargin != null ? (
                         <span className="font-mono font-semibold tabular-nums text-white/70">
                           {" "}
-                          · add {formatNumber(clearTokens)} {ticker}
+                          · add {formatClearMargin(clearMargin, clearUnit)}{" "}
+                          {clearUnit}
                         </span>
                       ) : null}
                     </span>
@@ -1375,7 +1440,7 @@ export default function TokenPositionsList({
           >
             {busy
               ? "…"
-              : p.direction === "short" && (duskQuote?.receiveUi ?? 0) < -1e-9
+              : liquidatable
                 ? "Add margin"
                 : "Close"}
           </button>
@@ -1499,7 +1564,7 @@ export default function TokenPositionsList({
                       className="rounded-lg bg-white px-3.5 py-1.5 text-[11px] font-semibold text-black hover:brightness-95 disabled:opacity-40"
                       onClick={() => setCloseTarget(p)}
                     >
-                      {busy ? "Closing…" : "Market close"}
+                      {busy ? "Closing…" : liquidatable ? "Add margin" : "Market close"}
                     </button>
                     {!duskRow ? (
                       <>
@@ -2049,19 +2114,33 @@ export default function TokenPositionsList({
           onSlippageChange={setCloseSlippage}
           submitting={busyId === closeTarget.id}
           tokensToClearLiq={
-            closeTarget.direction === "short"
-              ? tokensToClearShort(closeTarget, quoteForShort(closeTarget))
+            closeTarget.direction === "long" || closeTarget.direction === "short"
+              ? marginToClear(closeTarget, quoteForTrade(closeTarget))
               : null
           }
+          clearAsset={closeTarget.direction === "long" ? "SOL" : "TOKEN"}
+          liquidatable={
+            (closeTarget.kind ?? "trade") === "trade" &&
+            (closeTarget.direction === "long" ||
+              closeTarget.direction === "short") &&
+            isPastLiquidationMcap({
+              direction: closeTarget.direction,
+              markMcapUsd: spotSol > 0 && usd > 0 ? spotSol * usd * supply : 0,
+              liqMcapUsd: estimatedLiqMcap(closeTarget),
+            })
+          }
           onAddMargin={() => {
-            const n = tokensToClearShort(
-              closeTarget,
-              quoteForShort(closeTarget)
-            );
+            const n = marginToClear(closeTarget, quoteForTrade(closeTarget));
             if (!(n != null && n > 0)) return;
+            if (
+              closeTarget.direction !== "long" &&
+              closeTarget.direction !== "short"
+            ) {
+              return;
+            }
             window.dispatchEvent(
               new CustomEvent("tales:prefill-margin", {
-                detail: { amount: n },
+                detail: { amount: n, direction: closeTarget.direction },
               })
             );
           }}
