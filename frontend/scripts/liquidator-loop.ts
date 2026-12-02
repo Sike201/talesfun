@@ -1,23 +1,27 @@
 /**
- * Always-on Dusk / Omnipair liquidation worker for a VPS.
+ * Always-on Dusk liquidation worker for a VPS.
  *
- * Replaces (or backs) the 1-minute Vercel cron with a tight loop.
+ * Dusk-only — does not import Omnipair V1 / `@omnipair/program-interface`
+ * (that package's exports break under some Node+tsx setups on bare metal).
  *
- *   npx tsx --env-file=.env.local scripts/liquidator-loop.ts
- *   LIQUIDATOR_INTERVAL_MS=3000 npx tsx --env-file=.env.liquidator scripts/liquidator-loop.ts
+ *   npm run liquidator
+ *   LIQUIDATOR_DRY_RUN=1 npm run liquidator
  *
- * Required env:
+ * Required env (see .env.liquidator.example):
  *   NEXT_PUBLIC_SOLANA_RPC_URL
- *   OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON  (JSON array of 64 secret bytes)
- *   NEXT_PUBLIC_SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY  (to list graduated pools)
+ *   OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON
+ *   NEXT_PUBLIC_SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY
  *   NEXT_PUBLIC_DUSK_PROGRAM_ID (or DUSK_PROGRAM_ID)
  */
-import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
-import type { AnchorWallet } from "@solana/wallet-adapter-react";
-import { fetchOmnipairPoolSnapshot } from "../src/lib/omnipairPoolState";
-import { scanAndLiquidatePair } from "../src/lib/omnipairLiquidationKeeper";
-import { scanAndLiquidateDuskMarkets } from "../src/lib/duskLiquidationKeeper";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { createClient } from "@supabase/supabase-js";
+import { fetchDuskPoolSnapshot } from "../src/lib/duskMarket";
+import { scanAndLiquidateDuskMarkets } from "../src/lib/duskLiquidationKeeper";
+
+type DuskSnap = Extract<
+  Awaited<ReturnType<typeof fetchDuskPoolSnapshot>>,
+  { ok: true }
+>["data"];
 
 const INTERVAL_MS = Math.max(
   1_000,
@@ -28,20 +32,6 @@ const MAX_LIQS = Math.max(
   Number(process.env.LIQUIDATOR_MAX_PER_PASS || "8") || 8
 );
 const DRY_RUN = process.env.LIQUIDATOR_DRY_RUN === "1";
-
-function keypairToAnchorWallet(kp: Keypair): AnchorWallet {
-  return {
-    publicKey: kp.publicKey,
-    signTransaction: async <T extends Transaction>(tx: T): Promise<T> => {
-      tx.partialSign(kp);
-      return tx;
-    },
-    signAllTransactions: async <T extends Transaction[]>(txs: T): Promise<T> => {
-      for (const tx of txs) tx.partialSign(kp);
-      return txs;
-    },
-  } as AnchorWallet;
-}
 
 function loadKeeper(): Keypair {
   const raw = process.env.OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON?.trim();
@@ -82,60 +72,57 @@ async function listTargets(): Promise<{ pair: string; mint: string }[]> {
 }
 
 async function onePass(connection: Connection, keeper: Keypair) {
-  const wallet = keypairToAnchorWallet(keeper);
   const targets = await listTargets();
-  const results: unknown[] = [];
-  const duskSnapshots = [];
+  const duskSnapshots: DuskSnap[] = [];
+  const skipped: { pair: string; mint: string; reason: string }[] = [];
 
   for (const t of targets) {
-    const snapRes = await fetchOmnipairPoolSnapshot(
+    const snapRes = await fetchDuskPoolSnapshot(
       connection,
       t.pair,
       t.mint,
       null
     );
     if (!snapRes.ok) {
-      results.push({ pair: t.pair, mint: t.mint, error: snapRes.message });
+      skipped.push({ pair: t.pair, mint: t.mint, reason: snapRes.message });
       continue;
     }
-    if (snapRes.data.protocol === "dusk") {
-      duskSnapshots.push(snapRes.data);
+    if (snapRes.data.protocol !== "dusk") {
+      skipped.push({ pair: t.pair, mint: t.mint, reason: "not dusk" });
       continue;
     }
-    const pass = await scanAndLiquidatePair({
-      connection,
-      keeperWallet: wallet,
-      snapshot: snapRes.data,
-      dryRun: DRY_RUN,
-    });
-    results.push({ mint: t.mint, ...pass });
+    duskSnapshots.push(snapRes.data);
   }
 
-  if (duskSnapshots.length > 0) {
-    const duskPasses = await scanAndLiquidateDuskMarkets({
-      connection,
-      keeper,
-      snapshots: duskSnapshots,
-      dryRun: DRY_RUN,
-      maxLiquidations: MAX_LIQS,
-    });
-    results.push(...duskPasses);
+  if (duskSnapshots.length === 0) {
+    return {
+      pools: targets.length,
+      dusk: 0,
+      liquidatable: 0,
+      liquidated: 0,
+      sigs: [] as string[],
+      skipped: skipped.length,
+    };
   }
 
-  const liquidated = results.flatMap(r => {
-    const row = r as { liquidated?: { signature: string; side: string }[] };
-    return row.liquidated ?? [];
+  const duskPasses = await scanAndLiquidateDuskMarkets({
+    connection,
+    keeper,
+    snapshots: duskSnapshots,
+    dryRun: DRY_RUN,
+    maxLiquidations: MAX_LIQS,
   });
-  const liquidatable = results.reduce((n, r) => {
-    const row = r as { liquidatable?: number };
-    return n + (row.liquidatable ?? 0);
-  }, 0);
+
+  const liquidated = duskPasses.flatMap(r => r.liquidated);
+  const liquidatable = duskPasses.reduce((n, r) => n + r.liquidatable, 0);
 
   return {
     pools: targets.length,
+    dusk: duskSnapshots.length,
     liquidatable,
     liquidated: liquidated.length,
     sigs: liquidated.map(x => x.signature),
+    skipped: skipped.length,
   };
 }
 
@@ -154,6 +141,7 @@ async function main() {
         maxPerPass: MAX_LIQS,
         dryRun: DRY_RUN,
         network: process.env.NEXT_PUBLIC_NETWORK || "devnet",
+        mode: "dusk-only",
       },
       null,
       2
@@ -171,7 +159,7 @@ async function main() {
     try {
       const summary = await onePass(connection, keeper);
       console.log(
-        `[liquidator] ${new Date().toISOString()} pools=${summary.pools} liquidatable=${summary.liquidatable} seized=${summary.liquidated} ${Date.now() - t0}ms`,
+        `[liquidator] ${new Date().toISOString()} pools=${summary.pools} dusk=${summary.dusk} liquidatable=${summary.liquidatable} seized=${summary.liquidated} skipped=${summary.skipped} ${Date.now() - t0}ms`,
         summary.sigs.length ? summary.sigs : ""
       );
     } catch (e) {
