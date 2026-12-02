@@ -8,7 +8,7 @@ import {
   Upload, Bird, Send, Globe, Zap, AlertCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { FIXED_SUPPLY, TOTAL_FEE_BPS } from "@/types";
+import { FIXED_SUPPLY, GRADUATION_SOL, TOTAL_FEE_BPS } from "@/types";
 import toast from "react-hot-toast";
 import Image from "next/image";
 import type { AnchorProvider } from "@coral-xyz/anchor";
@@ -43,6 +43,8 @@ import {
   platformFeeRecipient,
 } from "@/lib/platformFee";
 import { websiteHref, xHandle } from "@/lib/socialLinks";
+import { sendBondingSwapTx } from "@/lib/bondingSwap";
+import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
 
 interface FormData {
   name: string;
@@ -298,6 +300,61 @@ export default function CreatePage() {
       }
     };
 
+    const runOpeningBuy = async (mint: PublicKey) => {
+      const raw = openingBuySol.trim();
+      if (!raw) return;
+      const amountUi = Number(raw);
+      if (!Number.isFinite(amountUi) || amountUi <= 0) return;
+      if (!program || !publicKey) {
+        toast.error("Wallet not ready for opening buy");
+        return;
+      }
+      // Soft warn — a buy ≥ graduation target fills and graduates in the same tx.
+      if (amountUi >= GRADUATION_SOL) {
+        toast(
+          `Opening buy is ≥ ${GRADUATION_SOL} SOL — this will graduate the curve immediately.`,
+          { icon: "⚠️" }
+        );
+      }
+      try {
+        setLaunchStep("submitted");
+        toast.loading(`Buying ${amountUi} SOL on the curve…`, {
+          id: "opening-buy",
+        });
+        // Fresh token_state can lag one slot after create.
+        await confirmTokenStateExists(connection, mint, 12, 300);
+        const fill = await sendBondingSwapTx({
+          program,
+          mint: mint.toBase58(),
+          user: publicKey,
+          side: "buy",
+          amountUi,
+        });
+        await persistLaunchpadTrade({
+          mint: mint.toBase58(),
+          signature: fill.signature,
+          side: "buy",
+          sol_amount_raw: fill.sol_amount_raw,
+          token_amount_raw: fill.token_amount_raw,
+          timestamp: fill.timestamp,
+          wallet: publicKey.toBase58(),
+          price_sol: fill.price_sol,
+          source: "bonding",
+        });
+        toast.success(`Opening buy filled · ${amountUi} SOL`, {
+          id: "opening-buy",
+        });
+      } catch (e) {
+        console.error("[create] opening buy failed", e);
+        toast.error(
+          e instanceof Error
+            ? `Launched, but opening buy failed: ${e.message.slice(0, 100)}`
+            : "Launched, but opening buy failed — buy from the token page.",
+          { id: "opening-buy", duration: 6_000 }
+        );
+      }
+    };
+
     const finishSuccess = async (
       mint: PublicKey,
       opts?: { alreadyConfirmed?: boolean }
@@ -313,6 +370,7 @@ export default function CreatePage() {
           return;
         }
       }
+      await runOpeningBuy(mint);
       toast.success("Token launched");
       router.push(`/token/${mint.toBase58()}`);
     };
@@ -686,7 +744,7 @@ export default function CreatePage() {
                 </p>
               </div>
               <div>
-                <label className={labelClass}>Opening buy</label>
+                <label className={labelClass}>Opening buy (dev buy)</label>
                 <div className="relative">
                   <input
                     type="number"
@@ -696,13 +754,17 @@ export default function CreatePage() {
                     onChange={e => setOpeningBuySol(e.target.value)}
                     placeholder="0"
                     className={cn(fieldClass, "pr-12")}
+                    disabled={isLaunching}
                   />
                   <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[12px] font-medium text-white/35">
                     SOL
                   </span>
                 </div>
                 <p className="mt-1.5 text-[11px] leading-relaxed text-white/35">
-                  Optional. Buy first from the token page after launch.
+                  Optional. Your wallet buys from the curve right after create.
+                  {Number(openingBuySol) >= GRADUATION_SOL
+                    ? ` ≥ ${GRADUATION_SOL} SOL graduates in that buy.`
+                    : null}
                 </p>
               </div>
             </div>
@@ -741,6 +803,8 @@ export default function CreatePage() {
                       ? "Transaction submitted..."
                       : "Launching on Solana..."}
                   </span>
+                ) : Number(openingBuySol) > 0 ? (
+                  `Launch & buy ${Number(openingBuySol)} SOL`
                 ) : (
                   "Launch token"
                 )}
@@ -753,13 +817,15 @@ export default function CreatePage() {
             )}
 
             <p className="text-[11px] leading-relaxed text-white/35">
-              The wallet asks for about{" "}
+              First signature: ~{" "}
               <span className="tabular-nums text-white/55">
                 {(LAUNCH_FEE_SOL + CREATE_ACCOUNT_RENT_SOL).toFixed(3)} SOL
-              </span>
-              . {LAUNCH_FEE_SOL.toFixed(3)} SOL is the launch fee, paid to the platform
-              treasury. About {CREATE_ACCOUNT_RENT_SOL.toFixed(3)} SOL is rent for the
-              mint, curve vault, and metadata. That rent stays in those accounts.
+              </span>{" "}
+              ({LAUNCH_FEE_SOL.toFixed(3)} fee + ~{CREATE_ACCOUNT_RENT_SOL.toFixed(3)}{" "}
+              rent).
+              {Number(openingBuySol) > 0 && Number.isFinite(Number(openingBuySol))
+                ? ` Second signature: ${Number(openingBuySol)} SOL opening buy on the curve.`
+                : " Rent stays in the mint/vault accounts."}
             </p>
           </div>
 
