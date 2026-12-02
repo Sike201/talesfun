@@ -17,10 +17,7 @@ import {
   getTokenStatePDA,
   tokenStateToToken,
   hasRealOmnipairPoolOnChain,
-  OMNIPAIR_PROGRAM_ID_STR,
 } from "@/lib/program";
-import { sendBootstrapOmnipairPoolTx } from "@/lib/omnipairBootstrap";
-import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import {
   enrichTokenWithFetchedMetadata,
   mergeTokenMetadataFromSupabaseRow,
@@ -355,6 +352,100 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
       window.clearInterval(id);
     };
   }, [token?.mint, connectedWallet]);
+
+  const [marketOpen, setMarketOpen] = useState<{
+    status: "idle" | "opening" | "failed";
+    error: string | null;
+  }>({ status: "idle", error: null });
+  const [marketOpenAttempt, setMarketOpenAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!token?.mint || token.phase !== "graduated") return;
+    if (hasRealOmnipairPoolOnChain(token)) return;
+    const mint = token.mint;
+    let cancelled = false;
+
+    const pullChain = async () => {
+      const program = getReadOnlyProgram(connection);
+      const [pda] = getTokenStatePDA(new PublicKey(mint));
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const stateRes = await (program.account as any).tokenState.fetch(pda);
+      const su = solUsdRef.current;
+      const next = tokenStateToToken(stateRes, mint, { solUsd: su });
+      if (cancelled) return next;
+      if (hasRealOmnipairPoolOnChain(next)) {
+        requestTokenPhaseSync(mint);
+        setToken(prev => {
+          if (!prev || prev.mint !== mint) return prev;
+          return applyTokenMarketCapUsd(
+            {
+              ...prev,
+              phase: next.phase,
+              gammPool: next.gammPool,
+              currentPrice: next.currentPrice,
+              marketCap: next.marketCap,
+              solRaised: next.solRaised,
+            },
+            su
+          );
+        });
+      }
+      return next;
+    };
+
+    setMarketOpen({ status: "opening", error: null });
+    const timer = window.setInterval(() => {
+      void pullChain().catch(() => {});
+    }, 4000);
+
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/tokens/${encodeURIComponent(mint)}/sync-phase`,
+          { method: "POST" }
+        );
+        const body = (await res.json().catch(() => ({}))) as {
+          bootstrapSkipped?: string;
+          bootstrapError?: string;
+          bootstrap?: { failed?: { error?: string }[]; skipped?: string[] };
+        };
+        const next = await pullChain().catch(() => null);
+        if (cancelled) return;
+        if (next && hasRealOmnipairPoolOnChain(next)) {
+          setMarketOpen({ status: "idle", error: null });
+          return;
+        }
+        const inFlight = (body.bootstrap?.skipped ?? []).some(s =>
+          s.endsWith(":in_flight")
+        );
+        if (inFlight) return;
+        const failed = body.bootstrap?.failed?.[0]?.error || body.bootstrapError;
+        if (failed || body.bootstrapSkipped === "keeper_not_configured") {
+          setMarketOpen({
+            status: "failed",
+            error:
+              failed ||
+              "The platform keeper is not configured on this server.",
+          });
+        }
+      } catch (e) {
+        if (!cancelled) {
+          setMarketOpen({
+            status: "failed",
+            error: e instanceof Error ? e.message : "Could not open the market",
+          });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // marketOpenAttempt retries the same mint. gammPool ends the loop once the pool exists.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connection, token?.mint, token?.phase, token?.gammPool, marketOpenAttempt]);
+
   const [trades, setTrades] = useState<Trade[]>([]);
   /** True until first trades API response lands (avoids false "no activity" while volume was slow). */
   const [tradesLoading, setTradesLoading] = useState(true);
@@ -368,8 +459,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     true,
     token?.gammPool ? [token.gammPool] : []
   );
-  const [omnipairBootstrapBusy, setOmnipairBootstrapBusy] = useState(false);
-
   const omnipairPoolLiveForHook = useMemo(
     () => (token ? hasRealOmnipairPoolOnChain(token) : false),
     [token]
@@ -1193,82 +1282,28 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
 
             {!omnipairPoolLive && !isDemoMarketMint(token.mint) ? (
               <div className="rounded-xl bg-white/[0.04] px-3 py-3 text-xs leading-relaxed text-white/55">
-                <p className="mb-1 font-semibold text-white/90">Omnipair market not open yet</p>
-                <p className="mb-2">
-                  The curve is finished. Opening the market releases the reserves, creates the Omnipair pool, and seeds it. The wallet pays about 0.2 SOL plus rent.
+                <p className="mb-1 font-semibold text-white/90">
+                  {marketOpen.status === "failed"
+                    ? "Omnipair market did not open"
+                    : "Opening the Omnipair market"}
                 </p>
-                <button
-                  type="button"
-                  disabled={
-                    omnipairBootstrapBusy ||
-                    !walletAdapter.connected ||
-                    !walletAdapter.publicKey ||
-                    !walletAdapter.signTransaction
-                  }
-                  onClick={async () => {
-                    if (
-                      !walletAdapter.publicKey ||
-                      !walletAdapter.signTransaction
-                    ) {
-                      toast.error("Connect a wallet that can sign transactions");
-                      return;
-                    }
-                    const lpUri =
-                      token.metadataUri?.trim().startsWith("http")
-                        ? token.metadataUri!.trim()
-                        : `https://higher.run/token/${encodeURIComponent(token.mint)}`;
-                    setOmnipairBootstrapBusy(true);
-                    try {
-                      const anchorWallet = {
-                        publicKey: walletAdapter.publicKey,
-                        signTransaction: walletAdapter.signTransaction.bind(walletAdapter),
-                        signAllTransactions:
-                          walletAdapter.signAllTransactions?.bind(walletAdapter) ??
-                          (async <T,>(txs: T[]) => {
-                            const out: T[] = [];
-                            for (const t of txs) {
-                              out.push(await walletAdapter.signTransaction!(t as never));
-                            }
-                            return out;
-                          }),
-                      } as AnchorWallet;
-                      const sig = await sendBootstrapOmnipairPoolTx({
-                        connection,
-                        wallet: anchorWallet,
-                        mint: new PublicKey(token.mint),
-                        ticker: token.ticker,
-                        lpUri,
-                      });
-                      toast.success(`Omnipair bootstrap submitted: ${sig.slice(0, 8)}…`);
-                      const program = getReadOnlyProgram(connection);
-                      const mintPk = new PublicKey(token.mint);
-                      const [pda] = getTokenStatePDA(mintPk);
-                      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                      const stateRes = await (program.account as any).tokenState.fetch(pda);
-                      const su =
-                        typeof solUsd === "number" && solUsd > 0 ? solUsd : undefined;
-                      const next = tokenStateToToken(stateRes, token.mint, { solUsd: su });
-                      setToken(applyTokenMarketCapUsd(next, solUsd));
-                      void requestTokenPhaseSync(token.mint);
-                      requestTokenGraduationSync(token.mint, {
-                        bootstrapSignature: sig,
-                      });
-                    } catch (e) {
-                      console.error(e);
-                      toast.error(
-                        e instanceof Error ? e.message : "Omnipair bootstrap failed"
-                      );
-                    } finally {
-                      setOmnipairBootstrapBusy(false);
-                    }
-                  }}
-                  className="tales-trade-cta !rounded-lg !py-2.5 !text-xs disabled:opacity-40"
-                >
-                  {omnipairBootstrapBusy ? "Opening market…" : "Open Omnipair market"}
-                </button>
-                <p className="mt-2 font-mono text-[10px] text-amber-200/60">
-                  {OMNIPAIR_PROGRAM_ID_STR}
+                <p>
+                  The curve is finished. Tales opens the market from the curve reserves, paid by the platform keeper.
                 </p>
+                {marketOpen.status === "failed" && marketOpen.error ? (
+                  <p className="mt-2 text-amber-200/80">{marketOpen.error}</p>
+                ) : (
+                  <p className="mt-2 text-white/40">This usually takes about a minute.</p>
+                )}
+                {marketOpen.status === "failed" ? (
+                  <button
+                    type="button"
+                    onClick={() => setMarketOpenAttempt(n => n + 1)}
+                    className="tales-trade-cta mt-3 !rounded-lg !py-2.5 !text-xs"
+                  >
+                    Retry opening market
+                  </button>
+                ) : null}
               </div>
             ) : null}
           </div>

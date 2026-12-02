@@ -5,6 +5,10 @@
       "schedule": "* * * * *"
     },
     {
+      "path": "/api/cron/omnipair-bootstrap",
+      "schedule": "* * * * *"
+    },
+    {
       "path": "/api/cron/omnipair-trades",
       "schedule": "0 7 * * *"
     }

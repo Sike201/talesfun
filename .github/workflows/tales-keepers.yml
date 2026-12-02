@@ -46,6 +46,39 @@ jobs:
           )
           PY
 
+  open-omnipair-markets:
+    name: Open graduated Omnipair markets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Bootstrap any graduated token that still has no pool
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+        run: |
+          set -euo pipefail
+          BASE="${APP_BASE_URL:-https://www.tales.fun}"
+          BASE="${BASE%/}"
+          if [ -z "${CRON_SECRET:-}" ]; then
+            echo "CRON_SECRET secret is missing"
+            exit 1
+          fi
+          curl -fsS --max-time 540 \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Accept: application/json" \
+            "${BASE}/api/cron/omnipair-bootstrap?max=5" \
+            | tee /tmp/bootstrap.json
+          python3 - <<'PY'
+          import json, sys
+          d = json.load(open("/tmp/bootstrap.json"))
+          if d.get("error"):
+              print("bootstrap error:", d["error"])
+              sys.exit(1)
+          print(
+              f"ok scanned={d.get('scanned')} attempted={d.get('attempted')} succeeded={len(d.get('succeeded') or [])} failed={len(d.get('failed') or [])}"
+          )
+          PY
+
   index-omnipair-trades:
     name: Omnipair trade indexer
     runs-on: ubuntu-latest

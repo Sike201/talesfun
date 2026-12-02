@@ -56,19 +56,33 @@ export function keeperKeypairToAnchorWallet(kp: Keypair): AnchorWallet {
   } as AnchorWallet;
 }
 
-export async function tokenNeedsOmnipairBootstrap(
+const bootstrapInFlight = new Set<string>();
+
+export async function readOmnipairBootstrapStatus(
   connection: Connection,
   mint: PublicKey
-): Promise<boolean> {
+): Promise<{ needs: boolean; symbol: string }> {
   const program = getReadOnlyProgram(connection);
   const [pda] = getTokenStatePDA(mint);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const state = await (program.account as any).tokenState.fetch(pda);
+  const symbol =
+    typeof state.symbol === "string" && state.symbol.trim()
+      ? state.symbol.trim()
+      : "TKN";
   if (chainPhaseLabelFromTokenState(state) !== "graduated") {
-    return false;
+    return { needs: false, symbol };
   }
   const gamm = state.gammPool as PublicKey;
-  return gamm.equals(PublicKey.default);
+  return { needs: gamm.equals(PublicKey.default), symbol };
+}
+
+export async function tokenNeedsOmnipairBootstrap(
+  connection: Connection,
+  mint: PublicKey
+): Promise<boolean> {
+  const status = await readOmnipairBootstrapStatus(connection, mint);
+  return status.needs;
 }
 
 export type OmnipairBootstrapKeeperResult = {
@@ -91,9 +105,13 @@ function defaultLpUriBase(): string {
  * Scans **on-chain** `token_state` (graduated + default `gamm_pool`), runs
  * `sendBootstrapOmnipairPoolTx` for up to `maxMints` tokens. Does not use Supabase
  * for candidate selection.
+ *
+ * Pass `mint` to open that token first. The graduating buy uses this so a newer
+ * curve is not stuck behind an older one.
  */
 export async function runOmnipairBootstrapKeeperCycle(options?: {
   maxMints?: number;
+  mint?: string;
 }): Promise<OmnipairBootstrapKeeperResult> {
   const kp = loadBootstrapKeeperKeypair();
   if (!kp) {
@@ -108,7 +126,9 @@ export async function runOmnipairBootstrapKeeperCycle(options?: {
   const wallet = keeperKeypairToAnchorWallet(kp);
   const maxMints = options?.maxMints ?? 5;
 
-  const candidates = await fetchMintRecordsNeedingOmnipairBootstrap(connection);
+  const candidates = options?.mint
+    ? [{ mint: options.mint, symbol: "" }]
+    : await fetchMintRecordsNeedingOmnipairBootstrap(connection);
 
   const result: OmnipairBootstrapKeeperResult = {
     scanned: 0,
@@ -133,14 +153,20 @@ export async function runOmnipairBootstrapKeeperCycle(options?: {
 
     result.scanned += 1;
 
-    const needs = await tokenNeedsOmnipairBootstrap(connection, mint);
-    if (!needs) {
+    if (bootstrapInFlight.has(mintStr)) {
+      result.skipped.push(`${mintStr}:in_flight`);
+      continue;
+    }
+
+    const status = await readOmnipairBootstrapStatus(connection, mint);
+    if (!status.needs) {
       result.skipped.push(mintStr);
       continue;
     }
 
     result.attempted += 1;
-    const sym = row.symbol.trim();
+    bootstrapInFlight.add(mintStr);
+    const sym = (row.symbol || status.symbol).trim();
     const ticker = sym ? sym.replace(/[^a-zA-Z0-9]/g, "").slice(0, 10) || "TKN" : "TKN";
     const lpUri = `${base}/metadata/omnipair-lp?mint=${encodeURIComponent(mintStr)}`;
 
@@ -168,6 +194,8 @@ export async function runOmnipairBootstrapKeeperCycle(options?: {
       const msg = e instanceof Error ? e.message : String(e);
       console.warn("[omnipair keeper] bootstrap failed", { mint: mintStr, error: msg });
       result.failed.push({ mint: mintStr, error: msg });
+    } finally {
+      bootstrapInFlight.delete(mintStr);
     }
   }
 

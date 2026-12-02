@@ -12,8 +12,10 @@ import {
   runOmnipairBootstrapKeeperCycle,
 } from "@/lib/omnipairBootstrapKeeper";
 
-const bootstrapAttemptByMint = new Map<string, number>();
-const AUTO_BOOTSTRAP_COOLDOWN_MS = 30_000;
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+/** Dusk market creation is several transactions. Pro allows this to finish in one request. */
+export const maxDuration = 300;
 
 /**
  * POST /api/tokens/[mint]/sync-phase
@@ -53,15 +55,6 @@ export async function POST(
       return Response.json({ error: selErr.message }, { status: 500 });
     }
 
-    if (!row) {
-      return Response.json({
-        ok: true,
-        skipped: true,
-        reason: "no_supabase_row",
-        chainPhase,
-      });
-    }
-
     const autoBootstrap =
       req.nextUrl.searchParams.get("bootstrap") !== "0" &&
       req.headers.get("x-auto-bootstrap") !== "0";
@@ -70,13 +63,31 @@ export async function POST(
     const gammIsDefault = gammPk.equals(PublicKey.default);
     const gammPool = gammIsDefault ? null : gammPk.toBase58();
 
-    const shouldAttemptBootstrapNow = () => {
-      const now = Date.now();
-      const last = bootstrapAttemptByMint.get(mint) ?? 0;
-      if (now - last < AUTO_BOOTSTRAP_COOLDOWN_MS) return false;
-      bootstrapAttemptByMint.set(mint, now);
-      return true;
+    const openMarketIfNeeded = async (): Promise<Record<string, unknown>> => {
+      if (!(chainPhase === "graduated" && gammIsDefault && autoBootstrap)) return {};
+      const keeper = loadBootstrapKeeperKeypair();
+      if (!keeper) return { bootstrapSkipped: "keeper_not_configured" };
+      try {
+        return {
+          bootstrap: await runOmnipairBootstrapKeeperCycle({
+            maxMints: 1,
+            mint,
+          }),
+        };
+      } catch (e) {
+        return { bootstrapError: e instanceof Error ? e.message : String(e) };
+      }
     };
+
+    if (!row) {
+      return Response.json({
+        ok: true,
+        skipped: true,
+        reason: "no_supabase_row",
+        chainPhase,
+        ...(await openMarketIfNeeded()),
+      });
+    }
 
     const patchRow = async (fields: Record<string, unknown>) => {
       const { error: upErr } = await supabaseAdmin
@@ -111,22 +122,7 @@ export async function POST(
           out.graduationSyncError = e instanceof Error ? e.message : String(e);
         }
       }
-      if (chainPhase === "graduated" && gammIsDefault && autoBootstrap) {
-        if (shouldAttemptBootstrapNow()) {
-          const keeper = loadBootstrapKeeperKeypair();
-          if (keeper) {
-            try {
-              out.bootstrap = await runOmnipairBootstrapKeeperCycle({ maxMints: 1 });
-            } catch (e) {
-              out.bootstrapError = e instanceof Error ? e.message : String(e);
-            }
-          } else {
-            out.bootstrapSkipped = "keeper_not_configured";
-          }
-        } else {
-          out.bootstrapSkipped = "cooldown";
-        }
-      }
+      Object.assign(out, await openMarketIfNeeded());
       return Response.json({
         ...out,
       });
@@ -162,22 +158,7 @@ export async function POST(
       }
     }
 
-    if (chainPhase === "graduated" && gammIsDefault && autoBootstrap) {
-      if (shouldAttemptBootstrapNow()) {
-        const keeper = loadBootstrapKeeperKeypair();
-        if (keeper) {
-          try {
-            out.bootstrap = await runOmnipairBootstrapKeeperCycle({ maxMints: 1 });
-          } catch (e) {
-            out.bootstrapError = e instanceof Error ? e.message : String(e);
-          }
-        } else {
-          out.bootstrapSkipped = "keeper_not_configured";
-        }
-      } else {
-        out.bootstrapSkipped = "cooldown";
-      }
-    }
+    Object.assign(out, await openMarketIfNeeded());
 
     return Response.json(out);
   } catch (e) {

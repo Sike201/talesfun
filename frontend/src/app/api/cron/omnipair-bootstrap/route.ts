@@ -4,18 +4,22 @@ import {
   runOmnipairBootstrapKeeperCycle,
 } from "@/lib/omnipairBootstrapKeeper";
 
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+/** One Dusk open is several transactions. Finish it inside this invocation when possible. */
+export const maxDuration = 300;
+
 /**
  * POST/GET /api/cron/omnipair-bootstrap?max=5
  *
  * Secured with `Authorization: Bearer <CRON_SECRET>` or `x-cron-secret` matching
  * `CRON_SECRET` or `OMNIPAIR_BOOTSTRAP_KEEPER_SECRET`.
  *
- * **Automation model:** submits `bootstrap_omnipair_pool` using a **server keypair**
- * (`OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON`), not the user wallet. That keypair must be funded
- * (fees + ~0.2 SOL Omnipair creation) and should match the **ALT authority** for the bootstrap
- * lookup table if your deployment uses `NEXT_PUBLIC_OMNIPAIR_BOOTSTRAP_ALT`.
+ * Vercel Cron hits this every minute. The graduating page also opens that mint
+ * immediately through `/api/tokens/[mint]/sync-phase`.
  *
- * Manual “Bootstrap Omnipair Pool” in the UI remains available as fallback.
+ * The server keypair (`OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON`) pays the Omnipair
+ * creation cost. It must be the platform authority and stay funded.
  */
 export async function POST(request: NextRequest) {
   return handle(request);
