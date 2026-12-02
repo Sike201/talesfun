@@ -259,6 +259,21 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
   const [pendingClosePositionId, setPendingClosePositionId] = useState<
     string | null
   >(null);
+  const tradingInitialMode =
+    leverageParam === "long" || leverageParam === "short" ? ("leverage" as const) : undefined;
+  const tradingLeverageDir =
+    leverageParam === "long" || leverageParam === "short" ? leverageParam : undefined;
+  const { connection } = useConnection();
+  const walletAdapter = useWallet();
+  const connectedWallet = walletAdapter.publicKey;
+  const { solUsd } = useSolUsd();
+  /** Latest SOL/USD for post-trade token merge without re-subscribing trade-history on every tick. */
+  const solUsdRef = useRef(solUsd);
+  solUsdRef.current = solUsd;
+  /** For debug logs only — do not put `connectedWallet` in trade-history effect deps (wallet switches must not reset listener). */
+  const walletLogRef = useRef<string | null>(null);
+  walletLogRef.current = connectedWallet?.toBase58() ?? null;
+  const [token, setToken] = useState<Token | null>(null);
 
   useEffect(() => {
     const onRequestClose = (ev: Event) => {
@@ -276,21 +291,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         onRequestClose
       );
   }, [token?.mint]);
-  const tradingInitialMode =
-    leverageParam === "long" || leverageParam === "short" ? ("leverage" as const) : undefined;
-  const tradingLeverageDir =
-    leverageParam === "long" || leverageParam === "short" ? leverageParam : undefined;
-  const { connection } = useConnection();
-  const walletAdapter = useWallet();
-  const connectedWallet = walletAdapter.publicKey;
-  const { solUsd } = useSolUsd();
-  /** Latest SOL/USD for post-trade token merge without re-subscribing trade-history on every tick. */
-  const solUsdRef = useRef(solUsd);
-  solUsdRef.current = solUsd;
-  /** For debug logs only — do not put `connectedWallet` in trade-history effect deps (wallet switches must not reset listener). */
-  const walletLogRef = useRef<string | null>(null);
-  walletLogRef.current = connectedWallet?.toBase58() ?? null;
-  const [token, setToken] = useState<Token | null>(null);
   /** Live SPL mint supply (UI) — drives graduated circulating mcap. */
   const [circulatingSupplyUi, setCirculatingSupplyUi] = useState<number | null>(
     null

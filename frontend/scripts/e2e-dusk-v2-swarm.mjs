@@ -229,12 +229,7 @@ async function createMintAndMarket(connection, payer) {
     baseMint: mint,
     quoteMint: NATIVE_MINT,
   });
-  const [market] = deriveMarketAddress(
-    mint,
-    NATIVE_MINT,
-    paramsHash,
-    programId
-  );
+  const [market] = deriveMarketAddress(mint, NATIVE_MINT, paramsHash);
 
   const futarchy = await dusk.get.futarchyAuthority();
   const teamTreasury = new PublicKey(futarchy.recipients.teamTreasury.toString());
@@ -418,31 +413,24 @@ async function createMintAndMarket(connection, payer) {
     false,
     TOKEN_2022_PROGRAM_ID
   );
-  const [baseReserveVault] = deriveMarketReserveVaultAddress(
-    market,
-    mint,
-    programId
-  );
+  const [baseReserveVault] = deriveMarketReserveVaultAddress(market, mint);
   const [quoteReserveVault] = deriveMarketReserveVaultAddress(
     market,
-    NATIVE_MINT,
-    programId
+    NATIVE_MINT
   );
   const [baseYield] = deriveYieldAccountAddress(
     market,
     payer.publicKey,
     srlpMint,
     mint,
-    "srlp",
-    programId
+    "srlp"
   );
   const [quoteYield] = deriveYieldAccountAddress(
     market,
     payer.publicKey,
     srlpMint,
     NATIVE_MINT,
-    "srlp",
-    programId
+    "srlp"
   );
   // Ensure ATAs
   await sendIxs(connection, wallet, [

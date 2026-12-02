@@ -614,7 +614,7 @@ export async function graduateToDuskMarket(params: {
     baseMint: mint,
     quoteMint: NATIVE_MINT,
   });
-  const [market] = deriveMarketAddress(mint, NATIVE_MINT, paramsHash, programId);
+  const [market] = deriveMarketAddress(mint, NATIVE_MINT, paramsHash);
 
   const existing = await connection.getAccountInfo(market, "confirmed");
   let lastSig = "";
@@ -729,16 +729,15 @@ export async function graduateToDuskMarket(params: {
       connection.getTokenAccountBalance(ownerBase, "confirmed"),
       connection.getTokenAccountBalance(ownerQuote, "confirmed"),
     ]);
-    const [baseReserveVault] = deriveMarketReserveVaultAddress(market, mint, programId);
-    const [quoteReserveVault] = deriveMarketReserveVaultAddress(market, NATIVE_MINT, programId);
-    const [baseYield] = deriveYieldAccountAddress(market, owner, srlpMint, mint, "srlp", programId);
+    const [baseReserveVault] = deriveMarketReserveVaultAddress(market, mint);
+    const [quoteReserveVault] = deriveMarketReserveVaultAddress(market, NATIVE_MINT);
+    const [baseYield] = deriveYieldAccountAddress(market, owner, srlpMint, mint, "srlp");
     const [quoteYield] = deriveYieldAccountAddress(
       market,
       owner,
       srlpMint,
       NATIVE_MINT,
-      "srlp",
-      programId
+      "srlp"
     );
     const seedTx = await dusk.write.transaction(
       "openLiquidityGates",
@@ -882,9 +881,7 @@ export async function sendDuskOpenLeverageTx(params: {
   const [leveragePosition] = deriveLeveragePositionAddress(
     snapshot.pair,
     owner,
-    positionId,
-    undefined,
-    new PublicKey(DUSK_PROGRAM_ID_STR)
+    positionId
   );
 
   const borrowRaw =
@@ -1051,9 +1048,7 @@ export async function sendDuskCloseLeverageTx(params: {
   const [leveragePosition] = deriveLeveragePositionAddress(
     snapshot.pair,
     owner,
-    positionId,
-    undefined,
-    new PublicKey(DUSK_PROGRAM_ID_STR)
+    positionId
   );
 
   // Floor residual at 1 atom — program enforces health; slip is advisory.
@@ -1127,8 +1122,7 @@ export async function sendDuskBorrowTx(params: {
   const [borrowPosition] = deriveBorrowPositionAddress(
     snapshot.pair,
     owner,
-    positionId,
-    new PublicKey(DUSK_PROGRAM_ID_STR)
+    positionId
   );
 
   const setup: TransactionInstruction[] = [];
@@ -1218,8 +1212,7 @@ export async function sendDuskCloseBorrowTx(params: {
   const [borrowPosition] = deriveBorrowPositionAddress(
     snapshot.pair,
     owner,
-    positionId,
-    new PublicKey(DUSK_PROGRAM_ID_STR)
+    positionId
   );
 
   const ownerDebtAta = getAssociatedTokenAddressSync(
