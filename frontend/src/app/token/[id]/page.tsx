@@ -19,7 +19,6 @@ import {
   hasRealOmnipairPoolOnChain,
   OMNIPAIR_PROGRAM_ID_STR,
 } from "@/lib/program";
-import { stripGraduatedCurvePricing } from "@/lib/directoryTokens";
 import { sendBootstrapOmnipairPoolTx } from "@/lib/omnipairBootstrap";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import {
@@ -297,14 +296,8 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         onRequestClose
       );
   }, [token?.mint]);
-  /** Live SPL mint supply (UI) — drives graduated circulating mcap. */
-  const [circulatingSupplyUi, setCirculatingSupplyUi] = useState<number | null>(
-    null
-  );
-
   useEffect(() => {
     if (!token?.mint || token.phase !== "graduated") {
-      setCirculatingSupplyUi(null);
       return;
     }
     let cancelled = false;
@@ -320,19 +313,11 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             ? supply.value.uiAmount
             : Number(supply.value.amount) / 10 ** supply.value.decimals;
         if (ui > 0) {
-          setCirculatingSupplyUi(ui);
           setToken(prev =>
             prev && prev.mint === token.mint
               ? {
                   ...prev,
                   totalSupply: ui,
-                  marketCap: launchpadMarketCapUsd({
-                    spotSol: prev.currentPrice,
-                    solUsd: solUsdRef.current ?? 140,
-                    phase: "graduated",
-                    circulatingSupplyUi: ui,
-                    totalSupply: ui,
-                  }),
                 }
               : prev
           );
@@ -451,15 +436,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
           );
         }
 
-        // Paint from chain immediately — don't block UI on Supabase / volume.
-        // Keep any local journal rows; do NOT wipe to [] or Activity flashes empty
-        // for ~10s while volume-24h bonding backfill runs.
-        // Graduated + linked pool: strip bonding virtuals so mcap/chart don't
-        // flash inflated FDV before Omnipair/Dusk spot lands.
-        let early = tokenStateToToken(stateRes, canonicalMint);
-        if (hasRealOmnipairPoolOnChain(early)) {
-          early = stripGraduatedCurvePricing(early);
-        }
+        const early = tokenStateToToken(stateRes, canonicalMint);
         if (!cancelled) {
           setToken(early);
           setTradesLoading(true);
@@ -592,9 +569,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         }
 
         let next = tokenStateToToken(stateRes, canonicalMint, { solUsd: su });
-        if (hasRealOmnipairPoolOnChain(next)) {
-          next = stripGraduatedCurvePricing(next);
-        }
         const sbRow =
           sbRes &&
           typeof sbRes === "object" &&
@@ -784,9 +758,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             if (cancelled) return;
             const su = solUsdRef.current;
             let next = tokenStateToToken(stateRes, canonicalMint, { solUsd: su });
-            if (hasRealOmnipairPoolOnChain(next)) {
-              next = stripGraduatedCurvePricing(next);
-            }
             const sbRow =
               sbRes &&
               typeof sbRes === "object" &&
@@ -877,27 +848,21 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     omnipairPoolLive &&
     omnipairSnapshot != null &&
     omnipairSnapshot.spotPriceSol > 0;
-  // Never flash bonding-curve virtuals on a graduated+linked market.
+  // Last known spot until the live pool price arrives, then that price.
   const displayPriceSol = omnipairSpotLive
     ? omnipairSnapshot!.spotPriceSol
-    : graduated && omnipairPoolLive
-      ? 0
-      : token.currentPrice;
+    : token.currentPrice > 0
+      ? token.currentPrice
+      : 0;
   const priceUSD = solUsd != null ? displayPriceSol * solUsd : null;
-  // Bonding: 1B FDV. Graduated: circulating (post-burn) for ~4–8× mcap/liq.
-  const displaySupplyUi = launchpadMcapSupplyUi(
-    token.phase,
-    circulatingSupplyUi ??
-      (token.phase === "graduated" ? token.totalSupply : null)
-  );
+  // Market cap is FDV: spot × 1B launch supply.
+  const displaySupplyUi = launchpadMcapSupplyUi(token.phase);
   const displayMarketCapUsd =
     solUsd != null && displayPriceSol > 0
       ? launchpadMarketCapUsd({
           spotSol: displayPriceSol,
           solUsd,
           phase: token.phase,
-          circulatingSupplyUi: displaySupplyUi,
-          totalSupply: displaySupplyUi,
         })
       : 0;
   const poolReserveSolUi =
@@ -1102,7 +1067,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             />
 
             <TokenGraduatedFeed
-              token={{ ...token, totalSupply: displaySupplyUi }}
+              token={token}
               trades={trades}
               solUsd={solUsd}
               holderCount={holderCount}
@@ -1358,9 +1323,6 @@ function BondingPhasePage({
           spotSol: token.currentPrice,
           solUsd,
           phase: token.phase,
-          circulatingSupplyUi:
-            token.phase === "graduated" ? token.totalSupply : null,
-          totalSupply: token.totalSupply,
         })
       : token.marketCap;
   const priceUSD =
@@ -1486,11 +1448,7 @@ function BondingPhasePage({
               ticker={token.ticker}
               solUsd={solUsd}
               livePriceSol={token.currentPrice > 0 ? token.currentPrice : null}
-              totalSupply={
-                Number.isFinite(token.totalSupply) && token.totalSupply > 0
-                  ? token.totalSupply
-                  : null
-              }
+              totalSupply={launchpadMcapSupplyUi(token.phase)}
               liveMarketCapUsd={
                 Number.isFinite(displayMcapUsd) && displayMcapUsd > 0
                   ? displayMcapUsd

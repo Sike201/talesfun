@@ -10,14 +10,13 @@ import {
   type SupabaseTokenRow,
 } from "./metadata";
 
-/** Prefer post-burn circulating over chain launch 1B for graduated mcap. */
-function circulatingSupplyUi(a: Token, b?: Token): number {
+/** Headline supply is the 1B launch supply (FDV), not post-burn float. */
+function headlineSupplyUi(a: Token, b?: Token): number {
   const candidates = [a.totalSupply, b?.totalSupply].filter(
     (n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0
   );
-  const postBurn = candidates.find(n => n < FIXED_SUPPLY * 0.99);
-  if (postBurn != null) return postBurn;
-  return candidates[0] ?? FIXED_SUPPLY;
+  if (candidates.some(n => n >= FIXED_SUPPLY * 0.99)) return FIXED_SUPPLY;
+  return candidates.length ? Math.max(...candidates) : FIXED_SUPPLY;
 }
 
 function phaseRank(phase: Token["phase"]): number {
@@ -102,9 +101,12 @@ export function unionDirectoryTokens(params: {
           twitter: withMeta.twitter || existing.twitter,
           telegram: withMeta.telegram || existing.telegram,
           website: withMeta.website || existing.website,
-          // Chain token_state.totalSupply stays at launch 1B; keep circulating
-          // from Supabase post-burn so landing mcap matches the token page.
-          totalSupply: circulatingSupplyUi(existing, withMeta),
+          // Keep the 1B launch supply so landing market cap stays FDV.
+          currentPrice:
+            existing.currentPrice > 0
+              ? existing.currentPrice
+              : withMeta.currentPrice,
+          totalSupply: headlineSupplyUi(existing, withMeta),
         }
       : withMeta;
     map.set(t.mint, applyTokenMarketCapUsd(merged, solUsd));
@@ -123,14 +125,11 @@ const SPOT_CONCURRENCY = 5;
 const DIRECTORY_SPOT_TTL_MS = 30_000;
 
 /**
- * Only strip bonding-curve pricing for graduated tokens that actually have a
- * live Omnipair pool we can price from — older tokens without a pool keep
- * their stored Supabase mcap instead of showing "$—".
+ * Kept so older imports compile. Graduated cards keep their last price;
+ * a live Omnipair spot replaces it when one arrives. Never blank the card.
  */
 export function stripGraduatedCurvePricing(token: Token): Token {
-  if (token.phase !== "graduated") return token;
-  if (!hasRealOmnipairPoolOnChain(token)) return token;
-  return { ...token, currentPrice: 0, marketCap: 0 };
+  return token;
 }
 
 export function applySpotMapToTokens(
@@ -144,11 +143,7 @@ export function applySpotMapToTokens(
       : (mint: string) => spotByMint[mint];
   return tokens.map(t => {
     const spot = get(t.mint);
-    if (spot == null || !(spot > 0)) {
-      return t.phase === "graduated" && hasRealOmnipairPoolOnChain(t)
-        ? stripGraduatedCurvePricing(t)
-        : t;
-    }
+    if (spot == null || !(spot > 0)) return t;
     return applyTokenMarketCapUsd({ ...t, currentPrice: spot }, solUsd);
   });
 }

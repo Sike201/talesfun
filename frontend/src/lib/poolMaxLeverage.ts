@@ -320,6 +320,34 @@ export function estimateLiquidationPriceUsd(params: {
   return entry * Math.max(1, up);
 }
 
+/**
+ * Tokens to repay on a short so it is no longer liquidatable.
+ * Health fails when debt ≥ collateral value × (1 − MM); equality counts,
+ * so the target sits a hair inside that line.
+ * Collateral is SOL; the returned amount is project tokens.
+ */
+export function shortTokensToExitLiquidation(params: {
+  collateralSol: number;
+  debtTokens: number;
+  markSpotSol: number;
+  maintenanceMargin: number;
+}): number | null {
+  const coll = params.collateralSol;
+  const debt = params.debtTokens;
+  const spot = params.markSpotSol;
+  const mm = params.maintenanceMargin;
+  if (!(coll > 0) || !(debt > 0) || !(spot > 0)) return null;
+  if (!Number.isFinite(mm) || mm < 0 || mm >= 1) return null;
+  const valueTokens = coll / spot;
+  if (!Number.isFinite(valueTokens) || !(valueTokens > 0)) return null;
+  const cushion = Math.min(0.02, Math.max(0.005, (1 - mm) * 0.02));
+  const maxDebt = valueTokens * (1 - mm - cushion);
+  if (!(debt > maxDebt)) return null;
+  const need = debt - maxDebt;
+  if (!Number.isFinite(need) || !(need > 0)) return null;
+  return need;
+}
+
 export type PoolMarginCapsInput = {
   direction: "long" | "short";
   leverage: number;

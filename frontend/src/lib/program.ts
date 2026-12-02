@@ -176,7 +176,7 @@ export function tokenStateToToken(
     tokensSold: tokensSoldUi,
     totalSupply: totalSupplyUi,
     currentPrice,
-    // Bonding FDV uses 1B; graduated pages enrich with live circulating supply.
+    // Headline market cap is FDV (spot × 1B), including after graduation.
     marketCap: launchpadMarketCapUsd({
       spotSol: currentPrice,
       solUsd: usdMult,
@@ -261,8 +261,7 @@ export async function fetchMintRecordsNeedingOmnipairBootstrap(
 }
 
 /**
- * Recompute USD market cap.
- * Bonding: spot × 1B. Graduated: spot × circulating `token.totalSupply` when set.
+ * Recompute USD market cap as FDV: spot × 1B launch supply × SOL/USD.
  */
 export function applyTokenMarketCapUsd(
   token: Token,
@@ -278,9 +277,6 @@ export function applyTokenMarketCapUsd(
       spotSol: token.currentPrice,
       solUsd: usdMult,
       phase: token.phase,
-      totalSupply: token.totalSupply,
-      circulatingSupplyUi:
-        token.phase === "graduated" ? token.totalSupply : null,
     }),
   };
 }

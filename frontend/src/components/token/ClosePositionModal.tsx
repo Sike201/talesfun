@@ -29,6 +29,10 @@ type Props = {
   slippagePercent: number;
   onSlippageChange: (pct: number) => void;
   submitting: boolean;
+  /** Tokens to repay so a liquidatable short is back above maintenance. */
+  tokensToClearLiq?: number | null;
+  /** Fills the trade deposit with `tokensToClearLiq`, then the modal closes. */
+  onAddMargin?: () => void;
 };
 
 const SLIPPAGE_PRESETS = [2, 5, 8, 15];
@@ -47,6 +51,8 @@ export default function ClosePositionModal({
   slippagePercent,
   onSlippageChange,
   submitting,
+  tokensToClearLiq = null,
+  onAddMargin,
 }: Props) {
   const [err, setErr] = useState<string | null>(null);
 
@@ -157,7 +163,19 @@ export default function ClosePositionModal({
           {keeperCloses ? (
             <p className="text-[14px] leading-relaxed text-white/70">
               This short is past liquidation. A keeper closes it. You
-              don&apos;t pay tokens. Add margin if you want to keep it open.
+              don&apos;t pay tokens.
+              {tokensToClearLiq != null && tokensToClearLiq > 0 ? (
+                <>
+                  {" "}
+                  Add{" "}
+                  <span className="font-mono font-semibold tabular-nums text-white">
+                    {formatNumber(tokensToClearLiq)} {ticker}
+                  </span>{" "}
+                  to get it above liquidation.
+                </>
+              ) : (
+                " Add margin if you want to keep it open."
+              )}
             </p>
           ) : (
             <>
@@ -317,6 +335,7 @@ export default function ClosePositionModal({
           disabled={submitting}
           onClick={() => {
             if (keeperCloses) {
+              onAddMargin?.();
               onClose();
               return;
             }

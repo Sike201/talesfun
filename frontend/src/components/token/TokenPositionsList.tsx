@@ -47,6 +47,7 @@ import {
 import {
   estimateLiquidationPriceUsd,
   leverageReferenceDepthSol,
+  shortTokensToExitLiquidation,
   sizeBasedMaintenanceMargin,
 } from "@/lib/poolMaxLeverage";
 import { FieldHint, LabelWithHint } from "@/components/ui/FieldHint";
@@ -1145,6 +1146,64 @@ export default function TokenPositionsList({
     return cached?.quotedFrom === "pda" ? cached : null;
   };
 
+  const quoteForShort = (p: OpenLeveragePosition): DuskCloseQuote | null => {
+    return (
+      pdaCloseQuote(p.id) ??
+      duskQuotes[p.id] ??
+      (omnipairPoolSnapshot
+        ? quoteDuskCloseFromPosition({
+            direction: "short",
+            leverage: p.leverage,
+            marginUi: p.marginUi,
+            entrySpotSol: p.entrySpotSol,
+            collateralRaw: p.collateralRaw,
+            debtRaw: p.debtRaw,
+            snapshot: omnipairPoolSnapshot,
+            slippagePercent: 8,
+            solUsd: usd,
+            totalSupply: supply,
+            markSpotSol: spotSol,
+          })
+        : null)
+    );
+  };
+
+  const tokensToClearShort = (
+    p: OpenLeveragePosition,
+    quote: DuskCloseQuote | null
+  ): number | null => {
+    if ((p.kind ?? "trade") !== "trade" || p.direction !== "short" || !quote) {
+      return null;
+    }
+    if (quote.collateralSymbol !== "SOL" || !(quote.debtUi > 0)) return null;
+    const depth = leverageReferenceDepthSol({
+      reserveSol: omnipairPoolSnapshot
+        ? Number(omnipairPoolSnapshot.reserveSolRaw) / 1e9
+        : 1,
+      cashReserveSol: omnipairPoolSnapshot
+        ? Number(
+            omnipairPoolSnapshot.cashReserveSolRaw ??
+              omnipairPoolSnapshot.reserveSolRaw
+          ) / 1e9
+        : undefined,
+    });
+    const marginSol = p.marginUi * Math.max(p.entrySpotSol, 0);
+    const mm = sizeBasedMaintenanceMargin({
+      positionNotionalSol: Math.max(
+        marginSol * Math.max(p.leverage, 1),
+        quote.collateralUi
+      ),
+      referenceDepthSol: depth,
+    });
+    const mark = quote.markSpotSol > 0 ? quote.markSpotSol : spotSol;
+    return shortTokensToExitLiquidation({
+      collateralSol: quote.collateralUi,
+      debtTokens: quote.debtUi,
+      markSpotSol: mark,
+      maintenanceMargin: mm,
+    });
+  };
+
   if (!connectedWallet) {
     return (
       <p className="px-1 py-14 text-center text-sm text-white/40">
@@ -1177,6 +1236,8 @@ export default function TokenPositionsList({
             markSpotSol: spotSol,
           })
         : null);
+    const clearTokens =
+      p.direction === "short" ? tokensToClearShort(p, duskQuote) : null;
     const execMark = duskQuote
       ? {
           entryUsd:
@@ -1283,6 +1344,12 @@ export default function TokenPositionsList({
                   (duskQuote?.receiveUi ?? 0) < -1e-9 ? (
                     <span className="font-medium text-red-400">
                       · Liquidatable
+                      {clearTokens != null ? (
+                        <span className="font-mono font-semibold tabular-nums text-white/70">
+                          {" "}
+                          · add {formatNumber(clearTokens)} {ticker}
+                        </span>
+                      ) : null}
                     </span>
                   ) : risk ? (
                     <span className="text-white/35">
@@ -1981,6 +2048,23 @@ export default function TokenPositionsList({
           slippagePercent={closeSlippage}
           onSlippageChange={setCloseSlippage}
           submitting={busyId === closeTarget.id}
+          tokensToClearLiq={
+            closeTarget.direction === "short"
+              ? tokensToClearShort(closeTarget, quoteForShort(closeTarget))
+              : null
+          }
+          onAddMargin={() => {
+            const n = tokensToClearShort(
+              closeTarget,
+              quoteForShort(closeTarget)
+            );
+            if (!(n != null && n > 0)) return;
+            window.dispatchEvent(
+              new CustomEvent("tales:prefill-margin", {
+                detail: { amount: n },
+              })
+            );
+          }}
         />
       ) : null}
     </div>

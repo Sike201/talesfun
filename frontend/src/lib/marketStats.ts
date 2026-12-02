@@ -1,13 +1,9 @@
 /**
  * Tales launchpad market stats.
  *
- * Bonding (pre-grad): pump-style FDV = spot × 1B launch supply × SOL/USD.
- *
- * Graduated (post-bootstrap burn): circulating mcap = spot × live SPL mint
- * supply × SOL/USD. Tales burns unsold vault inventory at bootstrap so the
- * mint shrinks; counting burned tokens in headline mcap inflated FDV and made
- * mcap/liq look like ~15× on thin books. Circulating supply brings the ratio
- * back into the ~4–8× band (pump-comparable for this burn model).
+ * Headline market cap is FDV: spot × 1B launch supply × SOL/USD, on the
+ * curve and after graduation. Burned vault inventory is not taken out of
+ * the number — the label stays "market cap".
  *
  * Liquidity (AMM TVL proxy) = 2 × SOL reserve × SOL/USD
  *   (at mid, both sides are equal → 2× quote matches total reserve value)
@@ -25,70 +21,37 @@ export function marketCapUsdFromSpot(params: {
   return spotSol * totalSupply * solUsd;
 }
 
-function isPositive(n: number | null | undefined): n is number {
-  return n != null && Number.isFinite(n) && n > 0;
-}
-
 /**
- * Supply used for headline mcap / chart mcap.
- * - Bonding / ready: 1B launch supply.
- * - Graduated: circulating (post-burn) when known; else 1B until supply is fetched.
+ * Supply used for headline mcap / chart mcap. Always the 1B launch supply
+ * so the displayed market cap is FDV. Extra arguments are ignored so older
+ * callers that passed circulating supply still get FDV.
  */
 export function launchpadMcapSupplyUi(
-  phaseOrSupply?:
+  _phaseOrSupply?:
     | "bonding"
     | "ready_to_graduate"
     | "graduated"
     | string
     | number
     | null,
-  circulatingSupplyUi?: number | null
+  _circulatingSupplyUi?: number | null
 ): number {
-  // Legacy: launchpadMcapSupplyUi(token.totalSupply) ignored the number and
-  // returned 1B — keep that behavior when only a number is passed.
-  if (typeof phaseOrSupply === "number") {
-    if (
-      isPositive(circulatingSupplyUi) &&
-      circulatingSupplyUi < FIXED_SUPPLY * 0.99
-    ) {
-      return circulatingSupplyUi;
-    }
-    return FIXED_SUPPLY;
-  }
-
-  const phase = phaseOrSupply ?? null;
-  if (
-    phase === "graduated" &&
-    isPositive(circulatingSupplyUi)
-  ) {
-    return circulatingSupplyUi;
-  }
-  if (
-    isPositive(circulatingSupplyUi) &&
-    circulatingSupplyUi < FIXED_SUPPLY * 0.99
-  ) {
-    // Circulating clearly post-burn even if phase string is missing.
-    return circulatingSupplyUi;
-  }
   return FIXED_SUPPLY;
 }
 
-/** Headline mcap. Graduated callers should pass circulating `totalSupply`. */
+/** Headline market cap = FDV (spot × 1B × SOL/USD). */
 export function launchpadMarketCapUsd(params: {
   spotSol: number;
   solUsd: number;
-  /** Supply in UI units. Graduated: circulating. Bonding: omit or 1B. */
+  /** Ignored. Headline supply is the 1B launch supply. */
   totalSupply?: number | null;
   phase?: "bonding" | "ready_to_graduate" | "graduated" | string | null;
+  /** Ignored. Headline supply is the 1B launch supply. */
   circulatingSupplyUi?: number | null;
 }): number {
-  const supply = launchpadMcapSupplyUi(
-    params.phase ?? null,
-    params.circulatingSupplyUi ?? params.totalSupply ?? null
-  );
   return marketCapUsdFromSpot({
     spotSol: params.spotSol,
-    totalSupply: supply,
+    totalSupply: FIXED_SUPPLY,
     solUsd: params.solUsd,
   });
 }

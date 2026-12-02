@@ -50,6 +50,7 @@ import {
   poolMaxMarginUi,
   poolSafeCf,
   sizeBasedMaintenanceMargin,
+  shortTokensToExitLiquidation,
 } from "@/lib/poolMaxLeverage";
 import {
   estimateLongOpenFlows,
@@ -1452,6 +1453,56 @@ function LeveragePanel({
   const isOneX = marginCap.borrowFraction < 1e-8;
   const marginUnit = direction === "long" ? "SOL" : token.ticker;
   const hasOpen = openPos != null;
+  const shortTokensToClear = (() => {
+    if (!hasOpen || openPos.direction !== "short" || !(spot > 0)) return null;
+    const wallet = walletAdapter.publicKey?.toBase58();
+    if (!wallet) return null;
+    const stored = listOpenPositions(token.mint).find(
+      p =>
+        p.wallet === wallet &&
+        (p.kind ?? "trade") === "trade" &&
+        p.direction === "short"
+    );
+    const dec = Math.max(0, omnipairPoolSnapshot?.projectTokenDecimals || 9);
+    let collSol = 0;
+    let debtTok = 0;
+    if (stored?.collateralRaw && stored?.debtRaw) {
+      try {
+        const c = BigInt(stored.collateralRaw);
+        const d = BigInt(stored.debtRaw);
+        if (c > BigInt(0) && d > BigInt(0)) {
+          collSol = Number(c) / 1e9;
+          debtTok = Number(d) / 10 ** dec;
+        }
+      } catch {
+        collSol = 0;
+        debtTok = 0;
+      }
+    }
+    if (!(collSol > 0) || !(debtTok > 0)) {
+      const m = openPos.marginUi;
+      const lev = Math.max(openPos.leverage, 1);
+      const entry = openPos.entrySpotSol;
+      if (m > 0 && lev > 1 && entry > 0) {
+        debtTok = m * (lev - 1);
+        collSol = m * lev * entry * 0.997;
+      }
+    }
+    const marginSol = openPos.marginUi * Math.max(openPos.entrySpotSol, 0);
+    const mm = sizeBasedMaintenanceMargin({
+      positionNotionalSol: Math.max(
+        marginSol * Math.max(openPos.leverage, 1),
+        collSol
+      ),
+      referenceDepthSol,
+    });
+    return shortTokensToExitLiquidation({
+      collateralSol: collSol,
+      debtTokens: debtTok,
+      markSpotSol: spot,
+      maintenanceMargin: mm,
+    });
+  })();
 
   const displayTicker = token.ticker;
 
@@ -1599,6 +1650,19 @@ function LeveragePanel({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token.mint, walletAdapter.publicKey]);
+
+  useEffect(() => {
+    const onPrefill = (ev: Event) => {
+      const amount = (ev as CustomEvent<{ amount?: number }>).detail?.amount;
+      if (!(amount != null && amount > 0) || !Number.isFinite(amount)) return;
+      setDirection("short");
+      setOrderAction("open");
+      maxPinnedRef.current = false;
+      setMargin(formatLevSizeInput(amount));
+    };
+    window.addEventListener("tales:prefill-margin", onPrefill);
+    return () => window.removeEventListener("tales:prefill-margin", onPrefill);
+  }, []);
 
   const anchorWallet = (): AnchorWallet | null => {
     if (!walletAdapter.publicKey || !walletAdapter.signTransaction) return null;
@@ -2285,6 +2349,24 @@ function LeveragePanel({
                 {marginRequired > 0 ? `≈ ${formatUSD(marginValueUsd)}` : "—"}
               </span>
             </div>
+            {direction === "short" &&
+            shortTokensToClear != null &&
+            shortTokensToClear > 0 ? (
+              <p className="mt-1.5 text-[11px] leading-snug text-white/55">
+                Add{" "}
+                <button
+                  type="button"
+                  className="font-mono font-semibold tabular-nums text-white underline-offset-2 hover:underline"
+                  onClick={() => {
+                    maxPinnedRef.current = false;
+                    setMargin(formatLevSizeInput(shortTokensToClear));
+                  }}
+                >
+                  {formatNumberCompact(shortTokensToClear)} {displayTicker}
+                </button>{" "}
+                to get this short above liquidation.
+              </p>
+            ) : null}
           </div>
 
           <LeverageRangeControl

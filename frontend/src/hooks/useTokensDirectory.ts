@@ -13,7 +13,6 @@ import {
 import {
   applySpotMapToTokens,
   fetchDirectoryOmnipairSpots,
-  stripGraduatedCurvePricing,
   unionDirectoryTokens,
 } from "@/lib/directoryTokens";
 import { setExploreListCache, takeExploreListCacheIfFresh } from "@/lib/exploreListCache";
@@ -70,8 +69,8 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
       phaseRaw === "graduated" || phaseRaw === "ready_to_graduate"
         ? phaseRaw
         : "bonding";
-    // Graduated: prefer post-burn circulating supply for headline mcap (~4–8× liq).
-    // Bonding: 1B launch supply (pump-style FDV).
+    // Headline market cap is FDV (spot × 1B). Post-burn float is only used to
+    // recover a spot from a legacy circulating market_cap when price is missing.
     const postGradRaw = Number(r.post_graduation_supply_raw ?? 0);
     const totalSupplyRaw = Number(r.total_supply ?? 0);
     const rawToUi = (raw: number) => {
@@ -91,10 +90,7 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
       phase === "graduated"
         ? rawToUi(postGradRaw) ?? rawToUi(totalSupplyRaw)
         : null;
-    const totalSupply =
-      circulatingUi != null && circulatingUi > 0
-        ? circulatingUi
-        : rawToUi(totalSupplyRaw) ?? FIXED_SUPPLY;
+    const totalSupply = FIXED_SUPPLY;
     let currentPrice =
       typeof r.current_price === "number" &&
       Number.isFinite(r.current_price) &&
@@ -115,7 +111,9 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
       su > 0 &&
       totalSupply > 0
     ) {
-      currentPrice = storedMcap / (totalSupply * su);
+      const basis =
+        circulatingUi != null && circulatingUi > 0 ? circulatingUi : totalSupply;
+      currentPrice = storedMcap / (basis * su);
     }
 
     const stub: Token = {
@@ -172,7 +170,13 @@ export function useTokensDirectory() {
   useEffect(() => {
     const cached = takeExploreListCacheIfFresh();
     if (cached) {
-      const cleaned = cached.tokens.filter(t => !isDemoMarketMint(t.mint));
+      const cleaned = cached.tokens
+        .filter(t => !isDemoMarketMint(t.mint))
+        .map(t =>
+          t.currentPrice > 0
+            ? applyTokenMarketCapUsd(t, cached.solUsd)
+            : t
+        );
       setTokens(cleaned);
       setSolUsd(cached.solUsd);
       setVol24hLamportsByMint(cached.vol24hLamportsByMint);
@@ -209,8 +213,8 @@ export function useTokensDirectory() {
         const chainPromise = fetchChainWithSu(undefined);
 
         // Fast path (~300–500ms): Supabase + ranking only.
-        // Spots API can take seconds — apply in background so the grid paints
-        // immediately with correct order; graduated mcaps show $— then fill in.
+        // Paint FDV from the stored spot immediately. Live Omnipair spots
+        // replace that price in the background when they arrive.
         const [solUsdJson, sbJson, recentJson, devRecentJson] =
           await Promise.all([
             solUsdPromise,
@@ -257,10 +261,7 @@ export function useTokensDirectory() {
         }
         setLastTradeByMint(mergedRecent);
 
-        // Strip graduated bonding virtuals so we never flash inflated FDV.
-        const quickStripped = quick.map(t =>
-          t.phase === "graduated" ? stripGraduatedCurvePricing(t) : t
-        );
+        const quickStripped = quick;
         let volCache: Record<string, string> = {};
         let chainBacked = false;
         let serverSpotByMint: Record<string, number> = {};
@@ -313,9 +314,7 @@ export function useTokensDirectory() {
           previous: null,
           byMintSb: byMint,
           solUsd: su,
-        }).map(t =>
-          t.phase === "graduated" ? stripGraduatedCurvePricing(t) : t
-        );
+        });
         merged = applySpotMapToTokens(unioned, serverSpotByMint, su);
         setTokens(merged);
         setRankingReady(true);
