@@ -40,6 +40,7 @@ import {
   quoteBondingBuy,
   quoteBondingSellSolUi,
 } from "@/lib/bondingCurveQuote";
+import { rawToUiString, uiToRaw } from "@/lib/tokenUnits";
 import { BN } from "@coral-xyz/anchor";
 import { useSolUsd } from "@/hooks/useSolUsd";
 import {
@@ -740,6 +741,17 @@ function SwapPanel({
     spotPriceSol != null && spotPriceSol > 0 ? spotPriceSol : token.currentPrice;
 
   const num = parseFloat(amount) || 0;
+  const sellDecimals = Math.max(0, tokenDecimals || 9);
+  let sellRaw = BigInt(0);
+  if (side === "sell" && amount.trim()) {
+    sellRaw = uiToRaw(amount, sellDecimals);
+    try {
+      const bal = BigInt(tokenBalanceRaw || "0");
+      if (sellRaw > bal) sellRaw = bal;
+    } catch {
+      sellRaw = BigInt(0);
+    }
+  }
 
   const slipNum = Number.isFinite(parseFloat(slippage))
     ? Math.max(0, parseFloat(slippage))
@@ -770,17 +782,14 @@ function SwapPanel({
       if (q) {
         estimatedTokens = Number(q.tokensOutCappedRaw.toString()) / 1e9;
       }
-    } else if (token.chainRealSolReserveLamports != null) {
-      const raw = Math.floor(num * 1e9);
-      if (raw > 0) {
-        const q = quoteBondingSellSolUi(
-          new BN(String(raw)),
-          token.chainVirtualSolLamports!,
-          token.chainVirtualTokenReserveRaw!,
-          token.chainRealSolReserveLamports
-        );
-        if (q) estimatedSol = Number(q.solOutRaw.toString()) / 1e9;
-      }
+    } else if (token.chainRealSolReserveLamports != null && sellRaw > BigInt(0)) {
+      const q = quoteBondingSellSolUi(
+        new BN(sellRaw.toString()),
+        token.chainVirtualSolLamports!,
+        token.chainVirtualTokenReserveRaw!,
+        token.chainRealSolReserveLamports
+      );
+      if (q) estimatedSol = Number(q.solOutRaw.toString()) / 1e9;
     }
   } else if (num > 0 && priceSol > 0) {
     if (side === "buy") estimatedTokens = Math.floor(num / priceSol);
@@ -800,13 +809,8 @@ function SwapPanel({
       setAmount(formatSwapAmountInput(sol, 9));
     } else {
       const raw = BigInt(tokenBalanceRaw || "0");
-      let slice = (raw * BigInt(pct)) / BigInt(100);
-      // Max sell: leave 1 atom so on-chain balance never underflows.
-      if (pct >= 100 && slice >= raw && raw > BigInt(1)) {
-        slice = raw - BigInt(1);
-      }
-      const ui = Number(slice) / 10 ** tokenDecimals;
-      setAmount(formatSwapAmountInput(ui, Math.min(8, tokenDecimals)));
+      const slice = pct >= 100 ? raw : (raw * BigInt(pct)) / BigInt(100);
+      setAmount(rawToUiString(slice, Math.max(0, tokenDecimals || 9)));
     }
   };
 
@@ -840,12 +844,16 @@ function SwapPanel({
             mint: token.mint,
           });
         }
+        if (side === "sell" && sellRaw <= BigInt(0)) {
+          throw new Error("Enter a token amount");
+        }
         const { signature, fill } = await sendOmnipairSwapTx({
           connection,
           wallet: anchorWallet,
           snapshot: omnipairPoolSnapshot,
           side,
           amountUi: num,
+          amountRaw: side === "sell" ? sellRaw.toString() : undefined,
           slippagePercent: Number.isFinite(slip) ? slip : 5,
         });
         toast.success(
@@ -879,16 +887,16 @@ function SwapPanel({
         void refreshBalances();
         console.info("[omnipair:swap] done", { signature, side });
       } else if (program && walletAdapter.publicKey) {
+        if (side === "sell" && sellRaw <= BigInt(0)) {
+          throw new Error("Enter a token amount");
+        }
         const fill = await sendBondingSwapTx({
           program,
           mint: token.mint,
           user: walletAdapter.publicKey,
           side,
           amountUi: num,
-          tokenAmountRaw:
-            side === "sell"
-              ? String(Math.floor(num * 10 ** Math.min(6, tokenDecimals)))
-              : undefined,
+          tokenAmountRaw: side === "sell" ? sellRaw.toString() : undefined,
         });
         toast.success(
           `${side === "buy" ? "Bought" : "Sold"} ${token.ticker}`
@@ -1003,9 +1011,18 @@ function SwapPanel({
           </div>
           <div className="flex items-center gap-2">
             <input
-              type="number"
+              type="text"
+              inputMode="decimal"
               value={amount}
-              onChange={e => setAmount(e.target.value)}
+              onChange={e => {
+                const cleaned = e.target.value.replace(/[^\d.]/g, "");
+                const dot = cleaned.indexOf(".");
+                setAmount(
+                  dot === -1
+                    ? cleaned
+                    : `${cleaned.slice(0, dot)}.${cleaned.slice(dot + 1).replace(/\./g, "")}`
+                );
+              }}
               placeholder="0"
               aria-label="You sell"
               className="min-w-0 flex-1 bg-transparent text-[22px] font-semibold tracking-tight text-white placeholder:text-white/20 focus:outline-none"

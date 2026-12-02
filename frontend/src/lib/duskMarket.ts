@@ -466,12 +466,14 @@ export async function sendDuskSwapTx(params: {
   snapshot: OmnipairPoolSnapshot;
   side: "buy" | "sell";
   amountUi: number;
+  /** Sell: exact token atoms. Used instead of `amountUi` when set. */
+  amountRaw?: string;
   slippagePercent: number;
 }): Promise<{
   signature: string;
   fill: { timestamp: string; sol_amount_raw: string; token_amount_raw: string; price_sol: number };
 }> {
-  const { connection, wallet, snapshot, side, amountUi, slippagePercent } = params;
+  const { connection, wallet, snapshot, side, amountUi, amountRaw, slippagePercent } = params;
   const owner = wallet.publicKey;
   if (!(amountUi > 0)) throw new Error("Enter a valid amount");
   const dusk = duskFor(connection, wallet);
@@ -482,9 +484,10 @@ export async function sendDuskSwapTx(params: {
   let amountIn =
     side === "buy"
       ? BigInt(Math.floor(amountUi * 1e9))
-      : BigInt(Math.floor(amountUi * 10 ** dec));
-  // Max-sell dust: leave 1 atom so ATA rent / rounding never underflows.
-  if (side === "sell" && amountIn > BigInt(1)) {
+      : amountRaw && /^\d+$/.test(amountRaw)
+        ? BigInt(amountRaw)
+        : BigInt(Math.floor(amountUi * 10 ** dec));
+  if (side === "sell" && amountIn > BigInt(0)) {
     const userTokPeek = getAssociatedTokenAddressSync(
       projectMint,
       owner,
@@ -495,9 +498,7 @@ export async function sendDuskSwapTx(params: {
       const bal = BigInt(
         (await connection.getTokenAccountBalance(userTokPeek)).value.amount
       );
-      if (amountIn >= bal && bal > BigInt(1)) {
-        amountIn = bal - BigInt(1);
-      }
+      if (bal > BigInt(0) && amountIn > bal) amountIn = bal;
     } catch {
       /* ignore */
     }

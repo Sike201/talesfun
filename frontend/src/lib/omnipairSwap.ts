@@ -544,6 +544,8 @@ export type SendOmnipairSwapTxParams = {
   side: OmnipairSwapSide;
   /** Buy: SOL UI amount. Sell: project token UI amount. */
   amountUi: number;
+  /** Sell: exact token atoms. Avoids float truncation on 9-decimal balances. */
+  amountRaw?: string;
   slippagePercent: number;
   /**
    * Buy only: WSOL is already credited in this same tx (e.g. Omnipair borrow).
@@ -728,9 +730,10 @@ export async function buildOmnipairSwapIxs(
       minAmountOut: minAmountOut.toString(),
     });
   } else {
-    amountIn = BigInt(
-      Math.floor(amountUi * 10 ** snapshot.projectTokenDecimals)
-    );
+    amountIn =
+      params.amountRaw && /^\d+$/.test(params.amountRaw)
+        ? BigInt(params.amountRaw)
+        : BigInt(Math.floor(amountUi * 10 ** snapshot.projectTokenDecimals));
     if (amountIn <= BigInt(0)) throw new Error("Token amount too small");
 
     const fresh = await fetchOmnipairPoolSnapshot(
