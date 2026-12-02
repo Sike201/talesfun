@@ -1,9 +1,8 @@
 /**
  * HTTP endpoint for Tales Omnipair V1 liquidations.
  *
- * Primary schedule: GitHub Actions curls this route every ~5m
- * (`.github/workflows/tales-keepers.yml`). Vercel Hobby only allows daily crons,
- * so `vercel.json` keeps a daily backup only.
+ * Primary schedule: Vercel Cron hits this route every minute (`vercel.json`).
+ * GitHub Actions still curls it about every 5 minutes as a backup.
  *
  * Manual / backup:
  *   GET /api/keeper/liquidate?pair=<pair>&mint=<mint>&dryRun=1
@@ -20,6 +19,8 @@ import { supabaseAdmin } from "@/lib/supabase-server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+/** Pro allows up to 300s. A full Dusk scan must finish inside the minute slot. */
+export const maxDuration = 60;
 
 function keypairToAnchorWallet(kp: Keypair): AnchorWallet {
   return {

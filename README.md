@@ -16,7 +16,7 @@ The site is [tales.fun](https://www.tales.fun). The Anchor program is still `hig
 
 If Dusk is not executable on the cluster, bootstrap can fall back to an Omnipair V1 `initialize` CPI (`bootstrap_omnipair_pool`). `NEXT_PUBLIC_REQUIRE_DUSK=1` refuses that fallback. Devnet and mainnet use different Dusk program ids, and the launchpad binary must be built with the matching id (see below).
 
-The directory, token page, and dashboard read Supabase (`tokens`, `trades`) and refresh phase and pool address from chain. GitHub Actions hits `/api/keeper/liquidate` and `/api/cron/omnipair-trades` about every five minutes. Vercel’s daily crons are only a backup.
+The directory, token page, and dashboard read Supabase (`tokens`, `trades`) and refresh phase and pool address from chain. Vercel Cron hits `/api/keeper/liquidate` every minute. GitHub Actions still hits that route and `/api/cron/omnipair-trades` about every five minutes.
 
 ---
 

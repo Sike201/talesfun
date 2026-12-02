@@ -2,7 +2,7 @@
   "crons": [
     {
       "path": "/api/keeper/liquidate",
-      "schedule": "0 6 * * *"
+      "schedule": "* * * * *"
     },
     {
       "path": "/api/cron/omnipair-trades",

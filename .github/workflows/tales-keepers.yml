@@ -1,5 +1,5 @@
-# Hobby Vercel only allows daily crons. This workflow hits the live API every ~5m
-# so liquidations + Omnipair trade indexing keep running without Pro/VPS/npm installs.
+# Backup keeper. Vercel Cron liquidates every minute; this still runs every ~5m
+# so a missed Vercel tick and the trade indexer keep moving.
 name: Tales keepers
 
 on:
