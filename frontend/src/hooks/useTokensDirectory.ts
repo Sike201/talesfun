@@ -76,11 +76,12 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
     const totalSupplyRaw = Number(r.total_supply ?? 0);
     const rawToUi = (raw: number) => {
       if (!(Number.isFinite(raw) && raw > 0)) return null;
-      // 9-dec raw for ~1M–1B+ UI sits in [1e15, 1e18+]. Post-burn (~0.28B)
-      // is ~2.8e17 — MUST NOT hit the 6-dec branch (that inflated mcap 1000×).
-      if (raw >= 1e15) return raw / TOKEN_RAW_PER_UI;
-      // Legacy 6-dec full / post-burn (~1e12–1e15).
-      if (raw >= FIXED_SUPPLY * 1e6 * 0.5) return raw / 1e6;
+      // 9-dec: 10M+ UI is >= 1e16 (1B = 1e18, post-burn ~2.8e17).
+      if (raw >= 1e16) return raw / TOKEN_RAW_PER_UI;
+      // 6-dec: full 1B = 1e15, post-burn ~2.8e14 (down to ~1e13).
+      // Dividing these by 1e9 showed ~$0.17 instead of ~$170.
+      if (raw >= 1e13) return raw / 1e6;
+      // Already UI (1B stored as 1_000_000_000).
       if (raw >= FIXED_SUPPLY * 0.5 && raw < 1e12) return raw;
       if (raw >= TOKEN_RAW_PER_UI) return raw / TOKEN_RAW_PER_UI;
       if (raw >= 1e6) return raw / 1e6;
