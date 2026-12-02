@@ -19,7 +19,12 @@ import {
 import { setExploreListCache, takeExploreListCacheIfFresh } from "@/lib/exploreListCache";
 import { readLocalTradeActivity } from "@/lib/recentActivityLocal";
 import { isDemoMarketMint } from "@/lib/demoMarket";
-import { FIXED_SUPPLY, GRADUATION_SOL, type Token } from "@/types";
+import {
+  FIXED_SUPPLY,
+  GRADUATION_SOL,
+  TOKEN_RAW_PER_UI,
+  type Token,
+} from "@/types";
 
 export type DirectoryTab =
   | "trending"
@@ -71,11 +76,15 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
     const totalSupplyRaw = Number(r.total_supply ?? 0);
     const rawToUi = (raw: number) => {
       if (!(Number.isFinite(raw) && raw > 0)) return null;
-      // 9-dec launchpad mints (1B * 1e9 raw). Legacy 6-dec rows still divide by 1e6.
-      if (raw >= FIXED_SUPPLY * 1e9 * 0.5) return raw / 1e9;
+      // Prefer 9-dec (current launchpad). Legacy 6-dec rows still divide by 1e6.
+      if (raw >= FIXED_SUPPLY * TOKEN_RAW_PER_UI * 0.5) {
+        return raw / TOKEN_RAW_PER_UI;
+      }
       if (raw >= FIXED_SUPPLY * 1e6 * 0.5) return raw / 1e6;
       if (raw >= FIXED_SUPPLY * 0.5 && raw < 1e12) return raw;
-      if (raw > 1e6) return raw / 1e6;
+      // Partial sold amounts: detect scale by magnitude.
+      if (raw >= TOKEN_RAW_PER_UI) return raw / TOKEN_RAW_PER_UI;
+      if (raw >= 1e6) return raw / 1e6;
       return raw;
     };
     const circulatingUi =
@@ -133,10 +142,7 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
       phase,
       solRaised,
       targetSOL: GRADUATION_SOL,
-      tokensSold:
-        Number(r.tokens_sold ?? 0) > 1e6
-          ? Number(r.tokens_sold) / 1e6
-          : Number(r.tokens_sold ?? 0) || 0,
+      tokensSold: rawToUi(Number(r.tokens_sold ?? 0)) ?? 0,
       totalSupply,
       currentPrice,
       marketCap: storedMcap,
@@ -202,10 +208,17 @@ export function useTokensDirectory() {
         // Kick chain GPA in parallel — don't block first paint on it.
         const chainPromise = fetchChainWithSu(undefined);
 
-        const [solUsdJson, sbJson] = await Promise.all([
-          solUsdPromise,
-          sbPromise,
-        ]);
+        // Wait for spots + ranking before first paint — avoids ~1s flash of
+        // Supabase stubs with bonding-virtual mcaps / wrong Trending order.
+        const [solUsdJson, sbJson, serverSpotsJson, recentJson, devRecentJson, chainFirst] =
+          await Promise.all([
+            solUsdPromise,
+            sbPromise,
+            spotsPromise,
+            recentPromise,
+            devRecentPromise,
+            chainPromise,
+          ]);
         if (cancelled) return;
 
         let su: number | undefined;
@@ -219,21 +232,6 @@ export function useTokensDirectory() {
           t => !isDemoMarketMint(t.mint)
         );
         const byMint = supabaseTokensByMint(sbRows);
-
-        // Immediate directory paint from Supabase (new mints appear here first).
-        if (quick.length > 0) {
-          setTokens(quick);
-          setRankingReady(true);
-        }
-
-        const [serverSpotsJson, recentJson, devRecentJson, chainFirst] =
-          await Promise.all([
-            spotsPromise,
-            recentPromise,
-            devRecentPromise,
-            chainPromise,
-          ]);
-        if (cancelled) return;
 
         let chainRaw =
           chainFirst.length > 0

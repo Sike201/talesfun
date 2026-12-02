@@ -6,11 +6,13 @@ import {
   getCachedSplMintHolders,
   type MintHolder,
 } from "@/lib/tokenHolders";
+import { TOKEN_DECIMALS } from "@/types";
 
 export function useMintHolders(
   mint: string | undefined,
   enabled = true,
-  excludeOwners: string[] = []
+  excludeOwners: string[] = [],
+  decimals: number = TOKEN_DECIMALS
 ) {
   const { connection } = useConnection();
   const [holders, setHolders] = useState<MintHolder[]>([]);
@@ -30,7 +32,7 @@ export function useMintHolders(
     setLoading(true);
 
     void getCachedSplMintHolders(connection, mint.trim(), {
-      decimals: 6,
+      decimals,
       limit: 40,
       excludeOwners,
     })
@@ -55,7 +57,7 @@ export function useMintHolders(
     };
     // excludeKey captures excludeOwners content without referential churn
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connection, mint, enabled, excludeKey]);
+  }, [connection, mint, enabled, excludeKey, decimals]);
 
   return { holders, loading, count: totalCount };
 }

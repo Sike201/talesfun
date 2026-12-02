@@ -1,6 +1,7 @@
 import { TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import { Connection, PublicKey } from "@solana/web3.js";
 import type { ParsedAccountData } from "@solana/web3.js";
+import { TOKEN_DECIMALS } from "@/types";
 
 const SPL_TOKEN_ACCOUNT_DATA_SIZE = 165;
 const HOLDERS_TTL_MS = 45_000;
@@ -34,7 +35,7 @@ export async function fetchSplMintHolders(
   opts?: { decimals?: number; limit?: number; excludeOwners?: string[] }
 ): Promise<MintHoldersResult> {
   const mint = new PublicKey(mintStr);
-  const decimals = opts?.decimals ?? 6;
+  const decimals = opts?.decimals ?? TOKEN_DECIMALS;
   const limit = opts?.limit ?? 50;
   const exclude = new Set(
     (opts?.excludeOwners ?? []).filter((x) => typeof x === "string" && x.length > 0)
@@ -91,7 +92,7 @@ export async function getCachedSplMintHolders(
   mintStr: string,
   opts?: { decimals?: number; limit?: number; excludeOwners?: string[] }
 ): Promise<MintHoldersResult> {
-  const key = `${mintStr}:${opts?.decimals ?? 6}:${opts?.limit ?? 50}:${(opts?.excludeOwners ?? []).join(",")}`;
+  const key = `${mintStr}:${opts?.decimals ?? TOKEN_DECIMALS}:${opts?.limit ?? 50}:${(opts?.excludeOwners ?? []).join(",")}`;
   const now = Date.now();
   const hit = cache.get(key);
   if (hit && hit.expiresAt > now) return hit.value;

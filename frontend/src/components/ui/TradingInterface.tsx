@@ -142,7 +142,7 @@ function TalesSegmentToggle<T extends string>({
   );
 }
 
-/** Separate Long / Short tickets — premium side picker. */
+/** Compact Long / Short picker — density matches Swap segment chrome. */
 function TalesSideTickets({
   value,
   onChange,
@@ -158,20 +158,19 @@ function TalesSideTickets({
       label: "Long",
       Icon: OmnipairLongIcon,
       active:
-        "border-emerald-400/35 bg-gradient-to-b from-emerald-500/[0.22] to-emerald-500/[0.08] text-emerald-300 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]",
-      idle: "border-white/[0.07] bg-white/[0.03] text-white/45 hover:border-emerald-400/20 hover:bg-emerald-500/[0.06] hover:text-emerald-300/80",
+        "border-emerald-400/30 bg-emerald-500/[0.14] text-emerald-300",
+      idle: "border-transparent bg-transparent text-white/40 hover:text-emerald-300/80",
       coinActive: "bg-emerald-400 text-black",
-      coinIdle: "bg-white/[0.06] text-white/45",
+      coinIdle: "bg-white/[0.06] text-white/40",
     },
     {
       id: "short" as const,
       label: "Short",
       Icon: OmnipairShortIcon,
-      active:
-        "border-red-400/35 bg-gradient-to-b from-red-500/[0.22] to-red-500/[0.08] text-red-300 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]",
-      idle: "border-white/[0.07] bg-white/[0.03] text-white/45 hover:border-red-400/20 hover:bg-red-500/[0.06] hover:text-red-300/80",
+      active: "border-red-400/30 bg-red-500/[0.14] text-red-300",
+      idle: "border-transparent bg-transparent text-white/40 hover:text-red-300/80",
       coinActive: "bg-red-400 text-black",
-      coinIdle: "bg-white/[0.06] text-white/45",
+      coinIdle: "bg-white/[0.06] text-white/40",
     },
   ];
 
@@ -179,7 +178,7 @@ function TalesSideTickets({
     <div
       role="group"
       aria-label="Side"
-      className="grid grid-cols-2 gap-2"
+      className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-white/[0.08] bg-white/[0.06]"
     >
       {sides.map(side => {
         const active = value === side.id;
@@ -191,24 +190,22 @@ function TalesSideTickets({
             disabled={disabled}
             onClick={() => onChange(side.id)}
             className={cn(
-              "group relative flex h-12 items-center gap-2.5 overflow-hidden rounded-2xl border px-3 text-left transition-[color,background-color,border-color,transform] duration-200 ease-out",
-              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25",
-              "active:scale-[0.985] disabled:pointer-events-none disabled:opacity-45",
+              "group relative flex h-9 items-center justify-center gap-1.5 border px-2 text-[13px] font-semibold tracking-tight transition-colors duration-150",
+              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/25",
+              "disabled:pointer-events-none disabled:opacity-45",
               active ? side.active : side.idle
             )}
           >
             <span
               aria-hidden
               className={cn(
-                "grid size-7 shrink-0 place-items-center rounded-full transition-colors duration-200",
+                "grid size-5 shrink-0 place-items-center rounded-full transition-colors duration-150",
                 active ? side.coinActive : side.coinIdle
               )}
             >
-              <side.Icon className="size-3.5" />
+              <side.Icon className="size-3" />
             </span>
-            <span className="text-[15px] font-semibold tracking-tight">
-              {side.label}
-            </span>
+            {side.label}
           </button>
         );
       })}
@@ -270,6 +267,11 @@ interface Props {
   spotPriceSol?: number | null;
   /** When set with a positive spot, swap executes real Omnipair `swap` (WSOL ↔ token). */
   omnipairPoolSnapshot?: OmnipairPoolSnapshot | null;
+  /**
+   * Graduated market with a linked pool still resolving spot — show loading
+   * chrome instead of a false "Bonding curve" flash.
+   */
+  poolResolving?: boolean;
   /** Open leverage tab (e.g. from home Long/Short links). */
   initialMode?: Mode;
   initialLeverageDirection?: "long" | "short";
@@ -491,6 +493,7 @@ export default function TradingInterface({
   token,
   spotPriceSol,
   omnipairPoolSnapshot,
+  poolResolving = false,
   initialMode = "swap",
   initialLeverageDirection,
   modes,
@@ -547,6 +550,7 @@ export default function TradingInterface({
             connected={connected}
             spotPriceSol={usingPoolSpot ? spotPriceSol! : null}
             omnipairPoolSnapshot={omnipairSwapReady ? omnipairPoolSnapshot! : null}
+            poolResolving={poolResolving}
           />
         ) : null}
         {mode === "leverage" ? (
@@ -555,6 +559,7 @@ export default function TradingInterface({
             connected={connected}
             initialDirection={initialLeverageDirection}
             omnipairPoolSnapshot={omnipairSwapReady ? omnipairPoolSnapshot! : null}
+            poolResolving={poolResolving}
           />
         ) : null}
       </div>
@@ -699,11 +704,13 @@ function SwapPanel({
   connected,
   spotPriceSol,
   omnipairPoolSnapshot,
+  poolResolving = false,
 }: {
   token: Token;
   connected: boolean;
   spotPriceSol: number | null;
   omnipairPoolSnapshot: OmnipairPoolSnapshot | null;
+  poolResolving?: boolean;
 }) {
   const { connection } = useConnection();
   const walletAdapter = useWallet();
@@ -722,7 +729,7 @@ function SwapPanel({
   const [loading, setLoading] = useState(false);
   const [flipTurns, setFlipTurns] = useState(0);
 
-  const bondingMode = !omnipairPoolSnapshot;
+  const bondingMode = !omnipairPoolSnapshot && !poolResolving;
   const bondingQuoteReady =
     bondingMode &&
     !!token.chainVirtualSolLamports &&
@@ -1042,7 +1049,11 @@ function SwapPanel({
           <div className="mb-1 flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-white/45">You receive</span>
             <span className="text-[10px] text-white/30">
-              {omnipairPoolSnapshot ? "Omnipair spot" : "Bonding curve"}
+              {omnipairPoolSnapshot
+                ? "Omnipair spot"
+                : poolResolving
+                  ? "Loading pool…"
+                  : "Bonding curve"}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -1104,13 +1115,15 @@ function SwapPanel({
         <button
           type="button"
           onClick={handleTrade}
-          disabled={loading || !amount || walletBalLoading}
+          disabled={loading || !amount || walletBalLoading || poolResolving}
           aria-busy={loading}
           className="w-full rounded-xl bg-[#ff5a1f] py-3 text-sm font-semibold text-white transition-[filter] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
         >
           {loading
             ? "Swapping…"
-            : `Swap ${sellToken} → ${receiveToken}`}
+            : poolResolving
+              ? "Loading pool…"
+              : `Swap ${sellToken} → ${receiveToken}`}
         </button>
       ) : (
         <WalletMultiButton />
@@ -1133,11 +1146,13 @@ function LeveragePanel({
   connected,
   initialDirection,
   omnipairPoolSnapshot,
+  poolResolving = false,
 }: {
   token: Token;
   connected: boolean;
   initialDirection?: "long" | "short";
   omnipairPoolSnapshot: OmnipairPoolSnapshot | null;
+  poolResolving?: boolean;
 }) {
   const { connection } = useConnection();
   const walletAdapter = useWallet();
@@ -1956,10 +1971,10 @@ function LeveragePanel({
       : `${walletTokens > 0 ? formatNumberCompact(walletTokens) : "0"} ${displayTicker}`;
 
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-2">
       <TalesSideTickets
         value={direction}
-        disabled={loading}
+        disabled={loading || poolResolving}
         onChange={d => {
           if (hasOpen && openPos && d !== openPos.direction) {
             toast("Close your open position before flipping side");
@@ -2077,8 +2092,8 @@ function LeveragePanel({
       ) : orderAction === "open" ? (
         <>
           {/* Borrow-style: show resulting size, edit the deposit (SOL long / TOKEN short). */}
-          <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2">
-            <div className="mb-1 flex items-center justify-between gap-2">
+          <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-1.5">
+            <div className="mb-0.5 flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-white/45">
                 {direction === "long" ? "You long" : "You short"}
                 <FieldHint
@@ -2094,18 +2109,18 @@ function LeveragePanel({
               </span>
             </div>
             <div className="flex items-center gap-2">
-              <p className="min-w-0 flex-1 text-[22px] font-semibold tabular-nums tracking-tight text-white">
+              <p className="min-w-0 flex-1 text-[20px] font-semibold tabular-nums tracking-tight text-white">
                 {hasSize ? formatNumberCompact(sizeNum) : "0"}
               </p>
               <SwapTokenChip symbol={displayTicker} iconUrl={projectIcon} />
             </div>
-            <p className="mt-1 text-[10px] tabular-nums text-white/35">
+            <p className="mt-0.5 text-[10px] tabular-nums text-white/35">
               {hasSize ? `≈ ${formatUSD(previewPosValueUsd)}` : "—"}
             </p>
           </div>
 
-          <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2">
-            <div className="mb-1 flex items-center justify-between gap-2">
+          <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-1.5">
+            <div className="mb-0.5 flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-white/45">
                 You deposit
                 <FieldHint
@@ -2143,7 +2158,7 @@ function LeveragePanel({
                   setMargin(e.target.value);
                 }}
                 placeholder="0"
-                className="min-w-0 flex-1 bg-transparent text-[22px] font-semibold tabular-nums tracking-tight text-white placeholder:text-white/20 focus:outline-none"
+                className="min-w-0 flex-1 bg-transparent text-[20px] font-semibold tabular-nums tracking-tight text-white placeholder:text-white/20 focus:outline-none"
               />
               {direction === "long" ? (
                 <SwapTokenChip symbol="SOL" iconUrl={SOL_TOKEN_ICON} />
@@ -2151,7 +2166,7 @@ function LeveragePanel({
                 <SwapTokenChip symbol={displayTicker} iconUrl={projectIcon} />
               )}
             </div>
-            <div className="mt-1.5 flex items-center justify-between gap-2">
+            <div className="mt-1 flex items-center justify-between gap-2">
               <div className="flex gap-1">
                 {([25, 50, 75, 100] as const).map(pct => (
                   <button
@@ -2217,7 +2232,7 @@ function LeveragePanel({
 
       {!omnipairPoolSnapshot ? (
         <p className="px-0.5 text-[11px] text-amber-200/70">
-          Waiting for Omnipair pool…
+          {poolResolving ? "Loading Omnipair pool…" : "Waiting for Omnipair pool…"}
         </p>
       ) : null}
 

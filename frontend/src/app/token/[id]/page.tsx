@@ -19,6 +19,7 @@ import {
   hasRealOmnipairPoolOnChain,
   OMNIPAIR_PROGRAM_ID_STR,
 } from "@/lib/program";
+import { stripGraduatedCurvePricing } from "@/lib/directoryTokens";
 import { sendBootstrapOmnipairPoolTx } from "@/lib/omnipairBootstrap";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import {
@@ -42,7 +43,7 @@ import TokenGraduatedFeed from "@/components/token/TokenGraduatedFeed";
 import TokenGraduatedInfo from "@/components/token/TokenGraduatedInfo";
 import TokenPositionsList from "@/components/token/TokenPositionsList";
 import { listOpenPositions } from "@/lib/openPositions";
-import { Token, Trade } from "@/types";
+import { Token, Trade, TOKEN_DECIMALS, TOKEN_RAW_PER_UI } from "@/types";
 import { Copy, CheckCircle2 } from "lucide-react";
 import toast from "react-hot-toast";
 import { logTokenStateChainVsSupabase } from "@/lib/debugChainVsSupabase";
@@ -93,7 +94,9 @@ function tradesFromLocalHistory(mint: string): Trade[] {
     const solRaw = Number(row.sol_amount_raw ?? 0);
     const tokenRaw = Number(row.token_amount_raw ?? 0);
     let solAmount = Number.isFinite(solRaw) ? solRaw / 1e9 : 0;
-    const tokenAmount = Number.isFinite(tokenRaw) ? tokenRaw / 1e6 : 0;
+    const tokenAmount = Number.isFinite(tokenRaw)
+      ? tokenRaw / TOKEN_RAW_PER_UI
+      : 0;
     let price =
       typeof row.price_sol === "number" && row.price_sol > 0
         ? row.price_sol
@@ -154,10 +157,13 @@ function mergeApiAndLocalTrades(apiRows: Trade[], mint: string): Trade[] {
   });
 }
 
-function mapTradeHistoryRow(row: TradeHistoryRow, tokenDecimals = 6): Trade {
+function mapTradeHistoryRow(
+  row: TradeHistoryRow,
+  tokenDecimals = TOKEN_DECIMALS
+): Trade {
   const solRaw = Number(row.sol_amount_raw ?? 0);
   const tokenRaw = Number(row.token_amount_raw ?? 0);
-  const dec = Math.max(0, Math.min(12, tokenDecimals || 6));
+  const dec = Math.max(0, Math.min(12, tokenDecimals || TOKEN_DECIMALS));
   const scale = 10 ** dec;
   let solAmount = Number.isFinite(solRaw) ? solRaw / 1e9 : 0;
   let tokenAmount = Number.isFinite(tokenRaw) ? tokenRaw / scale : 0;
@@ -448,7 +454,12 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         // Paint from chain immediately — don't block UI on Supabase / volume.
         // Keep any local journal rows; do NOT wipe to [] or Activity flashes empty
         // for ~10s while volume-24h bonding backfill runs.
-        const early = tokenStateToToken(stateRes, canonicalMint);
+        // Graduated + linked pool: strip bonding virtuals so mcap/chart don't
+        // flash inflated FDV before Omnipair/Dusk spot lands.
+        let early = tokenStateToToken(stateRes, canonicalMint);
+        if (hasRealOmnipairPoolOnChain(early)) {
+          early = stripGraduatedCurvePricing(early);
+        }
         if (!cancelled) {
           setToken(early);
           setTradesLoading(true);
@@ -581,6 +592,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         }
 
         let next = tokenStateToToken(stateRes, canonicalMint, { solUsd: su });
+        if (hasRealOmnipairPoolOnChain(next)) {
+          next = stripGraduatedCurvePricing(next);
+        }
         const sbRow =
           sbRes &&
           typeof sbRes === "object" &&
@@ -770,6 +784,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             if (cancelled) return;
             const su = solUsdRef.current;
             let next = tokenStateToToken(stateRes, canonicalMint, { solUsd: su });
+            if (hasRealOmnipairPoolOnChain(next)) {
+              next = stripGraduatedCurvePricing(next);
+            }
             const sbRow =
               sbRes &&
               typeof sbRes === "object" &&
@@ -860,9 +877,12 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     omnipairPoolLive &&
     omnipairSnapshot != null &&
     omnipairSnapshot.spotPriceSol > 0;
+  // Never flash bonding-curve virtuals on a graduated+linked market.
   const displayPriceSol = omnipairSpotLive
     ? omnipairSnapshot!.spotPriceSol
-    : token.currentPrice;
+    : graduated && omnipairPoolLive
+      ? 0
+      : token.currentPrice;
   const priceUSD = solUsd != null ? displayPriceSol * solUsd : null;
   // Bonding: 1B FDV. Graduated: circulating (post-burn) for ~4–8× mcap/liq.
   const displaySupplyUi = launchpadMcapSupplyUi(
@@ -1002,6 +1022,10 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                       className="h-3.5 w-3.5"
                     />
                     Omnipair
+                  </span>
+                ) : omnipairPoolLive && omnipairPoolLoading ? (
+                  <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-white/45">
+                    Loading pool…
                   </span>
                 ) : (
                   <span className="rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-200/80">
@@ -1165,6 +1189,10 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                 }
                 omnipairPoolSnapshot={
                   omnipairPoolLive ? omnipairSnapshot ?? null : null
+                }
+                poolResolving={
+                  omnipairPoolLive &&
+                  (omnipairPoolLoading || !omnipairSpotLive)
                 }
                 initialMode={tradingInitialMode}
                 initialLeverageDirection={tradingLeverageDir}

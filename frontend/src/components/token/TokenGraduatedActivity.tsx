@@ -271,7 +271,7 @@ export default function TokenGraduatedActivity({
                       {formatNumber(
                         // Guard absurd raw-vs-UI scale mistakes (e.g. 300000M).
                         trade.tokenAmount > 1e12
-                          ? trade.tokenAmount / 1e6
+                          ? trade.tokenAmount / 1e9
                           : trade.tokenAmount
                       )}{" "}
                       <span className="text-white/40">{ticker}</span>
