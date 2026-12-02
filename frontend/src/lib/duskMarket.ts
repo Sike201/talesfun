@@ -131,6 +131,26 @@ async function sendVersioned(
   return signature;
 }
 
+/** Unwrap any remaining WSOL ATA balance → native SOL. Never leave wrapped SOL. */
+export async function unwrapWsolAta(params: {
+  connection: Connection;
+  wallet: AnchorWallet;
+}): Promise<string | null> {
+  const { connection, wallet } = params;
+  const owner = wallet.publicKey;
+  const ata = getAssociatedTokenAddressSync(
+    NATIVE_MINT,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  const info = await connection.getAccountInfo(ata, "confirmed");
+  if (!info) return null;
+  return sendLegacy(connection, wallet, [
+    createCloseAccountInstruction(ata, owner, owner, [], TOKEN_PROGRAM_ID),
+  ]);
+}
+
 function asPubkey(value: unknown): PublicKey {
   if (value instanceof PublicKey) return value;
   if (value && typeof value === "object" && "toBase58" in value) {
@@ -419,6 +439,13 @@ export async function sendDuskSwapTx(params: {
     ...swapTx.instructions,
     ...cleanup,
   ]);
+
+  // Never leave sell proceeds / buy dust as wrapped SOL.
+  try {
+    await unwrapWsolAta({ connection, wallet });
+  } catch (e) {
+    console.warn("[dusk] post-swap WSOL unwrap", e);
+  }
 
   const solRaw = side === "buy" ? amountIn : minOut;
   const tokenRaw = side === "buy" ? minOut : amountIn;
@@ -1244,6 +1271,13 @@ export async function sendDuskOpenLeverageTx(params: {
 
   const signature = await sendLegacy(connection, wallet, built.ixs);
 
+  // Never leave leftover WSOL from margin wrap.
+  try {
+    await unwrapWsolAta({ connection, wallet });
+  } catch (e) {
+    console.warn("[dusk] post-open WSOL unwrap", e);
+  }
+
   return {
     sigs: [signature],
     positionId: positionId.toBase58(),
@@ -1312,18 +1346,6 @@ export async function sendDuskCloseLeverageTx(params: {
       )
     );
   }
-  // Long residual settles as WSOL — ensure ATA exists before close credits it.
-  if (debtMint.equals(NATIVE_MINT) && !(await connection.getAccountInfo(ownerWsol))) {
-    setup.push(
-      createAssociatedTokenAccountIdempotentInstruction(
-        owner,
-        ownerWsol,
-        owner,
-        NATIVE_MINT,
-        TOKEN_PROGRAM_ID
-      )
-    );
-  }
 
   const [leveragePosition] = deriveLeveragePositionAddress(
     snapshot.pair,
@@ -1345,20 +1367,36 @@ export async function sendDuskCloseLeverageTx(params: {
     minAmountOut: "1",
   });
 
-  // Long residual is WSOL — unwrap to native SOL so UI/wallet match.
-  if (debtMint.equals(NATIVE_MINT)) {
+  // Long residual is WSOL — always unwrap to native SOL in the same tx.
+  // Never leave wrapped SOL in the wallet.
+  if (debtMint.equals(NATIVE_MINT) || collateralMint.equals(NATIVE_MINT)) {
+    // Ensure ATA exists so close can credit it, then close it after.
+    if (!(await connection.getAccountInfo(ownerWsol))) {
+      setup.push(
+        createAssociatedTokenAccountIdempotentInstruction(
+          owner,
+          ownerWsol,
+          owner,
+          NATIVE_MINT,
+          TOKEN_PROGRAM_ID
+        )
+      );
+    }
     cleanup.push(
       createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID)
     );
   }
 
-  let balBefore = BigInt(0);
-  try {
-    balBefore = BigInt(
-      (await connection.getTokenAccountBalance(ownerDebtAta)).value.amount
-    );
-  } catch {
-    balBefore = BigInt(0);
+  let tokBefore = BigInt(0);
+  const solBefore = await connection.getBalance(owner, "confirmed");
+  if (!debtMint.equals(NATIVE_MINT)) {
+    try {
+      tokBefore = BigInt(
+        (await connection.getTokenAccountBalance(ownerDebtAta)).value.amount
+      );
+    } catch {
+      tokBefore = BigInt(0);
+    }
   }
 
   const signature = await sendLegacy(connection, wallet, [
@@ -1368,16 +1406,28 @@ export async function sendDuskCloseLeverageTx(params: {
     ...cleanup,
   ]);
 
+  // Belt-and-suspenders: if anything left WSOL behind, unwrap in a follow-up.
+  try {
+    await unwrapWsolAta({ connection, wallet });
+  } catch (e) {
+    console.warn("[dusk] post-close WSOL unwrap", e);
+  }
+
   let receivedUi: number | undefined;
   const receivedSymbol: "SOL" | "TOKEN" = debtMint.equals(NATIVE_MINT)
     ? "SOL"
     : "TOKEN";
-  if (!debtMint.equals(NATIVE_MINT)) {
+  if (debtMint.equals(NATIVE_MINT)) {
+    const solAfter = await connection.getBalance(owner, "confirmed");
+    // Net of fees (~few thousand lamports) — residual equity in native SOL.
+    const delta = solAfter - solBefore;
+    if (delta > 5000) receivedUi = delta / 1e9;
+  } else {
     try {
       const after = BigInt(
         (await connection.getTokenAccountBalance(ownerDebtAta)).value.amount
       );
-      const delta = after > balBefore ? after - balBefore : BigInt(0);
+      const delta = after > tokBefore ? after - tokBefore : BigInt(0);
       receivedUi = Number(delta) / 10 ** (snapshot.projectTokenDecimals || 9);
     } catch {
       /* ignore */
@@ -1919,6 +1969,8 @@ export function quoteDuskCloseFromPosition(params: {
   slippagePercent?: number;
   solUsd: number;
   totalSupply?: number;
+  /** Live UI spot — pool snapshot spot is sometimes 0/stale on first paint. */
+  markSpotSol?: number;
 }): import("./omnipairLending").ClosePositionQuote {
   const {
     direction,
@@ -1933,7 +1985,12 @@ export function quoteDuskCloseFromPosition(params: {
   const dec = snapshot.projectTokenDecimals || 9;
   const scale = 10 ** dec;
   const L = Math.max(1, leverage);
-  const spot = Math.max(snapshot.spotPriceSol, 0);
+  const spot = Math.max(
+    params.markSpotSol ?? 0,
+    snapshot.spotPriceSol ?? 0,
+    entrySpotSol > 0 ? entrySpotSol : 0,
+    0
+  );
   const markSpotSol = spot;
   const markPriceUsd = markSpotSol * solUsd;
   const markMcapUsd = markPriceUsd * totalSupply;
@@ -1956,22 +2013,25 @@ export function quoteDuskCloseFromPosition(params: {
   } else if (direction === "long") {
     debtSolUi = marginUi * Math.max(0, L - 1);
     const spendSol = marginUi * L;
-    collProjUi =
-      entrySpotSol > 0
-        ? spendSol / entrySpotSol
-        : spot > 0
-          ? spendSol / spot
-          : 0;
+    const px = entrySpotSol > 0 ? entrySpotSol : spot;
+    collProjUi = px > 0 ? spendSol / px : 0;
   } else {
     debtProjUi = marginUi * Math.max(0, L - 1);
     const notionalTok = marginUi * L;
-    collSolUi =
-      entrySpotSol > 0
-        ? notionalTok * entrySpotSol
-        : spot > 0
-          ? notionalTok * spot
-          : 0;
+    const px = entrySpotSol > 0 ? entrySpotSol : spot;
+    collSolUi = px > 0 ? notionalTok * px : 0;
   }
+
+  // Equity fallback when reserves/spot are thin — still show a non-zero receive
+  // so the modal never paints "0.0000 SOL" next to a real realised PnL.
+  const equitySolFallback =
+    direction === "long"
+      ? (() => {
+          const ratio =
+            entrySpotSol > 0 && spot > 0 ? spot / entrySpotSol : 1;
+          return Math.max(0, marginUi * (1 + L * (ratio - 1)));
+        })()
+      : 0;
 
   if (direction === "short") {
     const xSol =
@@ -2039,16 +2099,23 @@ export function quoteDuskCloseFromPosition(params: {
   }
   const slipFactor = 1 + Math.max(0.5, slippagePercent) / 100;
   const minGrossSol = grossSol / slipFactor;
+  let receiveUi = Math.max(0, grossSol - debtSolUi);
+  let minReceiveUi = Math.max(0, minGrossSol - debtSolUi);
+  // If CPMM quote collapsed (empty reserves / bad spot) use equity fallback.
+  if (!(receiveUi > 0) && equitySolFallback > 0) {
+    receiveUi = equitySolFallback;
+    minReceiveUi = equitySolFallback * (1 - Math.max(0.5, slippagePercent) / 100);
+  }
   return {
     direction,
     collateralUi: collProjUi,
     collateralSymbol: "TOKEN",
     debtUi: debtSolUi,
     debtSymbol: "SOL",
-    receiveUi: Math.max(0, grossSol - debtSolUi),
-    minReceiveUi: Math.max(0, minGrossSol - debtSolUi),
+    receiveUi,
+    minReceiveUi,
     receiveSymbol: "SOL",
-    grossSwapOutUi: grossSol,
+    grossSwapOutUi: grossSol > 0 ? grossSol : receiveUi + debtSolUi,
     swapFeeBps,
     swapFeeUi: grossSol * (swapFeeBps / 10_000),
     priceImpactPct: impactPct,
@@ -2058,3 +2125,4 @@ export function quoteDuskCloseFromPosition(params: {
     singleSignatureLikely: true,
   };
 }
+

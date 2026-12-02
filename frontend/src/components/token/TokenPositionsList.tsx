@@ -659,7 +659,10 @@ export default function TokenPositionsList({
           });
           result = {
             sigs: [closed.signature],
-            receivedSymbol: p.direction === "short" ? "TOKEN" : "SOL",
+            receivedSymbol:
+              closed.receivedSymbol ??
+              (p.direction === "short" ? "TOKEN" : "SOL"),
+            receivedUi: closed.receivedUi,
           };
         }
       } else if (omnipairPoolSnapshot.protocol === "dusk") {
@@ -1516,8 +1519,10 @@ export default function TokenPositionsList({
           }
           quote={
             closeTarget.kind === "trade" &&
-            (closeTarget.protocol === "dusk" || Boolean(closeTarget.positionId)) &&
-            omnipairPoolSnapshot
+            omnipairPoolSnapshot &&
+            (omnipairPoolSnapshot.protocol === "dusk" ||
+              closeTarget.protocol === "dusk" ||
+              Boolean(closeTarget.positionId))
               ? quoteDuskCloseFromPosition({
                   direction: closeTarget.direction,
                   leverage: closeTarget.leverage,
@@ -1529,6 +1534,7 @@ export default function TokenPositionsList({
                   slippagePercent: closeSlippage,
                   solUsd: usd,
                   totalSupply: supply,
+                  markSpotSol: spotSol,
                 })
               : onChain && omnipairPoolSnapshot
                 ? (() => {

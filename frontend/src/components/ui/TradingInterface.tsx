@@ -1796,7 +1796,10 @@ function LeveragePanel({
           });
           result = {
             sigs: [closed.signature],
-            receivedSymbol: closing.direction === "short" ? "TOKEN" : "SOL",
+            receivedSymbol:
+              closed.receivedSymbol ??
+              (closing.direction === "short" ? "TOKEN" : "SOL"),
+            receivedUi: closed.receivedUi,
           };
         }
       } else {
