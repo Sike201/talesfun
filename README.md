@@ -89,7 +89,7 @@ Build flags in `program/programs/higher-launchpad/Cargo.toml`:
 | `dev-graduation` | Graduation at 5 SOL and a 4% curve fee. Do not use this on mainnet. |
 | `dusk-mainnet` | Pins Dusk to mainnet `DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj`. Required for a mainnet binary. Devnet Dusk and mainnet Dusk are not interchangeable. |
 
-`initialize_platform` runs once. The signer becomes platform authority. The pubkey passed in is the treasury: surplus curve fees are sent there, and `set_fee_recipient` lets that authority change it later. The button on `/create` passes `NEXT_PUBLIC_PLATFORM_FEE_WALLET` when that is set. Redeploy the program for the fee split and the reserve-release guard to apply on chain.
+`initialize_platform` runs once. The signer becomes platform authority. The pubkey passed in is the treasury: surplus curve fees are sent there. Redeploy the program for the fee split and the reserve-release guard to apply on chain.
 
 ---
 

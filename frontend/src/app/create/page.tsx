@@ -170,29 +170,6 @@ export default function CreatePage() {
     }
   };
 
-  const handleSetTreasury = async () => {
-    if (!program || !publicKey) return;
-    const treasury = platformFeeRecipient();
-    if (!treasury) {
-      toast.error("Set NEXT_PUBLIC_PLATFORM_FEE_WALLET first");
-      return;
-    }
-    setInitializingPlatform(true);
-    try {
-      const [platform] = getPlatformPDA();
-      const tx = await program.methods
-        .setFeeRecipient(treasury)
-        .accountsPartial({ platform, authority: publicKey })
-        .rpc();
-      toast.success(`Treasury updated. TX: ${tx.slice(0, 8)}...`);
-    } catch (error) {
-      console.error("[higher.run] setFeeRecipient failed:", error);
-      toast.error(error instanceof Error ? error.message : "Could not update treasury");
-    } finally {
-      setInitializingPlatform(false);
-    }
-  };
-
   const set = (key: keyof FormData, value: string) =>
     setForm(prev => ({ ...prev, [key]: value }));
 
@@ -748,19 +725,6 @@ export default function CreatePage() {
                   {initializingPlatform ? "Initializing..." : "Initialize Platform"}
                 </button>
               </div>
-            )}
-
-            {connected &&
-              platformReady === true &&
-              publicKey?.toBase58() === process.env.NEXT_PUBLIC_PLATFORM_AUTHORITY?.trim() && (
-              <button
-                type="button"
-                onClick={handleSetTreasury}
-                disabled={initializingPlatform}
-                className="w-full rounded-full border border-white/15 py-2.5 text-[12px] font-medium text-white/70 transition-colors hover:bg-white/5 disabled:opacity-50"
-              >
-                {initializingPlatform ? "Updating treasury..." : "Point curve-fee surplus at the treasury"}
-              </button>
             )}
 
             {connected ? (
