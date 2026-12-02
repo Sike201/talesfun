@@ -46,10 +46,14 @@ export type OmnipairPoolSnapshot = {
   cashReserveProjectRaw?: string;
   /** GAMM available cash reserve, SOL side (smallest units). */
   cashReserveSolRaw?: string;
-  /** Total borrowed debt, project side (smallest units). */
+  /** Total borrowed debt (public + isolated), project side (smallest units). */
   totalDebtProjectRaw?: string;
-  /** Total borrowed debt, SOL side (smallest units). */
+  /** Total borrowed debt (public + isolated), SOL side (smallest units). */
   totalDebtSolRaw?: string;
+  /** Public-borrow debt only, project side (excludes isolated leverage). */
+  publicDebtProjectRaw?: string;
+  /** Public-borrow debt only, SOL side (excludes isolated leverage). */
+  publicDebtSolRaw?: string;
   /** On-chain AMM swap fee in bps (typically 30 = 0.30%). */
   swapFeeBps?: number;
   /** Fixed CF override in bps if configured, else null (dynamic CF). */

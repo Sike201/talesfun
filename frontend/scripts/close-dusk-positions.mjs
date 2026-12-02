@@ -91,19 +91,35 @@ async function main() {
     );
     console.log("closing", myB.length, "borrows");
     for (const b of myB) {
+      // positionId is the seed pubkey stored on the account — NOT the PDA address.
+      const seed =
+        b.account.positionId ??
+        b.account.position_id ??
+        null;
+      if (!seed) {
+        console.log(
+          "borrow skip (no positionId seed)",
+          b.publicKey.toBase58().slice(0, 8)
+        );
+        continue;
+      }
       try {
         const r = await sendDuskCloseBorrowTx({
           connection,
           wallet,
           snapshot: snap.data,
-          positionId: b.publicKey,
+          positionId: seed instanceof PublicKey ? seed : new PublicKey(seed),
         });
-        console.log("borrow closed", b.publicKey.toBase58().slice(0, 8), r.signature || r);
+        console.log(
+          "borrow closed",
+          seed.toBase58?.()?.slice(0, 8) || String(seed).slice(0, 8),
+          r.signature || r
+        );
       } catch (e) {
         console.log(
           "borrow fail",
-          b.publicKey.toBase58().slice(0, 8),
-          e.message?.match(/Error Code: \w+/)?.[0] || e.message?.slice(0, 80)
+          seed.toBase58?.()?.slice(0, 8) || String(seed).slice(0, 8),
+          e.message?.match(/Error Code: \w+/)?.[0] || e.message?.slice(0, 120)
         );
       }
     }

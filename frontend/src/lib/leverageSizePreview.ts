@@ -183,7 +183,18 @@ export function maxLeverageFromBorrowHeadroom(params: {
   });
   // Omnipair V2 isolated leverage: size-band IM ∩ cash ∩ CPMM impact.
   // Tiny margin vs deep pool → high L; large margin / thin pool → lower L.
-  void params.protocol;
+  // Public-borrow CF must NOT flatten Dusk isolated opens (docs: leverage debt
+  // is isolated and does not share the public-borrow CF loop).
+  if (params.protocol === "v1") {
+    const cf = impactAwareBorrowCf({
+      reserveSol,
+      collateralSol: marginSol,
+      utilization: util,
+      fixedCfBps: params.snapshot.fixedCfBps,
+    });
+    const cfCeil = recursiveCfLeverageCeiling(cf);
+    return Math.max(1, Math.min(sizeFit, cfCeil));
+  }
   return Math.max(1, sizeFit);
 }
 

@@ -352,7 +352,10 @@ export default function TokenPositionsList({
     [local]
   );
 
-  const risk = useMemo(() => {
+  // V1-only combined PDA risk. Never apply to Dusk rows — leverage and borrow
+  // are isolated accounts (docs: leverage debt does not enter public market health).
+  const v1SharedRisk = useMemo(() => {
+    if (omnipairPoolSnapshot?.protocol === "dusk") return null;
     if (!onChain || !omnipairPoolSnapshot || !(spotSol > 0)) return null;
     return riskFromOnChainPosition({
       pos: onChain,
@@ -362,6 +365,8 @@ export default function TokenPositionsList({
       solUsd: usd,
     });
   }, [onChain, omnipairPoolSnapshot, spotSol, usd]);
+  /** @deprecated alias — prefer per-row isolation; kept for summary fallbacks */
+  const risk = v1SharedRisk;
 
   const displayTrades = useMemo(() => {
     if (tradeRows.length > 0) return tradeRows;
@@ -522,37 +527,46 @@ export default function TokenPositionsList({
     let value = 0;
     let pnl = 0;
     let exposure = 0;
+    const duskMarket = omnipairPoolSnapshot?.protocol === "dusk";
     for (const p of displayTrades) {
+      const duskRow = duskMarket || p.protocol === "dusk";
       const exec = executableTradePnlUsd({
         pos: p,
-        onChain,
+        onChain: duskRow ? null : onChain,
         snapshot: omnipairPoolSnapshot,
         spotSol,
         solUsd: usd,
         totalSupply: supply,
       });
       // Size = gross collateral notional; Value = equity (coll − debt).
-      // Equity can never exceed size.
+      // Never blend V1 shared PDA into Dusk isolated leverage equity.
+      const rowRisk = duskRow ? null : risk;
       const collUsd =
-        risk?.collateralUsd != null && risk.collateralUsd > 0
-          ? risk.collateralUsd
+        rowRisk?.collateralUsd != null && rowRisk.collateralUsd > 0
+          ? rowRisk.collateralUsd
           : tradeExposureUsd(p);
-      const debtUsd = risk?.debtUsd != null ? Math.max(0, risk.debtUsd) : 0;
+      const debtUsd = rowRisk?.debtUsd != null ? Math.max(0, rowRisk.debtUsd) : 0;
       const equityUsd =
-        risk != null
+        rowRisk != null
           ? Math.max(0, collUsd - debtUsd)
           : Math.min(exec.markUsd, collUsd > 0 ? collUsd : exec.markUsd);
       const sizeUsd = Math.max(collUsd, equityUsd);
       value += equityUsd;
       pnl +=
-        risk != null ? equityUsd - exec.entryUsd : exec.pnlUsd;
+        rowRisk != null ? equityUsd - exec.entryUsd : exec.pnlUsd;
       exposure += sizeUsd;
     }
     for (const p of displayLoans) {
+      const duskLoan = duskMarket || p.protocol === "dusk";
+      const loanRisk = duskLoan ? null : risk;
       const coll =
-        risk?.collateralUsd ??
+        loanRisk?.collateralUsd ??
         p.marginUi * (p.entrySpotSol || spotSol) * usd;
-      const debt = risk?.debtUsd ?? (p.borrowSolUi ?? 0) * usd;
+      const debt =
+        loanRisk?.debtUsd ??
+        (p.borrowSolUi ??
+          (p.debtRaw ? Number(BigInt(p.debtRaw)) / 1e9 : 0)) *
+          usd;
       const equity = Math.max(0, coll - debt);
       value += equity;
       exposure += Math.max(coll, equity);
@@ -611,13 +625,21 @@ export default function TokenPositionsList({
       };
       if (useDuskClose && p.positionId) {
         if (p.kind === "loan") {
+          const debtFromRaw =
+            p.debtRaw && BigInt(p.debtRaw) > BigInt(0)
+              ? Number(BigInt(p.debtRaw)) / 1e9
+              : undefined;
           const closed = await sendDuskCloseBorrowTx({
             connection,
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             wallet: wallet as any,
             snapshot: omnipairPoolSnapshot,
             positionId: new PublicKey(p.positionId),
-            debtSolUi: p.borrowSolUi ?? 0,
+            debtSolUi:
+              typeof p.borrowSolUi === "number" && p.borrowSolUi > 0
+                ? p.borrowSolUi
+                : debtFromRaw,
+            debtRaw: p.debtRaw,
           });
           result = {
             sigs: [closed.signature],
@@ -639,6 +661,12 @@ export default function TokenPositionsList({
             receivedSymbol: p.direction === "short" ? "TOKEN" : "SOL",
           };
         }
+      } else if (omnipairPoolSnapshot.protocol === "dusk") {
+        throw new Error(
+          p.kind === "loan"
+            ? "Missing Dusk borrow position id — reopen or refresh before closing"
+            : "Missing Dusk leverage position id — reopen or refresh before closing"
+        );
       } else {
         result = await sendOmnipairClosePositionTx({
           connection,
@@ -730,6 +758,14 @@ export default function TokenPositionsList({
 
   const onRepay = async (p: OpenLeveragePosition) => {
     if (!omnipairPoolSnapshot) return;
+    if (
+      p.protocol === "dusk" ||
+      omnipairPoolSnapshot.protocol === "dusk"
+    ) {
+      // Isolated Dusk borrow/leverage: full close is repay+withdraw in one tx.
+      await onClose(p);
+      return;
+    }
     const wallet = anchorWallet();
     if (!wallet) return;
     setBusyId(p.id);
@@ -756,6 +792,13 @@ export default function TokenPositionsList({
 
   const onWithdraw = async (p: OpenLeveragePosition) => {
     if (!omnipairPoolSnapshot) return;
+    if (
+      p.protocol === "dusk" ||
+      omnipairPoolSnapshot.protocol === "dusk"
+    ) {
+      toast.error("Use Close — Dusk withdraws collateral only after debt is cleared");
+      return;
+    }
     const wallet = anchorWallet();
     if (!wallet) return;
     setBusyId(p.id);
@@ -790,19 +833,23 @@ export default function TokenPositionsList({
   }
 
   const renderTradeRow = (p: OpenLeveragePosition) => {
+    const duskRow =
+      p.protocol === "dusk" || omnipairPoolSnapshot?.protocol === "dusk";
     const execMark = executableTradePnlUsd({
       pos: p,
-      onChain,
+      // Dusk leverage is a separate PDA — never mark it with the V1 shared account.
+      onChain: duskRow ? null : onChain,
       snapshot: omnipairPoolSnapshot,
       spotSol,
       solUsd: usd,
       totalSupply: supply,
     });
-    // Prefer on-chain equity (coll − debt). Never show equity above collateral size.
-    const collUsd = risk?.collateralUsd ?? 0;
-    const debtUsd = risk?.debtUsd ?? 0;
+    // Prefer on-chain equity (coll − debt) only for V1 shared PDA rows.
+    const rowRisk = duskRow ? null : risk;
+    const collUsd = rowRisk?.collateralUsd ?? 0;
+    const debtUsd = rowRisk?.debtUsd ?? 0;
     const equityFromRisk =
-      risk != null ? Math.max(0, collUsd - debtUsd) : 0;
+      rowRisk != null ? Math.max(0, collUsd - debtUsd) : 0;
     const markUsd =
       equityFromRisk > 0
         ? equityFromRisk
@@ -901,8 +948,8 @@ export default function TokenPositionsList({
               const markPriceUsd = spotSol > 0 ? spotSol * usd : 0;
               const markMcapUsd = markPriceUsd * supply;
               const liqPriceUsd =
-                risk?.liquidationSpotSol != null
-                  ? risk.liquidationSpotSol * usd
+                rowRisk?.liquidationSpotSol != null
+                  ? rowRisk.liquidationSpotSol * usd
                   : null;
               const liqMcapUsd =
                 liqPriceUsd != null ? liqPriceUsd * supply : null;
@@ -916,14 +963,14 @@ export default function TokenPositionsList({
                     <span
                       className={cn(
                         "font-medium",
-                        risk?.riskLabel === "High risk"
+                        rowRisk?.riskLabel === "High risk"
                           ? "text-red-400"
-                          : risk?.riskLabel === "Medium risk"
+                          : rowRisk?.riskLabel === "Medium risk"
                             ? "text-amber-300"
                             : "text-emerald-400"
                       )}
                     >
-                      {risk?.riskLabel ?? "—"}
+                      {rowRisk?.riskLabel ?? (duskRow ? "Isolated" : "—")}
                     </span>
                     {liqMcapUsd != null ? (
                       <span
@@ -941,9 +988,9 @@ export default function TokenPositionsList({
                       </span>
                     ) : null}
                   </div>
-                  {risk ? (
+                  {rowRisk ? (
                     <LiquidationBar
-                      toLiqPct={risk.toLiquidationPct}
+                      toLiqPct={rowRisk.toLiquidationPct}
                       liqMcapUsd={liqMcapUsd}
                       markMcapUsd={markMcapUsd}
                       direction={p.direction}
@@ -958,22 +1005,26 @@ export default function TokenPositionsList({
                     >
                       {busy ? "Closing…" : "Market close"}
                     </button>
-                    <button
-                      type="button"
-                      disabled={busy || !omnipairPoolSnapshot}
-                      className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-white/45 hover:bg-white/[0.06] hover:text-white/75 disabled:opacity-40"
-                      onClick={() => void onRepay(p)}
-                    >
-                      Repay only
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy || !omnipairPoolSnapshot}
-                      className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-white/45 hover:bg-white/[0.06] hover:text-white/75 disabled:opacity-40"
-                      onClick={() => void onWithdraw(p)}
-                    >
-                      Withdraw only
-                    </button>
+                    {!duskRow ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy || !omnipairPoolSnapshot}
+                          className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-white/45 hover:bg-white/[0.06] hover:text-white/75 disabled:opacity-40"
+                          onClick={() => void onRepay(p)}
+                        >
+                          Repay only
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy || !omnipairPoolSnapshot}
+                          className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-white/45 hover:bg-white/[0.06] hover:text-white/75 disabled:opacity-40"
+                          onClick={() => void onWithdraw(p)}
+                        >
+                          Withdraw only
+                        </button>
+                      </>
+                    ) : null}
                   </div>
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                     <MetaCell
@@ -1045,12 +1096,23 @@ export default function TokenPositionsList({
   };
 
   const renderLoanRow = (p: OpenLeveragePosition) => {
-    const owes = risk?.debtUsd ?? (p.borrowSolUi ?? 0) * usd;
+    const duskLoan =
+      p.protocol === "dusk" || omnipairPoolSnapshot?.protocol === "dusk";
+    // Never attribute V1 shared PDA debt/coll to an isolated Dusk borrow.
+    const loanRisk = duskLoan ? null : risk;
+    const owes = loanRisk?.debtUsd ?? (p.borrowSolUi ?? 0) * usd;
     const value =
-      risk?.collateralUsd ?? p.marginUi * (p.entrySpotSol || spotSol) * usd;
+      loanRisk?.collateralUsd ??
+      p.marginUi * (p.entrySpotSol || spotSol) * usd;
     const expanded = expandedId === p.id;
     const busy = busyId === p.id;
-    const borrowedSol = p.borrowSolUi ?? (risk ? risk.debtUsd / usd : 0);
+    const borrowedSol =
+      p.borrowSolUi ??
+      (p.debtRaw && BigInt(p.debtRaw) > BigInt(0)
+        ? Number(BigInt(p.debtRaw)) / 1e9
+        : loanRisk
+          ? loanRisk.debtUsd / usd
+          : 0);
 
     return (
       <div
@@ -1074,10 +1136,12 @@ export default function TokenPositionsList({
                   <span className="text-white/35">
                     · {formatUSD(Math.max(0, value))} coll.
                   </span>
-                  {risk ? (
+                  {loanRisk ? (
                     <span className="text-white/35">
-                      · {Math.round(risk.toLiquidationPct)}% buffer
+                      · {Math.round(loanRisk.toLiquidationPct)}% buffer
                     </span>
+                  ) : duskLoan ? (
+                    <span className="text-white/35">· isolated borrow</span>
                   ) : null}
                 </span>
               </span>
@@ -1104,8 +1168,8 @@ export default function TokenPositionsList({
             {(() => {
               const markMcapUsd = spotSol > 0 ? spotSol * usd * supply : 0;
               const liqPriceUsd =
-                risk?.liquidationSpotSol != null
-                  ? risk.liquidationSpotSol * usd
+                loanRisk?.liquidationSpotSol != null
+                  ? loanRisk.liquidationSpotSol * usd
                   : null;
               const liqMcapUsd =
                 liqPriceUsd != null ? liqPriceUsd * supply : null;
@@ -1115,14 +1179,14 @@ export default function TokenPositionsList({
                     <span
                       className={cn(
                         "font-medium",
-                        risk?.riskLabel === "High risk"
+                        loanRisk?.riskLabel === "High risk"
                           ? "text-red-400"
-                          : risk?.riskLabel === "Medium risk"
+                          : loanRisk?.riskLabel === "Medium risk"
                             ? "text-amber-300"
                             : "text-emerald-400"
                       )}
                     >
-                      {risk?.riskLabel ?? "—"}
+                      {loanRisk?.riskLabel ?? (duskLoan ? "Isolated" : "—")}
                     </span>
                     {liqMcapUsd != null ? (
                       <span
@@ -1140,31 +1204,44 @@ export default function TokenPositionsList({
                       </span>
                     ) : null}
                   </div>
-                  {risk ? (
+                  {loanRisk ? (
                     <LiquidationBar
-                      toLiqPct={risk.toLiquidationPct}
+                      toLiqPct={loanRisk.toLiquidationPct}
                       liqMcapUsd={liqMcapUsd}
                       markMcapUsd={markMcapUsd}
                       direction="borrow"
                     />
                   ) : null}
                   <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={busy || !omnipairPoolSnapshot}
-                      className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
-                      onClick={() => void onRepay(p)}
-                    >
-                      Repay debt
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy || !omnipairPoolSnapshot}
-                      className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
-                      onClick={() => void onWithdraw(p)}
-                    >
-                      Withdraw leftover
-                    </button>
+                    {duskLoan ? (
+                      <button
+                        type="button"
+                        disabled={busy || !omnipairPoolSnapshot}
+                        className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
+                        onClick={() => setCloseTarget(p)}
+                      >
+                        Close borrow (repay + withdraw)
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy || !omnipairPoolSnapshot}
+                          className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
+                          onClick={() => void onRepay(p)}
+                        >
+                          Repay debt
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy || !omnipairPoolSnapshot}
+                          className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white/80 hover:bg-white/[0.1] disabled:opacity-40"
+                          onClick={() => void onWithdraw(p)}
+                        >
+                          Withdraw leftover
+                        </button>
+                      </>
+                    )}
                   </div>
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                     <MetaCell

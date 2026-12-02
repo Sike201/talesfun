@@ -1229,15 +1229,29 @@ function LeveragePanel({
     utilization: borrowedSideUtil,
   });
   const poolProtocol = omnipairPoolSnapshot?.protocol ?? "v1";
+  // Empty margin: show a tiny-probe max (docs: small m → high L) so the slider
+  // is honest; never default to a hard 10× that snaps after the user types.
+  const probeTokenCashUi = omnipairPoolSnapshot
+    ? Number(
+        omnipairPoolSnapshot.cashReserveProjectRaw ??
+          omnipairPoolSnapshot.reserveProjectRaw
+      ) /
+      10 ** Math.max(0, omnipairPoolSnapshot.projectTokenDecimals || 6)
+    : 0;
   const maxLevRaw =
-    omnipairPoolSnapshot && marginNum > 0
+    omnipairPoolSnapshot
       ? maxLeverageFromBorrowHeadroom({
           direction,
-          marginUi: marginNum,
+          marginUi:
+            marginNum > 0
+              ? marginNum
+              : direction === "long"
+                ? Math.min(0.01, Math.max(0.001, cashReserveSol * 0.02 || 0.01))
+                : Math.max(1, probeTokenCashUi * 0.02 || 1),
           snapshot: omnipairPoolSnapshot,
           protocol: poolProtocol,
         })
-      : 10;
+      : 1;
   const maxLev = clampLeverage(maxLevRaw, maxLevRaw);
   const [leverage, setLeverage] = useState(() =>
     clampLeverage(Math.min(3, maxLev), maxLev)
@@ -1327,10 +1341,13 @@ function LeveragePanel({
     referenceDepthSol,
   });
 
+  // Dusk leverage is an isolated PDA — never mark it with the V1 shared user
+  // position (that account is public-borrow only and can include a separate loan).
+  const duskIsolated = poolProtocol === "dusk";
   const openMark = openPos
     ? executableTradePnlUsd({
         pos: openPos,
-        onChain: onChainPos,
+        onChain: duskIsolated ? null : onChainPos,
         snapshot: omnipairPoolSnapshot,
         spotSol: spot,
         solUsd: usd,
@@ -1372,6 +1389,7 @@ function LeveragePanel({
     fixedCfBps: omnipairPoolSnapshot?.fixedCfBps,
     walletTokens,
     walletSol,
+    protocol: poolProtocol,
   });
   const maxMargin = marginCap.maxMargin;
   /**
@@ -1435,6 +1453,12 @@ function LeveragePanel({
       const local = mine.find(p => (p.kind ?? "trade") === "trade");
       const activeLoan = mine.some(p => p.kind === "loan");
       setHasActiveLoan(activeLoan);
+      // Dusk: leverage + borrow are isolated PDAs. Skip V1 shared UserPosition
+      // hydrate so a public borrow never synthesizes / pollutes the leverage UI.
+      if (omnipairPoolSnapshot.protocol === "dusk") {
+        setOnChainPos(null);
+        return;
+      }
       try {
         const wallet = {
           publicKey: walletAdapter.publicKey,
@@ -1750,12 +1774,20 @@ function LeveragePanel({
       };
       if (useDuskClose && stored?.positionId) {
         if (isLoan) {
+          const debtFromRaw =
+            stored.debtRaw && BigInt(stored.debtRaw) > BigInt(0)
+              ? Number(BigInt(stored.debtRaw)) / 1e9
+              : undefined;
           const closed = await sendDuskCloseBorrowTx({
             connection,
             wallet,
             snapshot: omnipairPoolSnapshot,
             positionId: new PublicKey(stored.positionId),
-            debtSolUi: stored.borrowSolUi ?? closing.marginUi * spot,
+            debtSolUi:
+              typeof stored.borrowSolUi === "number" && stored.borrowSolUi > 0
+                ? stored.borrowSolUi
+                : debtFromRaw,
+            debtRaw: stored.debtRaw,
           });
           result = {
             sigs: [closed.signature],

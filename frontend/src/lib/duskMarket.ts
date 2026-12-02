@@ -203,6 +203,10 @@ export async function fetchDuskPoolSnapshot(
     const quoteCash = bn(market.quoteSide.reserves.cashReserve ?? 0);
     const baseLive = bn(market.baseSide.reserves.liveReserve ?? 0);
     const quoteLive = bn(market.quoteSide.reserves.liveReserve ?? 0);
+    // Utilization counts public (fixed*) + isolated leverage debt (docs).
+    // Public-only health for new borrows uses fixed* — expose both.
+    const fixedBase = bn(market.debt?.fixedBasePrincipal ?? 0);
+    const fixedQuote = bn(market.debt?.fixedQuotePrincipal ?? 0);
     const isolBase = bn(market.debt?.isolatedBasePrincipal ?? 0);
     const isolQuote = bn(market.debt?.isolatedQuotePrincipal ?? 0);
     const levBaseColl = bn(market.debt?.leverageBaseCollateral ?? 0);
@@ -223,8 +227,12 @@ export async function fetchDuskPoolSnapshot(
       : baseLive > BigInt(0)
         ? baseLive
         : BigInt(reserveSolRaw);
-    const debtProjectRaw = projectIsBase ? isolBase : isolQuote;
-    const debtSolRaw = projectIsBase ? isolQuote : isolBase;
+    const publicDebtProjectRaw = projectIsBase ? fixedBase : fixedQuote;
+    const publicDebtSolRaw = projectIsBase ? fixedQuote : fixedBase;
+    const isolDebtProjectRaw = projectIsBase ? isolBase : isolQuote;
+    const isolDebtSolRaw = projectIsBase ? isolQuote : isolBase;
+    const debtProjectRaw = publicDebtProjectRaw + isolDebtProjectRaw;
+    const debtSolRaw = publicDebtSolRaw + isolDebtSolRaw;
     const utilSol =
       virtSolRaw > BigInt(0) ? Number(debtSolRaw) / Number(virtSolRaw) : 0;
     const utilProj =
@@ -265,6 +273,9 @@ export async function fetchDuskPoolSnapshot(
         cashReserveSolRaw: cashSolRaw.toString(),
         totalDebtProjectRaw: debtProjectRaw.toString(),
         totalDebtSolRaw: debtSolRaw.toString(),
+        /** Public-borrow debt only (excludes isolated leverage) — market health gate. */
+        publicDebtProjectRaw: publicDebtProjectRaw.toString(),
+        publicDebtSolRaw: publicDebtSolRaw.toString(),
         utilizationSol: Math.min(1, Math.max(0, utilSol)),
         utilizationProject: Math.min(1, Math.max(0, utilProj)),
         leverageQuoteCollateralSol: levQuoteSol,
@@ -430,7 +441,11 @@ export async function sendDuskAddLiquidityTx(params: {
     quoteDepositAmount: quoteRaw.toString(),
     minSrlpAmount: minSrlp.toString(),
   });
-  return sendLegacy(connection, wallet, [...setup, ...tx.instructions]);
+  return sendLegacy(connection, wallet, [
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+    ...setup,
+    ...tx.instructions,
+  ]);
 }
 
 async function releaseReserves(
@@ -606,6 +621,8 @@ export async function graduateToDuskMarket(params: {
     emaHalfLifeMs: 60_000,
     directionalEmaHalfLifeMs: 60_000,
     curveDepthEmaHalfLifeMs: 60_000,
+    // Docs: daily public-borrow budget ≤ 30% of conservative depth.
+    maxDailyBorrowBps: 3_000,
   });
   const symbol = ticker.replace(/[^A-Za-z0-9]/g, "").slice(0, 8) || "TOKEN";
   const paramsHash = await deriveMarketParamsHash({
@@ -1186,34 +1203,308 @@ export async function sendDuskBorrowTx(params: {
   };
 }
 
+export type DuskBorrowDebtSide = "base" | "quote";
+
 /**
- * Close a Dusk borrow: repay SOL debt, then withdraw all collateral.
- * One Phantom signature when wallet has enough wSOL/SOL for the repay.
+ * Resolve live Dusk public-borrow debt atoms (incl. interest) from the position.
+ * Detects base vs quote debt so closes work for either collateral/debt orientation.
  */
-export async function sendDuskCloseBorrowTx(params: {
+export async function resolveDuskBorrowDebt(params: {
+  connection: Connection;
+  wallet: AnchorWallet;
+  market: PublicKey | string;
+  owner: PublicKey;
+  positionId: PublicKey;
+}): Promise<{ side: DuskBorrowDebtSide; debtRaw: bigint; debtUi: number; decimals: number }> {
+  const dusk = duskFor(params.connection, params.wallet);
+  const marketPk =
+    params.market instanceof PublicKey
+      ? params.market
+      : new PublicKey(params.market);
+  const [borrowPosition] = deriveBorrowPositionAddress(
+    marketPk,
+    params.owner,
+    params.positionId
+  );
+  const [pos, market] = await Promise.all([
+    dusk.get.borrowPosition(borrowPosition),
+    dusk.get.market(marketPk),
+  ]);
+  const quoteShares = BigInt(
+    (pos as { fixedQuoteShares?: { toString(): string } }).fixedQuoteShares?.toString?.() ??
+      "0"
+  );
+  const baseShares = BigInt(
+    (pos as { fixedBaseShares?: { toString(): string } }).fixedBaseShares?.toString?.() ??
+      "0"
+  );
+  const quoteIndex = BigInt(
+    (market.debt as { quoteBorrowIndexNad?: { toString(): string } })
+      .quoteBorrowIndexNad?.toString?.() ?? "1000000000"
+  );
+  const baseIndex = BigInt(
+    (market.debt as { baseBorrowIndexNad?: { toString(): string } })
+      .baseBorrowIndexNad?.toString?.() ?? "1000000000"
+  );
+  const quotePrincipal = BigInt(
+    (pos as { fixedQuotePrincipal?: { toString(): string } }).fixedQuotePrincipal?.toString?.() ??
+      "0"
+  );
+  const basePrincipal = BigInt(
+    (pos as { fixedBasePrincipal?: { toString(): string } }).fixedBasePrincipal?.toString?.() ??
+      "0"
+  );
+  const quoteDebt =
+    quoteShares > BigInt(0)
+      ? (quoteShares * quoteIndex) / BigInt(1_000_000_000)
+      : quotePrincipal;
+  const baseDebt =
+    baseShares > BigInt(0)
+      ? (baseShares * baseIndex) / BigInt(1_000_000_000)
+      : basePrincipal;
+  // Prefer the side with outstanding debt; quote (SOL) is the common UI path.
+  if (quoteDebt > BigInt(0) && quoteDebt >= baseDebt) {
+    return { side: "quote", debtRaw: quoteDebt, debtUi: Number(quoteDebt) / 1e9, decimals: 9 };
+  }
+  if (baseDebt > BigInt(0)) {
+    const decimals = Number(market.baseSide.assetDecimals ?? 9);
+    return {
+      side: "base",
+      debtRaw: baseDebt,
+      debtUi: Number(baseDebt) / 10 ** decimals,
+      decimals,
+    };
+  }
+  return { side: "quote", debtRaw: BigInt(0), debtUi: 0, decimals: 9 };
+}
+
+/** @deprecated Prefer resolveDuskBorrowDebt — quote/SOL debt UI helper. */
+export async function resolveDuskBorrowDebtSolUi(params: {
+  connection: Connection;
+  wallet: AnchorWallet;
+  market: PublicKey | string;
+  owner: PublicKey;
+  positionId: PublicKey;
+}): Promise<number> {
+  const d = await resolveDuskBorrowDebt(params);
+  if (d.side !== "quote") return 0;
+  return d.debtUi;
+}
+
+/**
+ * Public borrow with SOL collateral → project-token debt.
+ * Uses the base-side daily borrow bucket (independent of quote/SOL budget).
+ * Isolated from leverage — separate PDA.
+ */
+export async function sendDuskBorrowAgainstSolTx(params: {
   connection: Connection;
   wallet: AnchorWallet;
   snapshot: OmnipairPoolSnapshot;
-  positionId: PublicKey;
-  /** Indexed debt in SOL UI — used to size the repay wrap. */
-  debtSolUi: number;
-}): Promise<{ signature: string }> {
-  const { connection, wallet, snapshot, positionId, debtSolUi } = params;
+  collateralSolUi: number;
+  borrowTokenUi: number;
+}): Promise<{
+  signature: string;
+  positionId: string;
+  borrowPosition: string;
+  addedCollateralRaw: bigint;
+  borrowedTokenUi: number;
+  debtRaw: bigint;
+}> {
+  const { connection, wallet, snapshot, collateralSolUi, borrowTokenUi } = params;
   const owner = wallet.publicKey;
+  if (!(collateralSolUi > 0)) throw new Error("Enter SOL collateral");
+  if (!(borrowTokenUi > 0)) throw new Error("Borrow amount too small");
+
   const dusk = duskFor(connection, wallet);
   const market = await dusk.get.market(snapshot.pair);
   const baseMint = asPubkey(market.baseSide.assetMint);
   const quoteMint = asPubkey(market.quoteSide.assetMint);
   const projectMint = snapshot.projectMint;
   const projectIsBase = baseMint.equals(projectMint);
-  const collateralMint = projectMint;
-  const debtMint = projectIsBase ? quoteMint : baseMint;
+  const collateralMint = NATIVE_MINT;
+  const debtMint = projectMint;
+  if (!quoteMint.equals(NATIVE_MINT) && !baseMint.equals(NATIVE_MINT)) {
+    throw new Error("Market has no WSOL side");
+  }
+  if (!projectIsBase && !baseMint.equals(NATIVE_MINT)) {
+    // Standard Tales markets: project=base, SOL=quote.
+  }
+
+  const collRaw = BigInt(Math.floor(collateralSolUi * 1e9));
+  const borrowRaw = BigInt(
+    Math.floor(borrowTokenUi * 10 ** snapshot.projectTokenDecimals)
+  );
+  if (collRaw <= BigInt(0) || borrowRaw <= BigInt(0)) {
+    throw new Error("Amounts too small");
+  }
+
+  const positionId = Keypair.generate().publicKey;
+  const [borrowPosition] = deriveBorrowPositionAddress(
+    snapshot.pair,
+    owner,
+    positionId
+  );
+
+  const setup: TransactionInstruction[] = [];
+  const ownerCollAta = getAssociatedTokenAddressSync(
+    collateralMint,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  const ownerDebtAta = getAssociatedTokenAddressSync(
+    debtMint,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  if (!(await connection.getAccountInfo(ownerCollAta))) {
+    setup.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerCollAta,
+        owner,
+        collateralMint,
+        TOKEN_PROGRAM_ID
+      )
+    );
+  }
+  if (!(await connection.getAccountInfo(ownerDebtAta))) {
+    setup.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerDebtAta,
+        owner,
+        debtMint,
+        TOKEN_PROGRAM_ID
+      )
+    );
+  }
+  // Wrap SOL into wSOL for collateral deposit.
+  {
+    let existing = BigInt(0);
+    try {
+      existing = BigInt(
+        (await connection.getTokenAccountBalance(ownerCollAta)).value.amount
+      );
+    } catch {
+      existing = BigInt(0);
+    }
+    const need = collRaw > existing ? collRaw - existing : BigInt(0);
+    if (need > BigInt(0)) {
+      setup.push(
+        SystemProgram.transfer({
+          fromPubkey: owner,
+          toPubkey: ownerCollAta,
+          lamports: Number(need),
+        })
+      );
+      setup.push(createSyncNativeInstruction(ownerCollAta));
+    }
+  }
+
+  const depositIx = await dusk.write.depositCollateralInstruction({
+    market: snapshot.pair,
+    owner,
+    positionId,
+    borrowPosition,
+    assetMint: collateralMint,
+    ownerAssetAccount: ownerCollAta,
+    depositAmount: collRaw.toString(),
+  });
+  const borrowIx = await dusk.write.buildBorrowInstruction({
+    market: snapshot.pair,
+    owner,
+    positionId,
+    borrowPosition,
+    debtAssetMint: debtMint,
+    collateralAssetMint: collateralMint,
+    borrowAmount: borrowRaw.toString(),
+    minDebtAmountOut: "1",
+    ownerDebtAccount: ownerDebtAta,
+  });
+
+  const signature = await sendLegacy(connection, wallet, [
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+    ...setup,
+    depositIx,
+    borrowIx,
+  ]);
+
+  return {
+    signature,
+    positionId: positionId.toBase58(),
+    borrowPosition: borrowPosition.toBase58(),
+    addedCollateralRaw: collRaw,
+    borrowedTokenUi: Number(borrowRaw) / 10 ** snapshot.projectTokenDecimals,
+    debtRaw: borrowRaw,
+  };
+}
+
+/**
+ * Close a Dusk borrow: repay debt (base or quote), then withdraw all collateral.
+ * One Phantom signature. Isolated from leverage — separate PDA.
+ */
+export async function sendDuskCloseBorrowTx(params: {
+  connection: Connection;
+  wallet: AnchorWallet;
+  snapshot: OmnipairPoolSnapshot;
+  positionId: PublicKey;
+  /** Indexed debt in SOL UI — used to size the repay wrap. Optional; fetched on-chain when missing. */
+  debtSolUi?: number;
+  /** Raw debt atoms from local open record — floor/fallback only. */
+  debtRaw?: string;
+}): Promise<{ signature: string }> {
+  const { connection, wallet, snapshot, positionId } = params;
+  const owner = wallet.publicKey;
+  const dusk = duskFor(connection, wallet);
+  const market = await dusk.get.market(snapshot.pair);
+  const baseMint = asPubkey(market.baseSide.assetMint);
+  const quoteMint = asPubkey(market.quoteSide.assetMint);
 
   const [borrowPosition] = deriveBorrowPositionAddress(
     snapshot.pair,
     owner,
     positionId
   );
+
+  // Live debt side + amount (includes interest). Hints are floors only.
+  let side: DuskBorrowDebtSide = "quote";
+  let debtRaw = BigInt(0);
+  let decimals = 9;
+  try {
+    const live = await resolveDuskBorrowDebt({
+      connection,
+      wallet,
+      market: snapshot.pair,
+      owner,
+      positionId,
+    });
+    side = live.side;
+    debtRaw = live.debtRaw;
+    decimals = live.decimals;
+  } catch {
+    /* fall through to hints */
+  }
+  if (params.debtRaw && BigInt(params.debtRaw) > debtRaw) {
+    debtRaw = BigInt(params.debtRaw);
+  }
+  if (
+    debtRaw <= BigInt(0) &&
+    typeof params.debtSolUi === "number" &&
+    params.debtSolUi > 0
+  ) {
+    debtRaw = BigInt(Math.floor(params.debtSolUi * 1e9));
+    side = "quote";
+    decimals = 9;
+  }
+  if (debtRaw <= BigInt(0)) {
+    throw new Error("Could not resolve borrow debt to repay — refresh and retry");
+  }
+
+  const debtMint = side === "quote" ? quoteMint : baseMint;
+  // Collateral is the other asset; withdrawAll returns both vaults anyway.
+  const collateralMint = side === "quote" ? baseMint : quoteMint;
 
   const ownerDebtAta = getAssociatedTokenAddressSync(
     debtMint,
@@ -1261,8 +1552,8 @@ export async function sendDuskCloseBorrowTx(params: {
   }
 
   // Pad repay slightly for interest accrual between quote and land.
-  const repayUi = Math.max(debtSolUi * 1.002, debtSolUi + 0.00001);
-  const repayRaw = BigInt(Math.floor(repayUi * 1e9));
+  const pad = debtRaw / BigInt(500) + BigInt(1); // ~0.2% + 1 atom
+  const repayRaw = debtRaw + pad;
   if (debtMint.equals(NATIVE_MINT) && repayRaw > BigInt(0)) {
     let existing = BigInt(0);
     try {
@@ -1309,6 +1600,7 @@ export async function sendDuskCloseBorrowTx(params: {
   });
 
   const signature = await sendLegacy(connection, wallet, [
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
     ...setup,
     repayIx,
     withdrawIx,

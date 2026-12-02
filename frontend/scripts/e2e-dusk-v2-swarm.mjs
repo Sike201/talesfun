@@ -65,9 +65,10 @@ import { upsertCanonicalTrade } from "../src/lib/persistCanonicalTrade.ts";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const OUT = path.join(ROOT, ".e2e-tmp/dusk-v2-swarm-report.json");
-const TRADER_COUNT = Math.max(4, Math.min(12, Number(process.env.TRADER_COUNT || "4")));
+const TRADER_COUNT = Math.max(0, Math.min(12, Number(process.env.TRADER_COUNT || "4")));
 const SEED_SOL = Number(process.env.SEED_SOL || "0.35");
 const FUND_EACH = Number(process.env.FUND_EACH || "0.05");
+const SKIP_SWARM = process.env.SKIP_SWARM === "1" || TRADER_COUNT === 0;
 
 process.env.DUSK_PROGRAM_ID =
   process.env.DUSK_PROGRAM_ID ||
@@ -220,8 +221,8 @@ async function createMintAndMarket(connection, payer) {
     emaHalfLifeMs: 60_000,
     directionalEmaHalfLifeMs: 60_000,
     curveDepthEmaHalfLifeMs: 60_000,
-    // E2E: allow larger same-day borrows than the 20% default.
-    maxDailyBorrowBps: 10_000,
+    // Docs cap daily borrow budget at 30% of conservative depth.
+    maxDailyBorrowBps: 3_000,
   });
   const paramsHash = await deriveMarketParamsHash({
     namespace: "higher.run",
@@ -493,8 +494,8 @@ async function main() {
   console.log("payer SOL", bal0, "dusk", process.env.DUSK_PROGRAM_ID);
   const reusing = !!(process.env.REUSE_MARKET && process.env.REUSE_MINT);
   const needSol = reusing
-    ? TRADER_COUNT * FUND_EACH + 0.25
-    : SEED_SOL + TRADER_COUNT * FUND_EACH + 0.45;
+    ? (SKIP_SWARM ? 0.12 : TRADER_COUNT * FUND_EACH + 0.25)
+    : SEED_SOL + (SKIP_SWARM ? 0.12 : TRADER_COUNT * FUND_EACH + 0.45);
   if (bal0 < needSol) {
     throw new Error(
       `Need ~${needSol.toFixed(2)} SOL for seed+traders, have ${bal0.toFixed(3)}`
@@ -794,6 +795,9 @@ async function main() {
   }
 
   // Swarm traders
+  if (SKIP_SWARM) {
+    console.log("6) skip swarm (SKIP_SWARM/TRADER_COUNT=0)");
+  } else {
   console.log("6) swarm", TRADER_COUNT, "traders…");
   const traders = Array.from({ length: TRADER_COUNT }, () => Keypair.generate());
   const fundEach = FUND_EACH;
@@ -1023,6 +1027,8 @@ async function main() {
       TRADER_COUNT / 2,
     stats,
   });
+  } // end !SKIP_SWARM
+
   report.finishedAt = new Date().toISOString();
   const required = [
     "snapshot_dusk",
@@ -1031,7 +1037,7 @@ async function main() {
     "open_fat_long",
     "open_short",
     "borrow",
-    "swarm_activity",
+    ...(SKIP_SWARM ? [] : ["swarm_activity"]),
   ];
   report.ok = required.every(
     id => report.checks.find(c => c.id === id)?.ok === true

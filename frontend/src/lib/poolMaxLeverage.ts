@@ -330,6 +330,8 @@ export type PoolMarginCapsInput = {
   cashReserveProjectUi?: number;
   utilization?: number;
   fixedCfBps?: number | null;
+  /** Dusk isolated leverage: skip public-borrow CF flatten on margin caps. */
+  protocol?: "dusk" | "v1";
 };
 
 /**
@@ -365,6 +367,9 @@ export function poolMaxMarginUi(input: PoolMarginCapsInput): {
   const lev = Math.max(MIN_LEVERAGE, leverage);
   const borrowFraction = Math.max(0, lev - 1) / lev;
   const isOneX = borrowFraction < 1e-8;
+  const dusk = input.protocol === "dusk";
+  // Isolated leverage borrows against cash headroom, not public-borrow CF.
+  const cfCap = dusk ? 0.95 : safeCf;
 
   if (direction === "long") {
     const walletCap = Math.max(0, walletSol - 0.05);
@@ -379,15 +384,20 @@ export function poolMaxMarginUi(input: PoolMarginCapsInput): {
         reason: "1.0x SOL margin · capped vs SOL reserve (impact CF)",
       };
     }
-    const bf = Math.min(borrowFraction, safeCf);
-    const maxBorrowSol = Math.max(0, cashSol * BORROW_CASH_FRAC);
+    const bf = Math.min(borrowFraction, cfCap);
+    const maxBorrowSol = Math.max(
+      0,
+      cashSol * (dusk ? Math.min(0.9, BORROW_CASH_FRAC * 3.2) : BORROW_CASH_FRAC)
+    );
     const fromBorrow = bf > 0 ? maxBorrowSol / (bf * 0.9) : 0;
     const maxMargin = Math.min(walletCap, impactSol, fromBorrow);
     return {
       maxMargin,
-      safeCf,
+      safeCf: dusk ? cfCap : safeCf,
       borrowFraction,
-      reason: "min(wallet SOL, reserve impact, available SOL cash)",
+      reason: dusk
+        ? "min(wallet SOL, reserve impact, isolated SOL cash headroom)"
+        : "min(wallet SOL, reserve impact, available SOL cash)",
     };
   }
 
@@ -396,7 +406,9 @@ export function poolMaxMarginUi(input: PoolMarginCapsInput): {
     reserveProjectUi > 0
       ? reserveProjectUi * IMPACT_COLLATERAL_FRAC
       : walletCap;
-  const shortCf = Math.min(safeCf * 0.85, MAX_BORROW_CF);
+  const shortCf = dusk
+    ? 0.95
+    : Math.min(safeCf * 0.85, MAX_BORROW_CF);
   if (isOneX) {
     const maxMargin = Math.min(walletCap, impactTok);
     return {
@@ -407,13 +419,18 @@ export function poolMaxMarginUi(input: PoolMarginCapsInput): {
     };
   }
   const bf = Math.min(borrowFraction, shortCf);
-  const maxBorrowTokens = cashProj > 0 ? cashProj * BORROW_CASH_FRAC : 0;
+  const maxBorrowTokens =
+    cashProj > 0
+      ? cashProj * (dusk ? Math.min(0.9, BORROW_CASH_FRAC * 3.2) : BORROW_CASH_FRAC)
+      : 0;
   const fromBorrow = bf > 0 ? maxBorrowTokens / (bf * 0.85) : 0;
   const maxMargin = Math.min(walletCap, impactTok, fromBorrow);
   return {
     maxMargin,
     safeCf: shortCf,
     borrowFraction,
-    reason: "min(wallet tokens, reserve impact, available token cash)",
+    reason: dusk
+      ? "min(wallet tokens, reserve impact, isolated token cash headroom)"
+      : "min(wallet tokens, reserve impact, available token cash)",
   };
 }

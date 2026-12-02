@@ -90,15 +90,21 @@ export function upsertOpenPosition(
     positionId: pos.positionId,
     protocol: pos.protocol,
   };
-  const rest = readAll().filter(
-    p =>
-      !(
-        p.mint === row.mint &&
-        p.wallet === row.wallet &&
-        p.direction === row.direction &&
-        (p.kind ?? "trade") === kind
-      )
-  );
+  // Keep borrow vs leverage isolated in storage. Prefer positionId when present so
+  // multiple Dusk PDAs of the same kind don't clobber each other.
+  const rest = readAll().filter(p => {
+    if (row.positionId && p.positionId) {
+      return p.positionId !== row.positionId;
+    }
+    if (row.id && p.id === row.id) return false;
+    return !(
+      p.mint === row.mint &&
+      p.wallet === row.wallet &&
+      p.direction === row.direction &&
+      (p.kind ?? "trade") === kind &&
+      !p.positionId
+    );
+  });
   writeAll([row, ...rest]);
   if (typeof window !== "undefined") {
     window.dispatchEvent(
@@ -116,8 +122,14 @@ export function dismissOpenPosition(id: string) {
 }
 
 /**
- * Mark-to-market position value (USD). Leverage stays fixed.
- * marginUi units: long = SOL (quote), short = project tokens (base) — Dusk funding.
+ * Mark-to-market **equity** (USD), not notional.
+ *
+ * Omnipair isolated leverage: entry equity ≈ margin m; at spot ratio r = spot/entry,
+ * equity ≈ m · (1 + L · (r − 1)) for longs and m · (1 + L · (1 − r)) for shorts
+ * (idealised; fees/impact omitted). Cost basis is margin, so PnL% matches the move
+ * amplified by L — never inflate entry by L (that made PnL look L× too large).
+ *
+ * marginUi: long = SOL (quote), short = project tokens (base).
  */
 export function markPositionValueUsd(
   pos: Pick<
@@ -126,13 +138,18 @@ export function markPositionValueUsd(
   >,
   spotSol: number
 ): { entryUsd: number; markUsd: number } {
+  const L = Math.max(1, pos.leverage || 1);
+  const solUsd = pos.entrySolUsd > 0 ? pos.entrySolUsd : 0;
   const entryUsd =
     pos.direction === "long"
-      ? pos.marginUi * pos.entrySolUsd * pos.leverage
-      : pos.marginUi * pos.entrySpotSol * pos.entrySolUsd * pos.leverage;
+      ? pos.marginUi * solUsd
+      : pos.marginUi * Math.max(0, pos.entrySpotSol) * solUsd;
   const ratio =
     pos.entrySpotSol > 0 && spotSol > 0 ? spotSol / pos.entrySpotSol : 1;
-  const markUsd =
-    pos.direction === "long" ? entryUsd * ratio : entryUsd * (2 - ratio);
+  const equityMult =
+    pos.direction === "long"
+      ? 1 + L * (ratio - 1)
+      : 1 + L * (1 - ratio);
+  const markUsd = entryUsd * equityMult;
   return { entryUsd, markUsd: Math.max(0, markUsd) };
 }
