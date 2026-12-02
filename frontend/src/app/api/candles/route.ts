@@ -13,14 +13,43 @@ import {
   getIndexerRpcConnection,
   indexOmnipairSwapsForMint,
 } from "@/lib/omnipairIndexer";
+import { priceSolFromRawDecimals } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
 const MAX_ROWS = 25_000;
+const TOKEN_DECIMALS = 9;
+const SWAP_SIDES = new Set(["buy", "sell"]);
 
 const INTERVAL_HELP =
   "interval must be one of: 1m, 5m, 15m, 30m, 1h, 4h, 6h, 24h, 1w — or use auto=1";
+
+type ChartTradeRow = {
+  timestamp: string;
+  price_sol: number;
+  sol_amount_raw: string;
+  token_amount_raw?: string | null;
+  side?: string | null;
+};
+
+/** Execution price from raw amounts. Ignores a stored price that used 6 decimals. */
+function chartPriceSol(row: ChartTradeRow): number {
+  const derived = priceSolFromRawDecimals(
+    row.sol_amount_raw || "0",
+    row.token_amount_raw || "0",
+    TOKEN_DECIMALS
+  );
+  if (derived > 0) return derived;
+  const stored = Number(row.price_sol);
+  return Number.isFinite(stored) && stored > 0 ? stored : 0;
+}
+
+function isSwapRow(row: ChartTradeRow): boolean {
+  const side = row.side?.trim();
+  if (!side) return true;
+  return SWAP_SIDES.has(side);
+}
 
 /**
  * GET /api/candles?mint=<base58>&interval=… * GET /api/candles?mint=<base58>&auto=1 — picks interval from trade time span, aggregates once.
@@ -53,32 +82,37 @@ export async function GET(request: NextRequest) {
 
   const started = Date.now();
   try {
-    let rows: { timestamp: string; price_sol: number; sol_amount_raw: string }[] =
-      [];
+    let rows: ChartTradeRow[] = [];
     let source: "supabase" | "local" | "merged" | "chain" = "supabase";
 
     const local = listLocalTrades(mint).map((t) => ({
       timestamp: t.timestamp,
       price_sol: t.price_sol,
       sol_amount_raw: t.sol_amount_raw,
+      token_amount_raw: t.token_amount_raw,
+      side: t.side,
     }));
 
     // Prefer warm Supabase — charts should not wait on RPC when DB is populated.
     try {
       const { data, error } = await supabaseAdmin
         .from("trades")
-        .select("timestamp, price_sol, sol_amount_raw")
+        .select("timestamp, price_sol, sol_amount_raw, token_amount_raw, side")
         .eq("mint", mint)
         .order("timestamp", { ascending: true })
         .limit(Math.min(MAX_ROWS, 5_000));
       if (error) {
         console.warn("[candles] Supabase error", mint, error.message);
       } else if (data && data.length > 0) {
-        const byTs = new Map<string, (typeof rows)[number]>();
+        const byKey = new Map<string, ChartTradeRow>();
         for (const r of [...data, ...local]) {
-          byTs.set(`${r.timestamp}:${r.price_sol}:${r.sol_amount_raw}`, r);
+          const row = r as ChartTradeRow;
+          byKey.set(
+            `${row.timestamp}:${row.sol_amount_raw}:${row.token_amount_raw}:${row.side}`,
+            row
+          );
         }
-        rows = [...byTs.values()];
+        rows = [...byKey.values()];
         source = local.length > 0 ? "merged" : "supabase";
       } else if (local.length > 0) {
         rows = local;
@@ -91,6 +125,11 @@ export async function GET(request: NextRequest) {
         source = "local";
       }
     }
+
+    rows = rows.filter(isSwapRow).map((row) => ({
+      ...row,
+      price_sol: chartPriceSol(row),
+    })).filter((row) => row.price_sol > 0);
 
     rows = [...rows].sort(
       (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
@@ -110,11 +149,16 @@ export async function GET(request: NextRequest) {
           }
         );
         if (indexed.trades.length > 0) {
-          rows = indexed.trades.map((t) => ({
-            timestamp: t.timestamp,
-            price_sol: t.price_sol,
-            sol_amount_raw: t.sol_amount_raw,
-          }));
+          rows = indexed.trades
+            .filter((t) => isSwapRow(t))
+            .map((t) => ({
+              timestamp: t.timestamp,
+              price_sol: chartPriceSol(t),
+              sol_amount_raw: t.sol_amount_raw,
+              token_amount_raw: t.token_amount_raw,
+              side: t.side,
+            }))
+            .filter((t) => t.price_sol > 0);
           source = "chain";
           rows = [...rows].sort(
             (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)

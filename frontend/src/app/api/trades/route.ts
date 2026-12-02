@@ -37,13 +37,12 @@ export async function POST(request: NextRequest) {
     const token_amount_raw =
       typeof body.token_amount_raw === "string" ? body.token_amount_raw.trim() : "";
     const wallet = typeof body.wallet === "string" ? body.wallet.trim() : "";
-    let price_sol =
-      typeof body.price_sol === "number" && Number.isFinite(body.price_sol)
-        ? body.price_sol
-        : Number(body.price_sol);
-    if (!Number.isFinite(price_sol)) {
-      price_sol = priceSolFromRaw(sol_amount_raw, token_amount_raw);
-      console.log("[higher.run] /api/trades: derived price_sol from raw (finite fallback)");
+    let price_sol = priceSolFromRaw(sol_amount_raw, token_amount_raw);
+    if (!(price_sol > 0)) {
+      price_sol =
+        typeof body.price_sol === "number" && Number.isFinite(body.price_sol)
+          ? body.price_sol
+          : Number(body.price_sol);
     }
 
     if (

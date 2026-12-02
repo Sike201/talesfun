@@ -127,8 +127,8 @@ export function formatPairAge(date: Date): string {
 }
 
 /**
- * SOL per token from raw lamports and token base units (6 decimals).
- * Use instead of BN.toNumber() ratios so large trades never yield NaN/Infinity.
+ * SOL per token from raw lamports and token base units.
+ * `tokenDecimals` is the mint decimals (9 for every launchpad token).
  */
 export function priceSolFromRawDecimals(
   solLamportsRaw: string,
@@ -149,18 +149,10 @@ export function priceSolFromRawDecimals(
   }
 }
 
+/**
+ * SOL per UI token. Launchpad mints are 9 decimals (same as WSOL).
+ * The old 6-decimal ratio plotted bonding charts ~1000× below the live curve.
+ */
 export function priceSolFromRaw(solLamportsRaw: string, tokenRaw: string): number {
-  try {
-    const sol = BigInt(solLamportsRaw || "0");
-    const tok = BigInt(tokenRaw || "0");
-    if (tok === BigInt(0)) return 0;
-    const num = sol * BigInt(1_000_000);
-    const den = tok * BigInt(1_000_000_000);
-    const n = Number(num);
-    const d = Number(den);
-    if (!Number.isFinite(n) || !Number.isFinite(d) || d === 0) return 0;
-    return n / d;
-  } catch {
-    return 0;
-  }
+  return priceSolFromRawDecimals(solLamportsRaw, tokenRaw, 9);
 }
