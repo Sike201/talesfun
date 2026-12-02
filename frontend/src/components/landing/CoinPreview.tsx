@@ -9,6 +9,8 @@ type Props = {
   description: string;
   imagePreview: string;
   launchFeeSol?: string | null;
+  /** Rent locked in the mint, vault, and metadata. Not sent to the treasury. */
+  accountRentSol?: string | null;
   /** @deprecated Creator fees removed — kept for call-site compat. */
   creatorFeePct?: number;
   curveFeePct?: number;
@@ -21,6 +23,7 @@ export default function CoinPreview({
   description,
   imagePreview,
   launchFeeSol,
+  accountRentSol,
   curveFeePct = 1,
   swapFeePct = 0.3,
 }: Props) {
@@ -95,12 +98,20 @@ export default function CoinPreview({
                 {swapFeePct.toFixed(2)}%
               </p>
             </div>
-            <div className="col-span-2">
+            <div>
               <p className="text-[11px] text-white/35">Launch fee</p>
               <p className="mt-0.5 text-[13px] font-medium tabular-nums text-white/85">
                 {feeLabel}
               </p>
             </div>
+            {accountRentSol ? (
+              <div>
+                <p className="text-[11px] text-white/35">Account rent</p>
+                <p className="mt-0.5 text-[13px] font-medium tabular-nums text-white/85">
+                  {accountRentSol} SOL
+                </p>
+              </div>
+            ) : null}
           </div>
         </div>
       </div>

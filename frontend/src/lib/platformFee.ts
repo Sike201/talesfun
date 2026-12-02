@@ -81,6 +81,14 @@ export const LAUNCH_FEE_SOL = 0.002;
 export const LAUNCH_FEE_LAMPORTS = Math.round(LAUNCH_FEE_SOL * 1e9);
 
 /**
+ * Rent the creator deposits into accounts created by `create_token`.
+ * It stays in the token-state account, mint, SOL vault, token vault, and metadata.
+ * It is not transferred to the treasury. With the 0.002 launch fee, the wallet
+ * prompt is about 0.016 SOL plus the network fee.
+ */
+export const CREATE_ACCOUNT_RENT_SOL = 0.014136;
+
+/**
  * Fixed 0.002 SOL launch fee → treasury, bundled in the same createToken signature.
  * Throws if `NEXT_PUBLIC_PLATFORM_FEE_WALLET` is unset so launches never skip the fee.
  */

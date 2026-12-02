@@ -38,6 +38,7 @@ import {
 } from "@/lib/compressImage";
 import {
   buildLaunchFeeTransferIx,
+  CREATE_ACCOUNT_RENT_SOL,
   LAUNCH_FEE_SOL,
 } from "@/lib/platformFee";
 import { websiteHref, xHandle } from "@/lib/socialLinks";
@@ -684,7 +685,7 @@ export default function CreatePage() {
               <div>
                 <label className={labelClass}>Curve fee</label>
                 <div className="flex h-[42px] items-center rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 text-[14px] tabular-nums text-white/80">
-                  1.0%
+                  {(TOTAL_FEE_BPS / 100).toFixed(1)}%
                 </div>
                 <p className="mt-1.5 text-[11px] leading-relaxed text-white/35">
                   Stays in the bonding curve as liquidity. No creator cut.
@@ -756,6 +757,16 @@ export default function CreatePage() {
                 <WalletMultiButton />
               </div>
             )}
+
+            <p className="text-[11px] leading-relaxed text-white/35">
+              The wallet asks for about{" "}
+              <span className="tabular-nums text-white/55">
+                {(LAUNCH_FEE_SOL + CREATE_ACCOUNT_RENT_SOL).toFixed(3)} SOL
+              </span>
+              . {LAUNCH_FEE_SOL.toFixed(3)} SOL is the launch fee, paid to the platform
+              treasury. About {CREATE_ACCOUNT_RENT_SOL.toFixed(3)} SOL is rent for the
+              mint, curve vault, and metadata. That rent stays in those accounts.
+            </p>
           </div>
 
           <CoinPreview
@@ -764,6 +775,7 @@ export default function CreatePage() {
             description={form.description}
             imagePreview={form.imagePreview}
             launchFeeSol={LAUNCH_FEE_SOL.toFixed(3)}
+            accountRentSol={CREATE_ACCOUNT_RENT_SOL.toFixed(3)}
             creatorFeePct={0}
             curveFeePct={TOTAL_FEE_BPS / 100}
             swapFeePct={0.3}
