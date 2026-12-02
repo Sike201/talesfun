@@ -195,7 +195,9 @@ export function maxLeverageFromBorrowHeadroom(params: {
     const cfCeil = recursiveCfLeverageCeiling(cf);
     return Math.max(1, Math.min(sizeFit, cfCeil));
   }
-  return Math.max(1, sizeFit);
+  // Dusk on-chain IM uses EMA + live CPMM fill; client size bands alone are
+  // optimistic (~0.2–0.5× high). Haircut so slider "Max" can actually open.
+  return Math.max(1, Math.round(sizeFit * 0.88 * 10) / 10);
 }
 
 export type LongOpenFlows = {

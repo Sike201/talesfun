@@ -205,7 +205,9 @@ export function maxLeverageForMargin(params: {
     const spend = c;
     const fillRatio = Rimpact / (Rimpact + spend);
     const equityFrac = fillRatio - (lev - 1) / lev;
-    const feeBuf = 0.008; // swap fee + EMA divergence dust
+    // Swap fee (~30bps) + platform + EMA mark divergence vs mid — bare 0.8%
+    // left the UI max above on-chain LeverageInitialMarginTooLow.
+    const feeBuf = 0.03;
     if (equityFrac + 1e-9 >= im + feeBuf) {
       best = lev;
       break;

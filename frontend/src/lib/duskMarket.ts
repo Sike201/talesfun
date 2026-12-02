@@ -1046,9 +1046,8 @@ export async function sendDuskOpenLeverageTx(params: {
   } = params;
   const owner = wallet.publicKey;
   if (!(marginUi > 0)) throw new Error("Enter margin");
-  // Stronger safety haircut near max lev — UI max is optimistic; on-chain IM +
-  // swap impact reject bare max (Phantom "simulation failed").
-  const lev = Math.max(1, leverage * 0.92);
+  // Small submit haircut — UI max is already dusk-clipped; this covers EMA drift.
+  let lev = Math.max(1, leverage * 0.95);
   const dusk = duskFor(connection, wallet);
   const market = await dusk.get.market(snapshot.pair);
   const baseMint = asPubkey(market.baseSide.assetMint);
@@ -1074,7 +1073,6 @@ export async function sendDuskOpenLeverageTx(params: {
         );
   if (marginRaw <= BigInt(0)) throw new Error("Margin too small");
 
-  const multiplierBps = BigInt(Math.max(10_001, Math.round(lev * 10_000)));
   const positionId = Keypair.generate().publicKey;
   const [leveragePosition] = deriveLeveragePositionAddress(
     snapshot.pair,
@@ -1082,41 +1080,11 @@ export async function sendDuskOpenLeverageTx(params: {
     positionId
   );
 
-  const borrowRaw =
-    (marginRaw * (multiplierBps - BigInt(10_000))) / BigInt(10_000);
-  const swapInRaw = marginRaw + borrowRaw;
-  const slipBps = BigInt(
-    Math.min(5000, Math.max(50, Math.round(slippagePercent * 100)))
-  );
-  let minCollateralOut = BigInt(0);
-  try {
-    const quote = await dusk.get.previewSwap({
-      market: snapshot.pair,
-      assetInMint: debtMint,
-      assetOutMint: collateralMint,
-      exactAssetIn: new BN(swapInRaw.toString()),
-    });
-    const netOut = bn(quote.netAmountOut);
-    minCollateralOut = (netOut * (BigInt(10000) - slipBps)) / BigInt(10000);
-  } catch {
-    // Don't invent an optimistic floor — a high fake minCollateralOut is what
-    // makes max-leverage Phantom sims revert. Floor at 1 atom.
-    minCollateralOut = BigInt(1);
-  }
-  // Extra slip buffer on quoted min so near-max opens don't SlippageExceeded.
-  if (minCollateralOut > BigInt(1)) {
-    minCollateralOut = (minCollateralOut * BigInt(95)) / BigInt(100);
-    if (minCollateralOut < BigInt(1)) minCollateralOut = BigInt(1);
-  }
-
-  const setup: TransactionInstruction[] = [];
-  const cleanup: TransactionInstruction[] = [];
-  const debtTokProg = TOKEN_PROGRAM_ID;
   const ownerDebtAta = getAssociatedTokenAddressSync(
     debtMint,
     owner,
     false,
-    debtTokProg
+    TOKEN_PROGRAM_ID
   );
   const ownerWsol = getAssociatedTokenAddressSync(
     NATIVE_MINT,
@@ -1125,46 +1093,44 @@ export async function sendDuskOpenLeverageTx(params: {
     TOKEN_PROGRAM_ID
   );
 
+  const setupBase: TransactionInstruction[] = [];
   // Flush leftover WSOL so Phantom doesn't show an "Unknown" token debit.
   if (await connection.getAccountInfo(ownerWsol)) {
-    setup.push(
+    setupBase.push(
       createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID)
     );
   }
-
   if (debtMint.equals(NATIVE_MINT)) {
-    setup.push(
+    setupBase.push(
       createAssociatedTokenAccountIdempotentInstruction(
         owner,
         ownerDebtAta,
         owner,
         debtMint,
-        debtTokProg
+        TOKEN_PROGRAM_ID
       )
     );
-    setup.push(
+    setupBase.push(
       SystemProgram.transfer({
         fromPubkey: owner,
         toPubkey: ownerDebtAta,
         lamports: Number(marginRaw),
       })
     );
-    setup.push(createSyncNativeInstruction(ownerDebtAta));
+    setupBase.push(createSyncNativeInstruction(ownerDebtAta));
   } else if (!(await connection.getAccountInfo(ownerDebtAta))) {
-    setup.push(
+    setupBase.push(
       createAssociatedTokenAccountIdempotentInstruction(
         owner,
         ownerDebtAta,
         owner,
         debtMint,
-        debtTokProg
+        TOKEN_PROGRAM_ID
       )
     );
   }
-
-  // Ensure WSOL ATA exists for short collateral (SOL) settlement paths.
   if (!debtMint.equals(NATIVE_MINT)) {
-    setup.push(
+    setupBase.push(
       createAssociatedTokenAccountIdempotentInstruction(
         owner,
         ownerWsol,
@@ -1175,38 +1141,115 @@ export async function sendDuskOpenLeverageTx(params: {
     );
   }
 
-  const openTx = await dusk.write.buildOpenLeverageTransaction({
-    market: snapshot.pair,
-    owner,
-    positionId,
-    debtAsset,
-    debtMint,
-    collateralMint,
-    marginAmount: marginRaw.toString(),
-    multiplierBps: multiplierBps.toString(),
-    minCollateralOut:
-      minCollateralOut > BigInt(0) ? minCollateralOut.toString() : "1",
-    ownerDebtAccount: ownerDebtAta,
-    leveragePosition,
-  });
-
-  // Unwrap any residual WSOL left after open (margin dust / unused wrap).
-  cleanup.push(
-    createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID)
+  const slipBps = BigInt(
+    Math.min(5000, Math.max(50, Math.round(slippagePercent * 100)))
   );
 
-  const signature = await sendLegacy(connection, wallet, [
-    ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
-    ...setup,
-    ...openTx.instructions,
-    ...cleanup,
-  ]);
+  async function buildOpenIxs(targetLev: number): Promise<{
+    ixs: TransactionInstruction[];
+    multiplierBps: bigint;
+  }> {
+    const multiplierBps = BigInt(
+      Math.max(10_001, Math.round(targetLev * 10_000))
+    );
+    const borrowRaw =
+      (marginRaw * (multiplierBps - BigInt(10_000))) / BigInt(10_000);
+    const swapInRaw = marginRaw + borrowRaw;
+    let minCollateralOut = BigInt(1);
+    try {
+      const quote = await dusk.get.previewSwap({
+        market: snapshot.pair,
+        assetInMint: debtMint,
+        assetOutMint: collateralMint,
+        exactAssetIn: new BN(swapInRaw.toString()),
+      });
+      const netOut = bn(quote.netAmountOut);
+      minCollateralOut =
+        (netOut * (BigInt(10000) - slipBps) * BigInt(95)) /
+        (BigInt(10000) * BigInt(100));
+      if (minCollateralOut < BigInt(1)) minCollateralOut = BigInt(1);
+    } catch {
+      minCollateralOut = BigInt(1);
+    }
+    const openTx = await dusk.write.buildOpenLeverageTransaction({
+      market: snapshot.pair,
+      owner,
+      positionId,
+      debtAsset,
+      debtMint,
+      collateralMint,
+      marginAmount: marginRaw.toString(),
+      multiplierBps: multiplierBps.toString(),
+      minCollateralOut: minCollateralOut.toString(),
+      ownerDebtAccount: ownerDebtAta,
+      leveragePosition,
+    });
+    return {
+      multiplierBps,
+      ixs: [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+        ...setupBase,
+        ...openTx.instructions,
+        createCloseAccountInstruction(
+          ownerWsol,
+          owner,
+          owner,
+          [],
+          TOKEN_PROGRAM_ID
+        ),
+      ],
+    };
+  }
+
+  async function simulateOk(ixs: TransactionInstruction[]): Promise<{
+    ok: boolean;
+    imTooLow: boolean;
+    logs: string[];
+  }> {
+    const { blockhash } = await connection.getLatestBlockhash("confirmed");
+    const tx = new Transaction({
+      feePayer: owner,
+      recentBlockhash: blockhash,
+    }).add(...ixs);
+    // Legacy Transaction simulate: 2nd arg must be signers[] or undefined
+    // (object config throws "Invalid arguments" in web3.js).
+    const sim = await connection.simulateTransaction(tx);
+    const logs = sim.value.logs ?? [];
+    const err = sim.value.err;
+    if (!err) return { ok: true, imTooLow: false, logs };
+    const blob = logs.join("\n") + JSON.stringify(err);
+    return {
+      ok: false,
+      imTooLow: /LeverageInitialMarginTooLow|0x17ea/i.test(blob),
+      logs,
+    };
+  }
+
+  let built = await buildOpenIxs(lev);
+  let sim = await simulateOk(built.ixs);
+  // Step down on IM until the open would clear Phantom simulation.
+  while (!sim.ok && sim.imTooLow && lev > 1.15) {
+    lev = Math.round((lev - 0.15) * 100) / 100;
+    if (lev < 1.1) lev = 1.1;
+    console.info("[dusk] open IM too low — stepping leverage down", { lev });
+    built = await buildOpenIxs(lev);
+    sim = await simulateOk(built.ixs);
+  }
+  if (!sim.ok) {
+    const tip = sim.imTooLow
+      ? "Leverage too high for current pool IM — try a lower multiple or smaller size."
+      : sim.logs.slice(-8).join(" | ") || "Open simulation failed";
+    throw new Error(tip);
+  }
+
+  const signature = await sendLegacy(connection, wallet, built.ixs);
 
   return {
     sigs: [signature],
     positionId: positionId.toBase58(),
     leveragePosition: leveragePosition.toBase58(),
-    debtRaw: (marginRaw * (multiplierBps - BigInt(10_000))) / BigInt(10_000),
+    debtRaw:
+      (marginRaw * (built.multiplierBps - BigInt(10_000))) / BigInt(10_000),
   };
 }
 
