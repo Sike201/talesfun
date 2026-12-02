@@ -43,7 +43,10 @@ import {
   platformFeeRecipient,
 } from "@/lib/platformFee";
 import { websiteHref, xHandle } from "@/lib/socialLinks";
-import { sendBondingSwapTx } from "@/lib/bondingSwap";
+import {
+  buildOpeningBuyInstruction,
+  type BondingBuyIxPreview,
+} from "@/lib/bondingSwap";
 import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
 
 interface FormData {
@@ -252,6 +255,8 @@ export default function CreatePage() {
     let metadataUri = "";
     let imageUrl = "";
     let feeRecipientForPersist: PublicKey | null = null;
+    let openingBuyPreview: BondingBuyIxPreview | null = null;
+    let launchSignature: string | undefined;
 
     const persistLaunchedTokenToApi = async (
       mintPk: PublicKey,
@@ -300,64 +305,13 @@ export default function CreatePage() {
       }
     };
 
-    const runOpeningBuy = async (mint: PublicKey) => {
-      const raw = openingBuySol.trim();
-      if (!raw) return;
-      const amountUi = Number(raw);
-      if (!Number.isFinite(amountUi) || amountUi <= 0) return;
-      if (!program || !publicKey) {
-        toast.error("Wallet not ready for opening buy");
-        return;
-      }
-      // Soft warn — a buy ≥ graduation target fills and graduates in the same tx.
-      if (amountUi >= GRADUATION_SOL) {
-        toast(
-          `Opening buy is ≥ ${GRADUATION_SOL} SOL — this will graduate the curve immediately.`,
-          { icon: "⚠️" }
-        );
-      }
-      try {
-        setLaunchStep("submitted");
-        toast.loading(`Buying ${amountUi} SOL on the curve…`, {
-          id: "opening-buy",
-        });
-        // Fresh token_state can lag one slot after create.
-        await confirmTokenStateExists(connection, mint, 12, 300);
-        const fill = await sendBondingSwapTx({
-          program,
-          mint: mint.toBase58(),
-          user: publicKey,
-          side: "buy",
-          amountUi,
-        });
-        await persistLaunchpadTrade({
-          mint: mint.toBase58(),
-          signature: fill.signature,
-          side: "buy",
-          sol_amount_raw: fill.sol_amount_raw,
-          token_amount_raw: fill.token_amount_raw,
-          timestamp: fill.timestamp,
-          wallet: publicKey.toBase58(),
-          price_sol: fill.price_sol,
-          source: "bonding",
-        });
-        toast.success(`Opening buy filled · ${amountUi} SOL`, {
-          id: "opening-buy",
-        });
-      } catch (e) {
-        console.error("[create] opening buy failed", e);
-        toast.error(
-          e instanceof Error
-            ? `Launched, but opening buy failed: ${e.message.slice(0, 100)}`
-            : "Launched, but opening buy failed — buy from the token page.",
-          { id: "opening-buy", duration: 6_000 }
-        );
-      }
-    };
-
     const finishSuccess = async (
       mint: PublicKey,
-      opts?: { alreadyConfirmed?: boolean }
+      opts?: {
+        alreadyConfirmed?: boolean;
+        openingBuy?: BondingBuyIxPreview | null;
+        signature?: string;
+      }
     ) => {
       setLaunchStep("submitted");
       // After a polled tx confirm, skip the slow re-fetch loop — index + navigate ASAP.
@@ -370,8 +324,24 @@ export default function CreatePage() {
           return;
         }
       }
-      await runOpeningBuy(mint);
-      toast.success("Token launched");
+      if (opts?.openingBuy && opts.signature && publicKey) {
+        await persistLaunchpadTrade({
+          mint: mint.toBase58(),
+          signature: opts.signature,
+          side: "buy",
+          sol_amount_raw: opts.openingBuy.sol_amount_raw,
+          token_amount_raw: opts.openingBuy.token_amount_raw,
+          timestamp: new Date().toISOString(),
+          wallet: publicKey.toBase58(),
+          price_sol: opts.openingBuy.price_sol,
+          source: "bonding",
+        });
+        toast.success(
+          `Launched with ${opts.openingBuy.amountUi} SOL opening buy`
+        );
+      } else {
+        toast.success("Token launched");
+      }
       router.push(`/token/${mint.toBase58()}`);
     };
 
@@ -468,6 +438,27 @@ export default function CreatePage() {
         .signers([mintKeypair])
         .transaction();
 
+      // Opening / dev buy in the SAME tx as create — creator is first buyer, one approve.
+      const openingRaw = openingBuySol.trim();
+      const openingAmountUi = openingRaw ? Number(openingRaw) : 0;
+      if (Number.isFinite(openingAmountUi) && openingAmountUi > 0) {
+        if (openingAmountUi >= GRADUATION_SOL) {
+          toast(
+            `Opening buy is ≥ ${GRADUATION_SOL} SOL — this will graduate in the launch tx.`,
+            { icon: "⚠️" }
+          );
+        }
+        console.log("[create] bundling opening buy", openingAmountUi, "SOL");
+        const built = await buildOpeningBuyInstruction({
+          program,
+          mint,
+          user: publicKey,
+          amountUi: openingAmountUi,
+        });
+        tx.add(built.ix);
+        openingBuyPreview = built.preview;
+      }
+
       // Flat 0.002 SOL launch fee → treasury, same signature as createToken.
       const launchFee = buildLaunchFeeTransferIx(publicKey);
       tx.add(launchFee.ix);
@@ -481,9 +472,36 @@ export default function CreatePage() {
       tx.recentBlockhash = blockhash;
       tx.partialSign(mintKeypair);
 
-      console.log("[create] wallet signing createToken…");
+      // Fail fast if create + buy + fee overflows a legacy tx (rare but loud).
+      try {
+        const sizeProbe = tx.serialize({
+          requireAllSignatures: false,
+          verifySignatures: false,
+        });
+        if (sizeProbe.length > 1232) {
+          throw new Error(
+            `Launch tx too large (${sizeProbe.length} bytes). Try a smaller opening buy or launch without it.`
+          );
+        }
+      } catch (sizeErr) {
+        if (
+          sizeErr instanceof Error &&
+          sizeErr.message.startsWith("Launch tx too large")
+        ) {
+          throw sizeErr;
+        }
+        // serialize can throw on missing sigs even with requireAllSignatures:false in some paths
+        console.warn("[create] tx size probe skipped", sizeErr);
+      }
+
+      console.log(
+        "[create] wallet signing createToken" +
+          (openingBuyPreview ? "+openingBuy" : "") +
+          "…"
+      );
       const signedTx = await provider.wallet.signTransaction(tx);
       const sigPreview = signatureFromSignedLegacyTransaction(signedTx);
+      launchSignature = sigPreview ?? undefined;
       console.log("[create] wallet signed; tx signature", sigPreview ?? "(none)");
 
       const raw = signedTx.serialize();
@@ -496,6 +514,7 @@ export default function CreatePage() {
           raw,
           signedTx
         );
+        launchSignature = createSig;
       } catch (sendPollErr) {
         console.warn("[create] send/poll path error", sendPollErr);
         if (mintPubkey && isTransientConfirmationFailure(sendPollErr)) {
@@ -519,7 +538,10 @@ export default function CreatePage() {
               metadataUri,
               imageUrl
             );
-            await finishSuccess(mintPubkey);
+            await finishSuccess(mintPubkey, {
+              openingBuy: openingBuyPreview,
+              signature: launchSignature,
+            });
             return;
           }
           console.warn(
@@ -540,7 +562,11 @@ export default function CreatePage() {
       );
       await Promise.all([
         persistPromise,
-        finishSuccess(mint, { alreadyConfirmed: true }),
+        finishSuccess(mint, {
+          alreadyConfirmed: true,
+          openingBuy: openingBuyPreview,
+          signature: createSig,
+        }),
       ]);
     } catch (error) {
       console.error("[higher.run] Launch failed:", error);
@@ -586,7 +612,10 @@ export default function CreatePage() {
           } catch (persistErr) {
             console.warn("[create] persist after recovery failed (non-fatal)", persistErr);
           }
-          await finishSuccess(mintPubkey);
+          await finishSuccess(mintPubkey, {
+            openingBuy: openingBuyPreview,
+            signature: launchSignature,
+          });
           return;
         }
       }
@@ -761,7 +790,7 @@ export default function CreatePage() {
                   </span>
                 </div>
                 <p className="mt-1.5 text-[11px] leading-relaxed text-white/35">
-                  Optional. Your wallet buys from the curve right after create.
+                  Optional. Bundled in the launch tx so you are the first buyer.
                   {Number(openingBuySol) >= GRADUATION_SOL
                     ? ` ≥ ${GRADUATION_SOL} SOL graduates in that buy.`
                     : null}
@@ -817,15 +846,23 @@ export default function CreatePage() {
             )}
 
             <p className="text-[11px] leading-relaxed text-white/35">
-              First signature: ~{" "}
+              One signature: ~{" "}
               <span className="tabular-nums text-white/55">
-                {(LAUNCH_FEE_SOL + CREATE_ACCOUNT_RENT_SOL).toFixed(3)} SOL
+                {(
+                  LAUNCH_FEE_SOL +
+                  CREATE_ACCOUNT_RENT_SOL +
+                  (Number(openingBuySol) > 0 && Number.isFinite(Number(openingBuySol))
+                    ? Number(openingBuySol)
+                    : 0)
+                ).toFixed(3)}{" "}
+                SOL
               </span>{" "}
               ({LAUNCH_FEE_SOL.toFixed(3)} fee + ~{CREATE_ACCOUNT_RENT_SOL.toFixed(3)}{" "}
-              rent).
+              rent
               {Number(openingBuySol) > 0 && Number.isFinite(Number(openingBuySol))
-                ? ` Second signature: ${Number(openingBuySol)} SOL opening buy on the curve.`
-                : " Rent stays in the mint/vault accounts."}
+                ? ` + ${Number(openingBuySol)} SOL opening buy`
+                : ""}
+              ). Rent stays in the mint/vault accounts.
             </p>
           </div>
 

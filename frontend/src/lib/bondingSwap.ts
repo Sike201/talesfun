@@ -1,4 +1,8 @@
-import { PublicKey, SystemProgram } from "@solana/web3.js";
+import {
+  PublicKey,
+  SystemProgram,
+  type TransactionInstruction,
+} from "@solana/web3.js";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
@@ -21,6 +25,13 @@ import {
   maxBuyGrossLamportsWithinInventory,
 } from "@/lib/bondingCurveQuote";
 
+/** Matches `create_token` initial virtual SOL (30 SOL). */
+export const INITIAL_VIRTUAL_SOL_LAMPORTS = "30000000000";
+/** Matches `VIRTUAL_TOKEN_RESERVE_INITIAL` on-chain. */
+export const INITIAL_VIRTUAL_TOKEN_RAW = "1073000191000000000";
+/** Matches `BONDING_CURVE_ALLOCATION` on-chain. */
+export const INITIAL_REAL_TOKEN_RESERVE_RAW = "793100000000000000";
+
 export type BondingSwapFill = {
   signature: string;
   side: "buy" | "sell";
@@ -30,12 +41,135 @@ export type BondingSwapFill = {
   timestamp: string;
 };
 
+export type BondingBuyIxPreview = {
+  sol_amount_raw: string;
+  token_amount_raw: string;
+  price_sol: number;
+  amountUi: number;
+};
+
 type BondingProgram = {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   methods: any;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   account: any;
 };
+
+function tradeAccountsFor(params: {
+  mint: PublicKey;
+  user: PublicKey;
+  platformFeeRecipient: PublicKey;
+}) {
+  const { mint, user, platformFeeRecipient } = params;
+  const [tokenState] = getTokenStatePDA(mint);
+  const [solVault] = getSolVaultPDA(mint);
+  const [feeEscrow] = getFeeEscrowPDA(mint);
+  const [mintAuthority] = getMintAuthorityPDA(mint);
+  const [platformPda] = getPlatformPDA();
+  const tokenVault = getAssociatedTokenAddressSync(mint, solVault, true);
+  const userTokenAccount = getAssociatedTokenAddressSync(mint, user, false);
+  return {
+    tokenState,
+    mint,
+    solVault,
+    tokenVault,
+    userTokenAccount,
+    user,
+    feeEscrow,
+    mintAuthority,
+    platform: platformPda,
+    platformFeeRecipient,
+    gammPoolPlaceholder: PublicKey.default,
+    systemProgram: SystemProgram.programId,
+    tokenProgram: TOKEN_PROGRAM_ID,
+    associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+  };
+}
+
+function quoteBuyAgainstReserves(
+  amountUi: number,
+  virtualSolReserve: BN,
+  virtualTokenReserve: BN,
+  realTokRem: BN
+): { solLamports: BN; outCapped: BN; minTokensOut: BN } {
+  const buyLamportsStr = lamportsFromSolUiSafe(amountUi);
+  if (buyLamportsStr == null) throw new Error("Invalid SOL amount");
+  const solLamportsDesired = new BN(buyLamportsStr);
+  const solLamports = maxBuyGrossLamportsWithinInventory(
+    solLamportsDesired,
+    virtualSolReserve,
+    virtualTokenReserve,
+    realTokRem
+  );
+  if (solLamports.lte(new BN(0))) {
+    throw new Error("No tokens available on this bonding curve");
+  }
+  const curveFee = solLamports.mul(new BN(TOTAL_FEE_BPS)).div(new BN(10_000));
+  const netSol = solLamports.sub(curveFee);
+  const expectedTokensOut = calculateTokensOut(
+    virtualSolReserve,
+    virtualTokenReserve,
+    netSol
+  );
+  const outCapped = BN.min(expectedTokensOut, realTokRem);
+  const minTokensOut = outCapped.mul(new BN(99)).div(new BN(100));
+  return { solLamports, outCapped, minTokensOut };
+}
+
+/**
+ * Build a buy instruction quoted against the **fresh-curve** reserves from
+ * `create_token`. Safe to append in the same transaction as create so the
+ * creator is the first buyer atomically (one wallet approve).
+ */
+export async function buildOpeningBuyInstruction(params: {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  program: Program<any> | BondingProgram;
+  mint: PublicKey;
+  user: PublicKey;
+  amountUi: number;
+}): Promise<{ ix: TransactionInstruction; preview: BondingBuyIxPreview }> {
+  const { program, mint, user, amountUi } = params;
+  if (!(amountUi > 0) || !Number.isFinite(amountUi)) {
+    throw new Error("Opening buy amount must be > 0");
+  }
+
+  const [platformPda] = getPlatformPDA();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const platformRow = await (program.account as any).platformState.fetch(
+    platformPda
+  );
+  const platformFeeRecipient = platformRow.feeRecipient as PublicKey;
+  const tradeAccounts = tradeAccountsFor({
+    mint,
+    user,
+    platformFeeRecipient,
+  });
+
+  const { solLamports, outCapped, minTokensOut } = quoteBuyAgainstReserves(
+    amountUi,
+    new BN(INITIAL_VIRTUAL_SOL_LAMPORTS),
+    new BN(INITIAL_VIRTUAL_TOKEN_RAW),
+    new BN(INITIAL_REAL_TOKEN_RESERVE_RAW)
+  );
+
+  const ix: TransactionInstruction = await program.methods
+    .buy(solLamports, minTokensOut)
+    .accountsPartial(tradeAccounts)
+    .instruction();
+
+  return {
+    ix,
+    preview: {
+      sol_amount_raw: solLamports.toString(),
+      token_amount_raw: outCapped.toString(),
+      price_sol: priceSolFromRaw(
+        solLamports.toString(),
+        outCapped.toString()
+      ),
+      amountUi,
+    },
+  };
+}
 
 /**
  * Execute a bonding-curve buy or sell via the launchpad program.
@@ -56,35 +190,18 @@ export async function sendBondingSwapTx(params: {
 
   const mint = new PublicKey(mintStr);
   const [tokenState] = getTokenStatePDA(mint);
-  const [solVault] = getSolVaultPDA(mint);
-  const [feeEscrow] = getFeeEscrowPDA(mint);
-  const [mintAuthority] = getMintAuthorityPDA(mint);
   const [platformPda] = getPlatformPDA();
-  const tokenVault = getAssociatedTokenAddressSync(mint, solVault, true);
-  const userTokenAccount = getAssociatedTokenAddressSync(mint, user, false);
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const platformRow = await (program.account as any).platformState.fetch(
     platformPda
   );
   const platformFeeRecipient = platformRow.feeRecipient as PublicKey;
-
-  const tradeAccounts = {
-    tokenState,
+  const tradeAccounts = tradeAccountsFor({
     mint,
-    solVault,
-    tokenVault,
-    userTokenAccount,
     user,
-    feeEscrow,
-    mintAuthority,
-    platform: platformPda,
     platformFeeRecipient,
-    gammPoolPlaceholder: PublicKey.default,
-    systemProgram: SystemProgram.programId,
-    tokenProgram: TOKEN_PROGRAM_ID,
-    associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
-  };
+  });
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const onChain = await (program.account as any).tokenState.fetch(tokenState);
@@ -92,28 +209,13 @@ export async function sendBondingSwapTx(params: {
   const virtualTokenReserve = new BN(onChain.virtualTokenReserve.toString());
 
   if (side === "buy") {
-    const buyLamportsStr = lamportsFromSolUiSafe(amountUi);
-    if (buyLamportsStr == null) throw new Error("Invalid SOL amount");
-    const solLamportsDesired = new BN(buyLamportsStr);
     const realTokRem = new BN(onChain.realTokenReserve.toString());
-    const solLamports = maxBuyGrossLamportsWithinInventory(
-      solLamportsDesired,
+    const { solLamports, outCapped, minTokensOut } = quoteBuyAgainstReserves(
+      amountUi,
       virtualSolReserve,
       virtualTokenReserve,
       realTokRem
     );
-    if (solLamports.lte(new BN(0))) {
-      throw new Error("No tokens available on this bonding curve");
-    }
-    const curveFee = solLamports.mul(new BN(TOTAL_FEE_BPS)).div(new BN(10_000));
-    const netSol = solLamports.sub(curveFee);
-    const expectedTokensOut = calculateTokensOut(
-      virtualSolReserve,
-      virtualTokenReserve,
-      netSol
-    );
-    const outCapped = BN.min(expectedTokensOut, realTokRem);
-    const minTokensOut = outCapped.mul(new BN(99)).div(new BN(100));
 
     const signature: string = await program.methods
       .buy(solLamports, minTokensOut)
