@@ -30,6 +30,7 @@ import {
   type OmnipairUserPositionView,
 } from "@/lib/omnipairLending";
 import {
+  quoteDuskCloseFromPosition,
   sendDuskCloseBorrowTx,
   sendDuskCloseLeverageTx,
 } from "@/lib/duskMarket";
@@ -1050,7 +1051,10 @@ export default function TokenPositionsList({
                             <span
                               className={cn(
                                 "text-[10px]",
-                                mcapDeltaPct >= 0
+                                // Shorts profit when MC falls — color by PnL direction.
+                                (p.direction === "short"
+                                  ? mcapDeltaPct <= 0
+                                  : mcapDeltaPct >= 0)
                                   ? "text-emerald-400/90"
                                   : "text-red-400/90"
                               )}
@@ -1511,36 +1515,51 @@ export default function TokenPositionsList({
                 }).pnlUsd
           }
           quote={
-            onChain && omnipairPoolSnapshot
-              ? (() => {
-                  const sharesLongLeg =
-                    (closeTarget.kind === "loan" &&
-                      displayTrades.some(t => t.direction === "long")) ||
-                    (closeTarget.kind === "trade" &&
-                      closeTarget.direction === "long" &&
-                      displayLoans.length > 0);
-                  return quoteOmnipairClosePosition({
-                    pos: onChain,
-                    snapshot: omnipairPoolSnapshot,
-                    direction:
-                      closeTarget.kind === "loan"
-                        ? "borrow"
-                        : closeTarget.direction,
-                    slippagePercent: closeSlippage,
-                    solUsd: usd,
-                    totalSupply: supply,
-                    walletSolUi,
-                    targetCollateralRaw:
-                      sharesLongLeg && closeTarget.collateralRaw
-                        ? BigInt(closeTarget.collateralRaw)
-                        : undefined,
-                    targetDebtRaw:
-                      sharesLongLeg && closeTarget.debtRaw
-                        ? BigInt(closeTarget.debtRaw)
-                        : undefined,
-                  });
-                })()
-              : null
+            closeTarget.kind === "trade" &&
+            (closeTarget.protocol === "dusk" || Boolean(closeTarget.positionId)) &&
+            omnipairPoolSnapshot
+              ? quoteDuskCloseFromPosition({
+                  direction: closeTarget.direction,
+                  leverage: closeTarget.leverage,
+                  marginUi: closeTarget.marginUi,
+                  entrySpotSol: closeTarget.entrySpotSol,
+                  collateralRaw: closeTarget.collateralRaw,
+                  debtRaw: closeTarget.debtRaw,
+                  snapshot: omnipairPoolSnapshot,
+                  slippagePercent: closeSlippage,
+                  solUsd: usd,
+                  totalSupply: supply,
+                })
+              : onChain && omnipairPoolSnapshot
+                ? (() => {
+                    const sharesLongLeg =
+                      (closeTarget.kind === "loan" &&
+                        displayTrades.some(t => t.direction === "long")) ||
+                      (closeTarget.kind === "trade" &&
+                        closeTarget.direction === "long" &&
+                        displayLoans.length > 0);
+                    return quoteOmnipairClosePosition({
+                      pos: onChain,
+                      snapshot: omnipairPoolSnapshot,
+                      direction:
+                        closeTarget.kind === "loan"
+                          ? "borrow"
+                          : closeTarget.direction,
+                      slippagePercent: closeSlippage,
+                      solUsd: usd,
+                      totalSupply: supply,
+                      walletSolUi,
+                      targetCollateralRaw:
+                        sharesLongLeg && closeTarget.collateralRaw
+                          ? BigInt(closeTarget.collateralRaw)
+                          : undefined,
+                      targetDebtRaw:
+                        sharesLongLeg && closeTarget.debtRaw
+                          ? BigInt(closeTarget.debtRaw)
+                          : undefined,
+                    });
+                  })()
+                : null
           }
           slippagePercent={closeSlippage}
           onSlippageChange={setCloseSlippage}

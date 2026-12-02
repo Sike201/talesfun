@@ -793,7 +793,11 @@ function SwapPanel({
       setAmount(formatSwapAmountInput(sol, 9));
     } else {
       const raw = BigInt(tokenBalanceRaw || "0");
-      const slice = (raw * BigInt(pct)) / BigInt(100);
+      let slice = (raw * BigInt(pct)) / BigInt(100);
+      // Max sell: leave 1 atom so on-chain balance never underflows.
+      if (pct >= 100 && slice >= raw && raw > BigInt(1)) {
+        slice = raw - BigInt(1);
+      }
       const ui = Number(slice) / 10 ** tokenDecimals;
       setAmount(formatSwapAmountInput(ui, Math.min(8, tokenDecimals)));
     }

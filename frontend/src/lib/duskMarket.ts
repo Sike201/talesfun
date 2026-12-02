@@ -13,6 +13,7 @@ import {
   getAssociatedTokenAddressSync,
   createAssociatedTokenAccountIdempotentInstruction,
   createSyncNativeInstruction,
+  createCloseAccountInstruction,
   createTransferCheckedWithTransferHookInstruction,
 } from "@solana/spl-token";
 import {
@@ -319,10 +320,30 @@ export async function sendDuskSwapTx(params: {
   const projectMint = snapshot.projectMint;
   const assetIn = side === "buy" ? NATIVE_MINT : projectMint;
   const assetOut = side === "buy" ? projectMint : NATIVE_MINT;
-  const amountIn =
+  const dec = snapshot.projectTokenDecimals || 9;
+  let amountIn =
     side === "buy"
       ? BigInt(Math.floor(amountUi * 1e9))
-      : BigInt(Math.floor(amountUi * 10 ** snapshot.projectTokenDecimals));
+      : BigInt(Math.floor(amountUi * 10 ** dec));
+  // Max-sell dust: leave 1 atom so ATA rent / rounding never underflows.
+  if (side === "sell" && amountIn > BigInt(1)) {
+    const userTokPeek = getAssociatedTokenAddressSync(
+      projectMint,
+      owner,
+      false,
+      TOKEN_PROGRAM_ID
+    );
+    try {
+      const bal = BigInt(
+        (await connection.getTokenAccountBalance(userTokPeek)).value.amount
+      );
+      if (amountIn >= bal && bal > BigInt(1)) {
+        amountIn = bal - BigInt(1);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
   if (amountIn <= BigInt(0)) throw new Error("Amount too small");
 
   const quote = await dusk.get.previewSwap({
@@ -339,33 +360,43 @@ export async function sendDuskSwapTx(params: {
   const userWsol = getAssociatedTokenAddressSync(NATIVE_MINT, owner, false, TOKEN_PROGRAM_ID);
   const userToken = getAssociatedTokenAddressSync(projectMint, owner, false, TOKEN_PROGRAM_ID);
   const setup: TransactionInstruction[] = [];
-  if (!(await connection.getAccountInfo(userWsol))) {
+  const cleanup: TransactionInstruction[] = [];
+
+  // Unwrap any leftover WSOL first so Phantom doesn't show "Unknown" / wrapped SOL.
+  const wsolInfo = await connection.getAccountInfo(userWsol);
+  if (wsolInfo) {
     setup.push(
-      createAssociatedTokenAccountIdempotentInstruction(owner, userWsol, owner, NATIVE_MINT, TOKEN_PROGRAM_ID)
+      createCloseAccountInstruction(userWsol, owner, owner, [], TOKEN_PROGRAM_ID)
     );
   }
+  setup.push(
+    createAssociatedTokenAccountIdempotentInstruction(
+      owner,
+      userWsol,
+      owner,
+      NATIVE_MINT,
+      TOKEN_PROGRAM_ID
+    )
+  );
   if (!(await connection.getAccountInfo(userToken))) {
     setup.push(
-      createAssociatedTokenAccountIdempotentInstruction(owner, userToken, owner, projectMint, TOKEN_PROGRAM_ID)
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        userToken,
+        owner,
+        projectMint,
+        TOKEN_PROGRAM_ID
+      )
     );
   }
   if (side === "buy") {
-    let existing = BigInt(0);
-    try {
-      existing = BigInt((await connection.getTokenAccountBalance(userWsol)).value.amount);
-    } catch {
-      existing = BigInt(0);
-    }
-    const need = amountIn > existing ? amountIn - existing : BigInt(0);
-    if (need > BigInt(0)) {
-      setup.push(
-        SystemProgram.transfer({
-          fromPubkey: owner,
-          toPubkey: userWsol,
-          lamports: Number(need),
-        })
-      );
-    }
+    setup.push(
+      SystemProgram.transfer({
+        fromPubkey: owner,
+        toPubkey: userWsol,
+        lamports: Number(amountIn),
+      })
+    );
     setup.push(createSyncNativeInstruction(userWsol));
   }
 
@@ -377,11 +408,21 @@ export async function sendDuskSwapTx(params: {
     exactAssetIn: amountIn.toString(),
     minAssetOut: minOut.toString(),
   });
-  const signature = await sendLegacy(connection, wallet, [...setup, ...swapTx.instructions]);
+
+  // Always unwrap WSOL → native SOL after swap (sell proceeds + buy leftovers).
+  cleanup.push(
+    createCloseAccountInstruction(userWsol, owner, owner, [], TOKEN_PROGRAM_ID)
+  );
+
+  const signature = await sendLegacy(connection, wallet, [
+    ...setup,
+    ...swapTx.instructions,
+    ...cleanup,
+  ]);
 
   const solRaw = side === "buy" ? amountIn : minOut;
   const tokenRaw = side === "buy" ? minOut : amountIn;
-  const tokenUi = Number(tokenRaw) / 10 ** snapshot.projectTokenDecimals;
+  const tokenUi = Number(tokenRaw) / 10 ** dec;
   const price = tokenUi > 0 ? Number(solRaw) / 1e9 / tokenUi : snapshot.spotPriceSol;
   return {
     signature,
@@ -522,15 +563,26 @@ async function waitForLookupTable(
  * - Transferring to a dead address keeps the reserves in the pool forever (standard AMM lock).
  * - Omnipair's own permanent junior seed is already protocol-locked; we only burn the
  *   claimable srLP the platform received for seeding.
+ *
+ * Transfer-hook requirements (Token-2022 ExtraAccountMetaList):
+ * 1. Incinerator srLP ATA must exist on-chain BEFORE building the transfer ix
+ *    (seed resolution reads destination owner from ATA data).
+ * 2. Incinerator yield accounts must be initialized for the market.
  */
 async function lockBootstrapSrlpAtIncinerator(params: {
   connection: Connection;
   wallet: AnchorWallet;
   srlpMint: PublicKey;
   ownerSrlp: PublicKey;
+  market: PublicKey;
+  baseMint: PublicKey;
+  quoteMint: PublicKey;
 }): Promise<string | null> {
-  const { connection, wallet, srlpMint, ownerSrlp } = params;
-  const bal = await connection.getTokenAccountBalance(ownerSrlp, "confirmed").catch(() => null);
+  const { connection, wallet, srlpMint, ownerSrlp, market, baseMint, quoteMint } =
+    params;
+  const bal = await connection
+    .getTokenAccountBalance(ownerSrlp, "confirmed")
+    .catch(() => null);
   const raw = bal?.value.amount ?? "0";
   if (raw === "0") {
     console.info("[dusk] no claimable srLP to lock");
@@ -545,21 +597,47 @@ async function lockBootstrapSrlpAtIncinerator(params: {
     TOKEN_2022_PROGRAM_ID
   );
 
-  const setup: TransactionInstruction[] = [];
-  if (!(await connection.getAccountInfo(incineratorAta, "confirmed"))) {
-    setup.push(
-      createAssociatedTokenAccountIdempotentInstruction(
-        wallet.publicKey,
-        incineratorAta,
-        SRLP_INCINERATOR,
-        srlpMint,
-        TOKEN_2022_PROGRAM_ID
-      )
-    );
-  }
-
   try {
-    // Token-2022 transfer-hook aware: resolves ExtraAccountMetaList for hooked srLP.
+    // Step 1: incinerator ATA must exist before hook seed resolution.
+    if (!(await connection.getAccountInfo(incineratorAta, "confirmed"))) {
+      await sendLegacy(connection, wallet, [
+        createAssociatedTokenAccountIdempotentInstruction(
+          wallet.publicKey,
+          incineratorAta,
+          SRLP_INCINERATOR,
+          srlpMint,
+          TOKEN_2022_PROGRAM_ID
+        ),
+      ]);
+    }
+
+    // Step 2: destination yield accounts for the incinerator owner.
+    const dusk = duskFor(connection, wallet);
+    try {
+      const yieldTx = await dusk.write.initializeYieldAccountsTransaction({
+        payer: wallet.publicKey,
+        owner: SRLP_INCINERATOR,
+        market,
+        lpMint: srlpMint,
+        baseMint,
+        quoteMint,
+        tokenKind: "srlp",
+      });
+      await sendLegacy(
+        connection,
+        wallet,
+        yieldTx.instructions,
+        [],
+        1_400_000
+      );
+    } catch (yieldErr) {
+      // Already initialized is fine; other errors surface on transfer.
+      console.info("[dusk] incinerator yield init", {
+        error: yieldErr instanceof Error ? yieldErr.message : String(yieldErr),
+      });
+    }
+
+    // Step 3: transfer-hook-aware burn to incinerator.
     const transferIx = await createTransferCheckedWithTransferHookInstruction(
       connection,
       ownerSrlp,
@@ -573,7 +651,13 @@ async function lockBootstrapSrlpAtIncinerator(params: {
       TOKEN_2022_PROGRAM_ID
     );
 
-    const sig = await sendLegacy(connection, wallet, [...setup, transferIx]);
+    const sig = await sendLegacy(
+      connection,
+      wallet,
+      [transferIx],
+      [],
+      800_000
+    );
     console.info("[dusk] locked bootstrap srLP at incinerator", {
       srlpMint: srlpMint.toBase58(),
       amount: raw,
@@ -582,8 +666,6 @@ async function lockBootstrapSrlpAtIncinerator(params: {
     });
     return sig;
   } catch (error) {
-    // Hooked Token-2022 transfers can fail if ExtraAccountMetaList isn't ready yet.
-    // Market is already seeded — continue to link; operator can re-lock later.
     console.warn("[dusk] srLP incinerator lock skipped", {
       srlpMint: srlpMint.toBase58(),
       amount: raw,
@@ -862,6 +944,9 @@ export async function graduateToDuskMarket(params: {
       wallet,
       srlpMint,
       ownerSrlp,
+      market,
+      baseMint: mint,
+      quoteMint: NATIVE_MINT,
     });
     if (burnSig) lastSig = burnSig;
   } else {
@@ -878,6 +963,9 @@ export async function graduateToDuskMarket(params: {
       wallet,
       srlpMint,
       ownerSrlp,
+      market,
+      baseMint: mint,
+      quoteMint: NATIVE_MINT,
     });
     if (burnSig) lastSig = burnSig;
   }
@@ -898,12 +986,21 @@ export async function graduateToDuskMarket(params: {
   }
 
   // Push phase + gamm_pool into Supabase immediately so the directory indexes the market.
+  // Browser: relative /api works. Node scripts: need an absolute origin.
   if (typeof fetch !== "undefined") {
-    void fetch(`/api/tokens/${encodeURIComponent(mint.toBase58())}/sync-phase`, {
-      method: "POST",
-    }).catch((err) => {
-      console.warn("[dusk] post-link sync-phase failed", err);
-    });
+    const origin =
+      (typeof window !== "undefined" && window.location?.origin) ||
+      process.env.NEXT_PUBLIC_APP_URL ||
+      process.env.NEXT_PUBLIC_SITE_URL ||
+      "";
+    if (origin) {
+      void fetch(
+        `${origin.replace(/\/$/, "")}/api/tokens/${encodeURIComponent(mint.toBase58())}/sync-phase`,
+        { method: "POST" }
+      ).catch((err) => {
+        console.warn("[dusk] post-link sync-phase failed", err);
+      });
+    }
   }
 
   return lastSig;
@@ -949,8 +1046,9 @@ export async function sendDuskOpenLeverageTx(params: {
   } = params;
   const owner = wallet.publicKey;
   if (!(marginUi > 0)) throw new Error("Enter margin");
-  // Small safety haircut — UI max already includes CPMM impact.
-  const lev = Math.max(1, leverage * 0.97);
+  // Stronger safety haircut near max lev — UI max is optimistic; on-chain IM +
+  // swap impact reject bare max (Phantom "simulation failed").
+  const lev = Math.max(1, leverage * 0.92);
   const dusk = duskFor(connection, wallet);
   const market = await dusk.get.market(snapshot.pair);
   const baseMint = asPubkey(market.baseSide.assetMint);
@@ -1001,37 +1099,58 @@ export async function sendDuskOpenLeverageTx(params: {
     const netOut = bn(quote.netAmountOut);
     minCollateralOut = (netOut * (BigInt(10000) - slipBps)) / BigInt(10000);
   } catch {
-  const slip = Math.min(0.5, Math.max(0.01, slippagePercent / 100));
-    const notionalDebt =
-      direction === "long"
-        ? marginUi * lev
-        : marginUi * lev * Math.max(snapshot.spotPriceSol, 0);
-    const collUiApprox =
-      direction === "long"
-        ? snapshot.spotPriceSol > 0
-          ? notionalDebt / snapshot.spotPriceSol
-          : 0
-        : notionalDebt;
-    minCollateralOut = collateralMint.equals(NATIVE_MINT)
-      ? BigInt(Math.floor(collUiApprox * (1 - slip) * 1e9))
-      : BigInt(
-          Math.floor(
-            collUiApprox * (1 - slip) * 10 ** snapshot.projectTokenDecimals
-          )
-        );
+    // Don't invent an optimistic floor — a high fake minCollateralOut is what
+    // makes max-leverage Phantom sims revert. Floor at 1 atom.
+    minCollateralOut = BigInt(1);
+  }
+  // Extra slip buffer on quoted min so near-max opens don't SlippageExceeded.
+  if (minCollateralOut > BigInt(1)) {
+    minCollateralOut = (minCollateralOut * BigInt(95)) / BigInt(100);
+    if (minCollateralOut < BigInt(1)) minCollateralOut = BigInt(1);
   }
 
   const setup: TransactionInstruction[] = [];
-  const debtTokProg = debtMint.equals(NATIVE_MINT)
-    ? TOKEN_PROGRAM_ID
-    : TOKEN_PROGRAM_ID;
+  const cleanup: TransactionInstruction[] = [];
+  const debtTokProg = TOKEN_PROGRAM_ID;
   const ownerDebtAta = getAssociatedTokenAddressSync(
     debtMint,
     owner,
     false,
     debtTokProg
   );
-  if (!(await connection.getAccountInfo(ownerDebtAta))) {
+  const ownerWsol = getAssociatedTokenAddressSync(
+    NATIVE_MINT,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+
+  // Flush leftover WSOL so Phantom doesn't show an "Unknown" token debit.
+  if (await connection.getAccountInfo(ownerWsol)) {
+    setup.push(
+      createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID)
+    );
+  }
+
+  if (debtMint.equals(NATIVE_MINT)) {
+    setup.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerDebtAta,
+        owner,
+        debtMint,
+        debtTokProg
+      )
+    );
+    setup.push(
+      SystemProgram.transfer({
+        fromPubkey: owner,
+        toPubkey: ownerDebtAta,
+        lamports: Number(marginRaw),
+      })
+    );
+    setup.push(createSyncNativeInstruction(ownerDebtAta));
+  } else if (!(await connection.getAccountInfo(ownerDebtAta))) {
     setup.push(
       createAssociatedTokenAccountIdempotentInstruction(
         owner,
@@ -1042,26 +1161,18 @@ export async function sendDuskOpenLeverageTx(params: {
       )
     );
   }
-  if (debtMint.equals(NATIVE_MINT)) {
-    let existing = BigInt(0);
-    try {
-      existing = BigInt(
-        (await connection.getTokenAccountBalance(ownerDebtAta)).value.amount
-      );
-    } catch {
-      existing = BigInt(0);
-    }
-    const need = marginRaw > existing ? marginRaw - existing : BigInt(0);
-    if (need > BigInt(0)) {
-      setup.push(
-        SystemProgram.transfer({
-          fromPubkey: owner,
-          toPubkey: ownerDebtAta,
-          lamports: Number(need),
-        })
-      );
-      setup.push(createSyncNativeInstruction(ownerDebtAta));
-    }
+
+  // Ensure WSOL ATA exists for short collateral (SOL) settlement paths.
+  if (!debtMint.equals(NATIVE_MINT)) {
+    setup.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerWsol,
+        owner,
+        NATIVE_MINT,
+        TOKEN_PROGRAM_ID
+      )
+    );
   }
 
   const openTx = await dusk.write.buildOpenLeverageTransaction({
@@ -1073,22 +1184,29 @@ export async function sendDuskOpenLeverageTx(params: {
     collateralMint,
     marginAmount: marginRaw.toString(),
     multiplierBps: multiplierBps.toString(),
-    minCollateralOut: minCollateralOut > BigInt(0) ? minCollateralOut.toString() : "1",
+    minCollateralOut:
+      minCollateralOut > BigInt(0) ? minCollateralOut.toString() : "1",
     ownerDebtAccount: ownerDebtAta,
     leveragePosition,
   });
+
+  // Unwrap any residual WSOL left after open (margin dust / unused wrap).
+  cleanup.push(
+    createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID)
+  );
 
   const signature = await sendLegacy(connection, wallet, [
     ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
     ...setup,
     ...openTx.instructions,
+    ...cleanup,
   ]);
 
   return {
     sigs: [signature],
     positionId: positionId.toBase58(),
     leveragePosition: leveragePosition.toBase58(),
-    debtRaw: marginRaw * (multiplierBps - BigInt(10_000)) / BigInt(10_000),
+    debtRaw: (marginRaw * (multiplierBps - BigInt(10_000))) / BigInt(10_000),
   };
 }
 
@@ -1100,7 +1218,7 @@ export async function sendDuskCloseLeverageTx(params: {
   direction: "long" | "short";
   positionId: PublicKey;
   slippagePercent?: number;
-}): Promise<{ signature: string }> {
+}): Promise<{ signature: string; receivedUi?: number; receivedSymbol?: "SOL" | "TOKEN" }> {
   const {
     connection,
     wallet,
@@ -1132,7 +1250,14 @@ export async function sendDuskCloseLeverageTx(params: {
     false,
     TOKEN_PROGRAM_ID
   );
+  const ownerWsol = getAssociatedTokenAddressSync(
+    NATIVE_MINT,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
   const setup: TransactionInstruction[] = [];
+  const cleanup: TransactionInstruction[] = [];
   if (!(await connection.getAccountInfo(ownerDebtAta))) {
     setup.push(
       createAssociatedTokenAccountIdempotentInstruction(
@@ -1144,6 +1269,18 @@ export async function sendDuskCloseLeverageTx(params: {
       )
     );
   }
+  // Long residual settles as WSOL — ensure ATA exists before close credits it.
+  if (debtMint.equals(NATIVE_MINT) && !(await connection.getAccountInfo(ownerWsol))) {
+    setup.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        ownerWsol,
+        owner,
+        NATIVE_MINT,
+        TOKEN_PROGRAM_ID
+      )
+    );
+  }
 
   const [leveragePosition] = deriveLeveragePositionAddress(
     snapshot.pair,
@@ -1151,7 +1288,6 @@ export async function sendDuskCloseLeverageTx(params: {
     positionId
   );
 
-  // Floor residual at 1 atom — program enforces health; slip is advisory.
   void slippagePercent;
   const closeTx = await dusk.write.closeLeverageTransaction({
     market: snapshot.pair,
@@ -1166,12 +1302,46 @@ export async function sendDuskCloseLeverageTx(params: {
     minAmountOut: "1",
   });
 
+  // Long residual is WSOL — unwrap to native SOL so UI/wallet match.
+  if (debtMint.equals(NATIVE_MINT)) {
+    cleanup.push(
+      createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID)
+    );
+  }
+
+  let balBefore = BigInt(0);
+  try {
+    balBefore = BigInt(
+      (await connection.getTokenAccountBalance(ownerDebtAta)).value.amount
+    );
+  } catch {
+    balBefore = BigInt(0);
+  }
+
   const signature = await sendLegacy(connection, wallet, [
     ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
     ...setup,
     ...closeTx.instructions,
+    ...cleanup,
   ]);
-  return { signature };
+
+  let receivedUi: number | undefined;
+  const receivedSymbol: "SOL" | "TOKEN" = debtMint.equals(NATIVE_MINT)
+    ? "SOL"
+    : "TOKEN";
+  if (!debtMint.equals(NATIVE_MINT)) {
+    try {
+      const after = BigInt(
+        (await connection.getTokenAccountBalance(ownerDebtAta)).value.amount
+      );
+      const delta = after > balBefore ? after - balBefore : BigInt(0);
+      receivedUi = Number(delta) / 10 ** (snapshot.projectTokenDecimals || 9);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return { signature, receivedUi, receivedSymbol };
 }
 
 /**
@@ -1689,4 +1859,159 @@ export async function sendDuskCloseBorrowTx(params: {
     withdrawIx,
   ]);
   return { signature };
+}
+
+/**
+ * Client-side close preview for Dusk leverage positions (no V1 onChain PDA).
+ * Residual settles in the debt asset: long → SOL, short → project token.
+ */
+export function quoteDuskCloseFromPosition(params: {
+  direction: "long" | "short";
+  leverage: number;
+  marginUi: number;
+  entrySpotSol: number;
+  collateralRaw?: string;
+  debtRaw?: string;
+  snapshot: OmnipairPoolSnapshot;
+  slippagePercent?: number;
+  solUsd: number;
+  totalSupply?: number;
+}): import("./omnipairLending").ClosePositionQuote {
+  const {
+    direction,
+    leverage,
+    marginUi,
+    entrySpotSol,
+    snapshot,
+    slippagePercent = 8,
+    solUsd,
+    totalSupply = 1_000_000_000,
+  } = params;
+  const dec = snapshot.projectTokenDecimals || 9;
+  const scale = 10 ** dec;
+  const L = Math.max(1, leverage);
+  const spot = Math.max(snapshot.spotPriceSol, 0);
+  const markSpotSol = spot;
+  const markPriceUsd = markSpotSol * solUsd;
+  const markMcapUsd = markPriceUsd * totalSupply;
+  const swapFeeBps =
+    (snapshot.swapFeeBps ?? OMNIPAIR_SWAP_FEE_BPS) + 30; /* platform */
+
+  let collProjUi = 0;
+  let collSolUi = 0;
+  let debtSolUi = 0;
+  let debtProjUi = 0;
+
+  if (params.collateralRaw && params.debtRaw) {
+    if (direction === "long") {
+      collProjUi = Number(BigInt(params.collateralRaw)) / scale;
+      debtSolUi = Number(BigInt(params.debtRaw)) / 1e9;
+    } else {
+      collSolUi = Number(BigInt(params.collateralRaw)) / 1e9;
+      debtProjUi = Number(BigInt(params.debtRaw)) / scale;
+    }
+  } else if (direction === "long") {
+    debtSolUi = marginUi * Math.max(0, L - 1);
+    const spendSol = marginUi * L;
+    collProjUi =
+      entrySpotSol > 0
+        ? spendSol / entrySpotSol
+        : spot > 0
+          ? spendSol / spot
+          : 0;
+  } else {
+    debtProjUi = marginUi * Math.max(0, L - 1);
+    const notionalTok = marginUi * L;
+    collSolUi =
+      entrySpotSol > 0
+        ? notionalTok * entrySpotSol
+        : spot > 0
+          ? notionalTok * spot
+          : 0;
+  }
+
+  if (direction === "short") {
+    const xSol =
+      Number(snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
+    const yTok =
+      Number(snapshot.virtualReserveProjectRaw ?? snapshot.reserveProjectRaw) /
+      scale;
+    const feeRate = (snapshot.swapFeeBps ?? 30) / 10_000;
+    const platRate = 30 / 10_000;
+    let tokensFromColl = 0;
+    let impactPct = 0;
+    if (collSolUi > 0 && xSol > 0 && yTok > 0) {
+      const dxGross = collSolUi * (1 - platRate);
+      const dxNet = dxGross * (1 - feeRate);
+      tokensFromColl = (dxNet * yTok) / (xSol + dxNet);
+      const midTok = markSpotSol > 0 ? collSolUi / markSpotSol : 0;
+      impactPct =
+        midTok > 0
+          ? Math.max(0, ((midTok - tokensFromColl) / midTok) * 100)
+          : 0;
+    }
+    const residualTok = Math.max(0, tokensFromColl - debtProjUi);
+    const slipFactor = 1 + Math.max(0.5, slippagePercent) / 100;
+    const minResidualTok = Math.max(
+      0,
+      tokensFromColl / slipFactor - debtProjUi
+    );
+    return {
+      direction,
+      collateralUi: collSolUi,
+      collateralSymbol: "SOL",
+      debtUi: debtProjUi,
+      debtSymbol: "TOKEN",
+      receiveUi: residualTok,
+      minReceiveUi: minResidualTok,
+      receiveSymbol: "TOKEN",
+      grossSwapOutUi: tokensFromColl,
+      swapFeeBps,
+      swapFeeUi: collSolUi * (swapFeeBps / 10_000),
+      priceImpactPct: impactPct,
+      markSpotSol,
+      markPriceUsd,
+      markMcapUsd,
+      singleSignatureLikely: true,
+    };
+  }
+
+  // Long: sell collateral tokens → SOL, residual = SOL − debt (inline CPMM).
+  const xTok =
+    Number(snapshot.virtualReserveProjectRaw ?? snapshot.reserveProjectRaw) /
+    scale;
+  const ySol =
+    Number(snapshot.virtualReserveSolRaw ?? snapshot.reserveSolRaw) / 1e9;
+  const feeRate = (snapshot.swapFeeBps ?? 30) / 10_000;
+  const platRate = 30 / 10_000;
+  let grossSol = 0;
+  let impactPct = 0;
+  if (collProjUi > 0 && xTok > 0 && ySol > 0) {
+    const dxGross = collProjUi * (1 - platRate);
+    const dxNet = dxGross * (1 - feeRate);
+    grossSol = (dxNet * ySol) / (xTok + dxNet);
+    const midSol = markSpotSol * collProjUi;
+    impactPct =
+      midSol > 0 ? Math.max(0, ((midSol - grossSol) / midSol) * 100) : 0;
+  }
+  const slipFactor = 1 + Math.max(0.5, slippagePercent) / 100;
+  const minGrossSol = grossSol / slipFactor;
+  return {
+    direction,
+    collateralUi: collProjUi,
+    collateralSymbol: "TOKEN",
+    debtUi: debtSolUi,
+    debtSymbol: "SOL",
+    receiveUi: Math.max(0, grossSol - debtSolUi),
+    minReceiveUi: Math.max(0, minGrossSol - debtSolUi),
+    receiveSymbol: "SOL",
+    grossSwapOutUi: grossSol,
+    swapFeeBps,
+    swapFeeUi: grossSol * (swapFeeBps / 10_000),
+    priceImpactPct: impactPct,
+    markSpotSol,
+    markPriceUsd,
+    markMcapUsd,
+    singleSignatureLikely: true,
+  };
 }
