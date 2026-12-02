@@ -1257,7 +1257,13 @@ function LeveragePanel({
           protocol: poolProtocol,
         })
       : 1;
-  const maxLev = clampLeverage(maxLevRaw, maxLevRaw);
+  // Solver max still fails on-chain IM by a few tenths (3.0× landed as 2.8×).
+  // Show that executable ceiling as the slider max and submit it unchanged.
+  const executableMax = Math.max(
+    1,
+    Math.floor(maxLevRaw * 0.95 * 10) / 10
+  );
+  const maxLev = clampLeverage(executableMax, executableMax);
   const [leverage, setLeverage] = useState(() =>
     clampLeverage(Math.min(3, maxLev), maxLev)
   );
@@ -1749,18 +1755,6 @@ function LeveragePanel({
         positionId: duskPositionId,
         protocol: "dusk",
       });
-      // One long / one short per market — drop legacy duplicate local rows.
-      for (const sib of listOpenPositions(token.mint)) {
-        if (
-          sib.id !== row.id &&
-          sib.wallet === wallet.publicKey.toBase58() &&
-          sib.kind === "trade" &&
-          sib.direction === direction &&
-          sib.protocol === "dusk"
-        ) {
-          dismissOpenPosition(sib.id);
-        }
-      }
       window.dispatchEvent(new Event("tales:positions-updated"));
       setOpenPos({
         id: row.id,

@@ -81,6 +81,80 @@ function duskFor(connection: Connection, wallet: AnchorWallet) {
   });
 }
 
+export type OwnerDuskLeverageRow = {
+  positionId: string;
+  direction: "long" | "short";
+  /** On-chain multiplier (2.85 → 2.8 on the slider). */
+  leverage: number;
+  /** Implied from debt ÷ (L−1). 0 when the position is unlevered. */
+  marginUi: number;
+  debtRaw: string;
+  collateralRaw: string;
+};
+
+/** Live leverage PDAs for this wallet on one Dusk market. */
+export async function fetchOwnerDuskLeveragePositions(params: {
+  connection: Connection;
+  owner: PublicKey;
+  snapshot: OmnipairPoolSnapshot;
+}): Promise<OwnerDuskLeverageRow[]> {
+  const { connection, owner, snapshot } = params;
+  const dusk = duskFor(connection, readOnlyWallet(connection));
+  const market = await dusk.get.market(snapshot.pair);
+  const baseMint = asPubkey(market.baseSide.assetMint);
+  const projectIsBase = baseMint.equals(snapshot.projectMint);
+  const indexQuote = BigInt(
+    (market.debt as { quoteBorrowIndexNad?: { toString(): string } })
+      .quoteBorrowIndexNad?.toString?.() ?? "1000000000"
+  );
+  const indexBase = BigInt(
+    (market.debt as { baseBorrowIndexNad?: { toString(): string } })
+      .baseBorrowIndexNad?.toString?.() ?? "1000000000"
+  );
+  const all = await dusk.program.account.leveragePosition.all();
+  const rows: OwnerDuskLeverageRow[] = [];
+  for (const p of all) {
+    const acct = p.account as {
+      owner?: PublicKey;
+      market?: PublicKey;
+      positionId?: PublicKey;
+      debtAsset?: number;
+      multiplierBps?: { toString(): string };
+      debtShares?: { toString(): string };
+      debtPrincipal?: { toString(): string };
+      collateralAmount?: { toString(): string };
+    };
+    if (!acct.owner?.equals?.(owner) || !acct.market?.equals?.(snapshot.pair)) {
+      continue;
+    }
+    if (!acct.positionId) continue;
+    const debtIsQuote = Number(acct.debtAsset ?? 0) === 1;
+    const direction: "long" | "short" =
+      debtIsQuote === projectIsBase ? "long" : "short";
+    const multBps = Number(acct.multiplierBps?.toString?.() ?? "10000");
+    const shares = BigInt(acct.debtShares?.toString?.() ?? "0");
+    const principal = BigInt(acct.debtPrincipal?.toString?.() ?? "0");
+    const index = debtIsQuote ? indexQuote : indexBase;
+    const debtRaw =
+      shares > BigInt(0) ? (shares * index) / BigInt(1_000_000_000) : principal;
+    const collRaw = BigInt(acct.collateralAmount?.toString?.() ?? "0");
+    const debtDec = debtIsQuote ? 9 : snapshot.projectTokenDecimals || 9;
+    const debtUi = Number(debtRaw) / 10 ** debtDec;
+    const leverage = multBps > 0 ? multBps / 10_000 : 1;
+    const marginUi =
+      leverage > 1.001 && debtUi > 0 ? debtUi / (leverage - 1) : 0;
+    rows.push({
+      positionId: acct.positionId.toBase58(),
+      direction,
+      leverage,
+      marginUi,
+      debtRaw: debtRaw.toString(),
+      collateralRaw: collRaw.toString(),
+    });
+  }
+  return rows;
+}
+
 function readOnlyWallet(connection: Connection): AnchorWallet {
   return {
     publicKey: PublicKey.default,
@@ -1125,8 +1199,9 @@ export async function sendDuskOpenLeverageTx(params: {
   } = params;
   const owner = wallet.publicKey;
   if (!(marginUi > 0)) throw new Error("Enter margin");
-  // Small submit haircut — UI max is already dusk-clipped; this covers EMA drift.
-  let lev = Math.max(1, leverage * 0.95);
+  // Slider max is already the executable multiple. Do not haircut again
+  // (that turned a 3.0× pick into 2.8× after the user confirmed).
+  let lev = Math.max(1, leverage);
   const dusk = duskFor(connection, wallet);
   // Clear IncomeEpochNeedsRollover before sizing the open.
   await ensureDuskIncomeEpochsRolled({
@@ -1440,13 +1515,19 @@ export async function sendDuskAddToLeverageTx(params: {
       "That position is no longer open on-chain — refresh and open a new one."
     );
   }
-  const multiplierBps = BigInt(
+  // Slice leverage is the slider (1× = extra margin, no new borrow).
+  // Reusing the position multiplier turned a 1× top-up into another 2.8× borrow.
+  const onChainBps = Number(
     (pos as { multiplierBps?: { toString(): string } }).multiplierBps?.toString?.() ??
-      String(Math.max(10_001, Math.round((params.leverage ?? 1.5) * 10_000)))
+      "10000"
   );
-  // Start at position leverage; may step down to margin-only on IM failure.
+  const sliceLev = Math.max(
+    1,
+    params.leverage ?? (onChainBps > 0 ? onChainBps / 10_000 : 1)
+  );
+  const sliceBps = BigInt(Math.max(10_000, Math.round(sliceLev * 10_000)));
   let debtAmount =
-    (marginRaw * (multiplierBps - BigInt(10_000))) / BigInt(10_000);
+    (marginRaw * (sliceBps - BigInt(10_000))) / BigInt(10_000);
 
   const ownerDebtAta = getAssociatedTokenAddressSync(
     debtMint,
@@ -2721,6 +2802,10 @@ export async function quoteDuskCloseLive(params: {
       (pos as { marginAmount?: { toString(): string } }).marginAmount?.toString?.() ??
         "0"
     );
+    const multiplierBps = Number(
+      (pos as { multiplierBps?: { toString(): string } }).multiplierBps?.toString?.() ??
+        "0"
+    );
     // debtAsset: 0 = base, 1 = quote (WSOL on our markets for longs).
     const debtAssetNum = Number(
       (pos as { debtAsset?: number }).debtAsset ?? (direction === "long" ? 1 : 0)
@@ -2747,10 +2832,19 @@ export async function quoteDuskCloseLive(params: {
     const dec = snapshot.projectTokenDecimals || 9;
     const collDec = collMint.equals(NATIVE_MINT) ? 9 : dec;
     const debtDec = debtMint.equals(NATIVE_MINT) ? 9 : dec;
-    const marginCostUi =
+    const chainMarginUi =
       marginRaw > BigInt(0)
         ? Number(marginRaw) / 10 ** (direction === "long" ? 9 : dec)
-        : marginUi;
+        : 0;
+    // Local margin often misses a second deposit. Debt at the stored
+    // multiplier implies the levered margin; keep the larger of the two.
+    const debtUiForMargin =
+      Number(debtRaw) / 10 ** (debtMint.equals(NATIVE_MINT) ? 9 : dec);
+    const impliedMarginUi =
+      multiplierBps > 10_000 && debtUiForMargin > 0
+        ? debtUiForMargin / (multiplierBps / 10_000 - 1)
+        : 0;
+    const marginCostUi = Math.max(chainMarginUi, marginUi, impliedMarginUi);
 
     let netOut = BigInt(0);
     let feeAtoms = BigInt(0);

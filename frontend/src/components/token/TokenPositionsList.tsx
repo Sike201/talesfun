@@ -31,6 +31,7 @@ import {
 } from "@/lib/omnipairLending";
 import {
   quoteDuskCloseFromPosition,
+  fetchOwnerDuskLeveragePositions,
   quoteDuskCloseLive,
   type DuskCloseQuote,
   sendDuskCloseBorrowTx,
@@ -247,6 +248,10 @@ export default function TokenPositionsList({
   const [closeSlippage, setCloseSlippage] = useState(8);
   const [duskLiveQuote, setDuskLiveQuote] = useState<DuskCloseQuote | null>(
     null
+  );
+  /** Live PDA quotes keyed by position id — value/PnL/size match a Phantom close. */
+  const [duskQuotes, setDuskQuotes] = useState<Record<string, DuskCloseQuote>>(
+    {}
   );
 
   useEffect(() => {
@@ -500,6 +505,141 @@ export default function TokenPositionsList({
     usd,
   ]);
 
+  const duskPositionKey = displayTrades
+    .filter(p => p.positionId)
+    .map(p => `${p.id}:${p.positionId}:${p.marginUi}:${p.leverage}`)
+    .join("|");
+
+  useEffect(() => {
+    const rows = displayTrades.filter(
+      p =>
+        Boolean(p.positionId) &&
+        (p.protocol === "dusk" ||
+          !p.protocol ||
+          omnipairPoolSnapshot?.protocol === "dusk")
+    );
+    if (!rows.length || !omnipairPoolSnapshot || !connectedWallet) {
+      setDuskQuotes({});
+      return;
+    }
+    let cancelled = false;
+    const owner = new PublicKey(connectedWallet);
+    const anchorWallet = walletAdapter.publicKey
+      ? ({
+          publicKey: walletAdapter.publicKey,
+          signTransaction: walletAdapter.signTransaction?.bind(walletAdapter),
+          signAllTransactions:
+            walletAdapter.signAllTransactions?.bind(walletAdapter),
+        } as AnchorWallet)
+      : null;
+    void Promise.all(
+      rows.map(async p => {
+        const q = await quoteDuskCloseLive({
+          connection,
+          wallet: anchorWallet,
+          snapshot: omnipairPoolSnapshot,
+          direction: p.direction,
+          positionId: p.positionId!,
+          owner,
+          marginUi: p.marginUi,
+          leverage: p.leverage,
+          entrySpotSol: p.entrySpotSol,
+          slippagePercent: 8,
+          solUsd: usd,
+          totalSupply: supply,
+          markSpotSol: spotSol,
+          collateralRaw: p.collateralRaw,
+          debtRaw: p.debtRaw,
+        });
+        return [p.id, q] as const;
+      })
+    )
+      .then(pairs => {
+        if (!cancelled) setDuskQuotes(Object.fromEntries(pairs));
+      })
+      .catch(() => {
+        if (!cancelled) setDuskQuotes({});
+      });
+    return () => {
+      cancelled = true;
+    };
+    // duskPositionKey captures the open Dusk rows; avoid wallet-adapter identity churn.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    duskPositionKey,
+    spotSol,
+    usd,
+    supply,
+    connectedWallet,
+    omnipairPoolSnapshot?.pair?.toBase58?.(),
+    connection,
+  ]);
+
+  // Surface every on-chain Dusk PDA. A second long used to be deleted from
+  // local storage, so the card priced only the first 0.1 SOL.
+  useEffect(() => {
+    if (
+      !connectedWallet ||
+      !omnipairPoolSnapshot ||
+      omnipairPoolSnapshot.protocol !== "dusk"
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void fetchOwnerDuskLeveragePositions({
+      connection,
+      owner: new PublicKey(connectedWallet),
+      snapshot: omnipairPoolSnapshot,
+    })
+      .then(rows => {
+        if (cancelled) return;
+        const known = listOpenPositions(mint).filter(
+          p => p.wallet === connectedWallet
+        );
+        for (const row of rows) {
+          const cur = known.find(p => p.positionId === row.positionId);
+          if (!cur) {
+            upsertOpenPosition({
+              mint,
+              wallet: connectedWallet,
+              kind: "trade",
+              direction: row.direction,
+              leverage: Math.round(row.leverage * 10) / 10,
+              marginUi: row.marginUi,
+              entrySpotSol: spotSol > 0 ? spotSol : 0,
+              entrySolUsd: usd,
+              signature: row.positionId,
+              positionId: row.positionId,
+              protocol: "dusk",
+              debtRaw: row.debtRaw,
+              collateralRaw: row.collateralRaw,
+            });
+            continue;
+          }
+          const marginShort = row.marginUi > cur.marginUi * 1.05;
+          const levOff = Math.abs(row.leverage - cur.leverage) > 0.15;
+          if (marginShort || levOff) {
+            upsertOpenPosition({
+              ...cur,
+              leverage: Math.round(row.leverage * 10) / 10,
+              marginUi: Math.max(cur.marginUi, row.marginUi),
+              debtRaw: row.debtRaw,
+              collateralRaw: row.collateralRaw,
+              protocol: "dusk",
+            });
+          }
+        }
+      })
+      .catch(e => {
+        console.warn("[dusk] hydrate leverage positions", e);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Entry spot is only used when inserting a missing PDA.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectedWallet, mint, omnipairPoolSnapshot?.pair?.toBase58?.(), connection]);
+
   const displayLoans = useMemo(() => {
     if (loanRows.length > 0) return loanRows;
     if (!onChain || !omnipairPoolSnapshot || !connectedWallet) return [];
@@ -603,8 +743,10 @@ export default function TokenPositionsList({
     const duskMarket = omnipairPoolSnapshot?.protocol === "dusk";
     for (const p of displayTrades) {
       const duskRow = duskMarket || p.protocol === "dusk";
+      const live = duskRow ? duskQuotes[p.id] : undefined;
       const duskQuote =
-        duskRow && omnipairPoolSnapshot
+        live ??
+        (duskRow && omnipairPoolSnapshot
           ? quoteDuskCloseFromPosition({
               direction: p.direction,
               leverage: p.leverage,
@@ -618,7 +760,7 @@ export default function TokenPositionsList({
               totalSupply: supply,
               markSpotSol: spotSol,
             })
-          : null;
+          : null);
       const exec = duskQuote
         ? {
             entryUsd:
@@ -648,14 +790,34 @@ export default function TokenPositionsList({
           ? rowRisk.collateralUsd
           : tradeExposureUsd(p);
       const debtUsd = rowRisk?.debtUsd != null ? Math.max(0, rowRisk.debtUsd) : 0;
+      const liveCard = duskQuotes[p.id];
+      const liveValueUsd = liveCard
+        ? liveCard.receiveSymbol === "SOL"
+          ? liveCard.receiveUi * usd
+          : liveCard.receiveUi * spotSol * usd
+        : 0;
+      const liveSizeUsd = liveCard
+        ? liveCard.collateralSymbol === "SOL"
+          ? liveCard.collateralUi * usd
+          : liveCard.collateralUi * spotSol * usd
+        : 0;
       const equityUsd =
-        rowRisk != null
-          ? Math.max(0, collUsd - debtUsd)
-          : Math.min(exec.markUsd, collUsd > 0 ? collUsd : exec.markUsd);
-      const sizeUsd = Math.max(collUsd, equityUsd);
+        liveCard != null
+          ? liveValueUsd
+          : rowRisk != null
+            ? Math.max(0, collUsd - debtUsd)
+            : Math.min(exec.markUsd, collUsd > 0 ? collUsd : exec.markUsd);
+      const sizeUsd =
+        liveCard != null && liveSizeUsd > 0
+          ? liveSizeUsd
+          : Math.max(collUsd, equityUsd);
       value += equityUsd;
       pnl +=
-        rowRisk != null ? equityUsd - exec.entryUsd : exec.pnlUsd;
+        liveCard != null
+          ? liveCard.realizedPnlUsd
+          : rowRisk != null
+            ? equityUsd - exec.entryUsd
+            : exec.pnlUsd;
       exposure += sizeUsd;
     }
     for (const p of displayLoans) {
@@ -674,7 +836,7 @@ export default function TokenPositionsList({
       exposure += Math.max(coll, equity);
     }
     return { value, pnl, exposure };
-  }, [displayTrades, displayLoans, onChain, omnipairPoolSnapshot, spotSol, risk, usd, supply]);
+  }, [displayTrades, displayLoans, onChain, omnipairPoolSnapshot, spotSol, risk, usd, supply, duskQuotes]);
 
   const anchorWallet = () => {
     if (!walletAdapter.publicKey || !walletAdapter.signTransaction) return null;
@@ -940,8 +1102,10 @@ export default function TokenPositionsList({
   const renderTradeRow = (p: OpenLeveragePosition) => {
     const duskRow =
       p.protocol === "dusk" || omnipairPoolSnapshot?.protocol === "dusk";
+    const live = duskRow ? duskQuotes[p.id] : undefined;
     const duskQuote =
-      duskRow && omnipairPoolSnapshot
+      live ??
+      (duskRow && omnipairPoolSnapshot
         ? quoteDuskCloseFromPosition({
             direction: p.direction,
             leverage: p.leverage,
@@ -955,7 +1119,7 @@ export default function TokenPositionsList({
             totalSupply: supply,
             markSpotSol: spotSol,
           })
-        : null;
+        : null);
     const execMark = duskQuote
       ? {
           entryUsd:
@@ -1004,12 +1168,18 @@ export default function TokenPositionsList({
     const busy = busyId === p.id;
     const sideLabel = p.direction === "long" ? "Long" : "Short";
     // Prefer live leverage from collateral / equity over stale local 10×.
+    const accountingLev =
+      live && live.marginCostUi > 0
+        ? (live.marginCostUi + live.debtUi) / live.marginCostUi
+        : 0;
     const liveLev =
-      equityFromRisk > 0 && collUsd > equityFromRisk
-        ? collUsd / equityFromRisk
-        : debtUsd > 0 && execMark.entryUsd > 0
-          ? (execMark.entryUsd + debtUsd) / execMark.entryUsd
-          : p.leverage;
+      accountingLev > 1
+        ? accountingLev
+        : equityFromRisk > 0 && collUsd > equityFromRisk
+          ? collUsd / equityFromRisk
+          : debtUsd > 0 && execMark.entryUsd > 0
+            ? (execMark.entryUsd + debtUsd) / execMark.entryUsd
+            : p.leverage;
     const lev =
       liveLev > 0 ? `${Math.min(liveLev, 50).toFixed(1)}x ` : "";
 
