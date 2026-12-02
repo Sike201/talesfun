@@ -63,9 +63,10 @@ pub const GRADUATION_THRESHOLD_LAMPORTS: u64 = 85_000_000_000;
 /// Creator fee removed — no escrow split on buys.
 pub const CREATOR_FEE_BPS: u16 = 0;
 
-/// Bonding-curve fee. Stays in the vault (buyers are priced on the net SOL).
-/// `dev-graduation` (5 SOL) uses 4% so the raise holds 0.2 SOL of fee, enough to open the pool.
-/// Production (85 SOL) uses 1%, which holds 0.85 SOL; 0.2 SOL of that is skimmed at graduation.
+/// Bonding-curve fee. Priced out of the buy, then held in `sol_vault` apart from tradable reserves.
+/// At graduation, 0.2 SOL of that fee stays in the vault for the pool-open cost. The rest is
+/// sent to `platform.fee_recipient` (the treasury). The curve's own SOL is not reduced.
+/// `dev-graduation` (5 SOL net) uses 4%. Production (85 SOL net) uses 1%.
 #[cfg(feature = "dev-graduation")]
 pub const LP_FEE_BPS: u16 = 400;
 #[cfg(not(feature = "dev-graduation"))]
@@ -86,10 +87,8 @@ pub const BONDING_CURVE_ALLOCATION: u64 = 793_100_000_000_000_000; // 793.1M * 1
 /// Tokens seeded into GAMM pool at graduation (~20.7% of supply)
 pub const GAMM_POOL_ALLOCATION: u64 = 206_900_000_000_000_000; // 206.9M * 10^9
 
-/// Flat SOL taken from the vault when a token graduates.
-/// Pays Omnipair's 0.2 SOL pair-creation fee. The market opener
-/// (`platform.fee_recipient`) receives it, then pays that fee while opening the pool.
-/// On the 5 SOL dev curve this is the whole 4% fee. On the 85 SOL curve it is 0.2 of the 0.85 SOL fee.
+/// Fee SOL that stays in `sol_vault` at graduation to pay the pool-open cost.
+/// Surplus curve fees above this go to the treasury. Curve liquidity is not touched.
 pub const GRADUATION_POOL_FEE_LAMPORTS: u64 = 200_000_000;
 
 /// `sol_vault` is a 0-byte System-owned PDA; this is its rent-exempt lamport minimum.
@@ -227,17 +226,20 @@ pub mod higher_launchpad {
 
     /// Buy tokens from the bonding curve.
     /// Uses constant-product AMM: k = virtual_sol * virtual_tokens
-    /// Deducts the curve fee (`TOTAL_FEE_BPS`) before pricing; the full SOL payment stays in the vault
-    /// so the fee remains as bonding-curve liquidity (no creator escrow split).
+    /// The curve fee is priced out of the buy. Both net SOL and the fee land in `sol_vault`,
+    /// but only the net SOL is tradable curve liquidity. Fees are tracked separately and
+    /// cannot be sold against.
     pub fn buy(ctx: Context<Trade>, sol_amount: u64, min_tokens_out: u64) -> Result<()> {
         let token_state = &mut ctx.accounts.token_state;
 
         require!(token_state.phase == TokenPhase::Bonding, LaunchpadError::NotOnBondingCurve);
         require!(sol_amount > 0, LaunchpadError::ZeroAmount);
 
-        // Curve fee: price tokens on net, but deposit full gross into the vault.
         let curve_fee = (sol_amount as u128 * TOTAL_FEE_BPS as u128 / 10_000) as u64;
-        let net_sol_amount = sol_amount - curve_fee;
+        let net_sol_amount = sol_amount
+            .checked_sub(curve_fee)
+            .ok_or(LaunchpadError::MathOverflow)?;
+        require!(net_sol_amount > 0, LaunchpadError::ZeroAmount);
 
         // Calculate tokens out using net amount after fee
         let tokens_out = calculate_tokens_out(
@@ -249,7 +251,7 @@ pub mod higher_launchpad {
         require!(tokens_out >= min_tokens_out, LaunchpadError::SlippageExceeded);
         require!(tokens_out <= token_state.real_token_reserve, LaunchpadError::InsufficientLiquidity);
 
-        // Full SOL payment → sol_vault (fee stays in-curve as liquidity)
+        // Net SOL and the fee both sit in the vault. Only net is added to reserves below.
         anchor_lang::system_program::transfer(
             CpiContext::new(
                 ctx.accounts.system_program.key(),
@@ -277,13 +279,36 @@ pub mod higher_launchpad {
         );
         token::transfer(cpi_ctx, tokens_out)?;
 
-        // Reserves include the full gross (fee remains as curve liquidity)
-        token_state.virtual_sol_reserve += sol_amount;
-        token_state.virtual_token_reserve -= tokens_out;
-        token_state.real_sol_reserve += sol_amount;
-        token_state.real_token_reserve -= tokens_out;
-        token_state.sol_raised += sol_amount;
-        token_state.tokens_sold += tokens_out;
+        // Tradable reserves move by the net SOL only. The fee stays in the vault,
+        // tracked in `creator_fees_accumulated`, and is not part of the curve.
+        token_state.virtual_sol_reserve = token_state
+            .virtual_sol_reserve
+            .checked_add(net_sol_amount)
+            .ok_or(LaunchpadError::MathOverflow)?;
+        token_state.virtual_token_reserve = token_state
+            .virtual_token_reserve
+            .checked_sub(tokens_out)
+            .ok_or(LaunchpadError::MathOverflow)?;
+        token_state.real_sol_reserve = token_state
+            .real_sol_reserve
+            .checked_add(net_sol_amount)
+            .ok_or(LaunchpadError::MathOverflow)?;
+        token_state.real_token_reserve = token_state
+            .real_token_reserve
+            .checked_sub(tokens_out)
+            .ok_or(LaunchpadError::MathOverflow)?;
+        token_state.sol_raised = token_state
+            .sol_raised
+            .checked_add(net_sol_amount)
+            .ok_or(LaunchpadError::MathOverflow)?;
+        token_state.tokens_sold = token_state
+            .tokens_sold
+            .checked_add(tokens_out)
+            .ok_or(LaunchpadError::MathOverflow)?;
+        token_state.creator_fees_accumulated = token_state
+            .creator_fees_accumulated
+            .checked_add(curve_fee)
+            .ok_or(LaunchpadError::MathOverflow)?;
 
         emit!(TradeEvent {
             mint: token_state.mint,
@@ -336,13 +361,16 @@ pub mod higher_launchpad {
         require!(sol_out >= min_sol_out, LaunchpadError::SlippageExceeded);
         require!(sol_out <= token_state.real_sol_reserve, LaunchpadError::InsufficientLiquidity);
 
-        // Keep `sol_vault` rent-exempt: payout must leave at least the 0-data rent minimum.
+        // Keep rent plus the fee SOL that is sitting in the vault but is not tradable.
         let rent_min = sol_vault_rent_exempt_min()?;
+        let reserved = rent_min
+            .checked_add(token_state.creator_fees_accumulated)
+            .ok_or(LaunchpadError::MathOverflow)?;
         let vault_lamports = ctx.accounts.sol_vault.lamports();
         let lamports_after = vault_lamports
             .checked_sub(sol_out)
             .ok_or(LaunchpadError::MathOverflow)?;
-        require!(lamports_after >= rent_min, LaunchpadError::InsufficientLiquidity);
+        require!(lamports_after >= reserved, LaunchpadError::InsufficientLiquidity);
 
         // Transfer tokens from seller to vault (burn mechanism)
         let cpi_ctx = CpiContext::new(
@@ -430,46 +458,17 @@ pub mod higher_launchpad {
         Ok(())
     }
 
-    /// Claim accumulated creator royalties from a graduated GAMM pool.
-    /// In production, this proxies to the Omnipair claim instruction.
-    pub fn claim_creator_fees(ctx: Context<ClaimFees>) -> Result<()> {
-        let token_state = &mut ctx.accounts.token_state;
+    /// Retired. Curve fees are settled from `sol_vault` at graduation.
+    /// `creator_fees_accumulated` is that vault-held fee balance, not an escrow claim.
+    pub fn claim_creator_fees(_ctx: Context<ClaimFees>) -> Result<()> {
+        err!(LaunchpadError::NothingToClaim)
+    }
 
-        require!(token_state.phase == TokenPhase::Graduated, LaunchpadError::NotGraduated);
-        require!(
-            ctx.accounts.claimer.key() == token_state.creator_fee_recipient
-                || ctx.accounts.claimer.key() == token_state.creator,
-            LaunchpadError::Unauthorized
-        );
-        require!(token_state.creator_fees_accumulated > 0, LaunchpadError::NothingToClaim);
-
-        let amount = token_state.creator_fees_accumulated;
-        token_state.creator_fees_accumulated = 0;
-
-        // Transfer from fee escrow to claimer via PDA-signed CPI
-        // In production: CPI to Omnipair's claim instruction
-        let mint_key = token_state.mint;
-        let escrow_seeds = &[b"fee_escrow", mint_key.as_ref(), &[ctx.bumps.fee_escrow]];
-
-        anchor_lang::system_program::transfer(
-            CpiContext::new_with_signer(
-                ctx.accounts.system_program.key(),
-                anchor_lang::system_program::Transfer {
-                    from: ctx.accounts.fee_escrow.to_account_info(),
-                    to: ctx.accounts.claimer.to_account_info(),
-                },
-                &[escrow_seeds],
-            ),
-            amount,
-        )?;
-
-        emit!(FeesClaimed {
-            mint: token_state.mint,
-            claimer: ctx.accounts.claimer.key(),
-            amount,
-            timestamp: Clock::get()?.unix_timestamp,
-        });
-
+    /// Point `platform.fee_recipient` at the treasury. Only the platform authority can call this.
+    /// Surplus curve fees (everything above the 0.2 SOL pool-open reserve) are sent there.
+    pub fn set_fee_recipient(ctx: Context<SetFeeRecipient>, new_recipient: Pubkey) -> Result<()> {
+        require!(new_recipient != Pubkey::default(), LaunchpadError::InvalidPlatformFeeRecipient);
+        ctx.accounts.platform.fee_recipient = new_recipient;
         Ok(())
     }
 
@@ -492,6 +491,7 @@ pub mod higher_launchpad {
         config: OmnipairPoolConfigArgs,
     ) -> Result<()> {
         let token_state = &mut ctx.accounts.token_state;
+        require_platform_operator(&ctx.accounts.platform, &ctx.accounts.deployer.key())?;
         require!(
             token_state.phase == TokenPhase::Graduated,
             LaunchpadError::NotGraduated
@@ -582,18 +582,28 @@ pub mod higher_launchpad {
         let spendable_lamports = vault_lamports
             .checked_sub(rent_min)
             .ok_or(LaunchpadError::MathOverflow)?;
+        // Seed only tradable curve SOL. Fee SOL left in the vault is paid to the
+        // opener as native lamports and is not part of the pool ratio.
+        let sol_for_pool = token_state.real_sol_reserve;
+        require!(sol_for_pool > 0, LaunchpadError::InsufficientLiquidity);
+        require!(
+            spendable_lamports >= sol_for_pool,
+            LaunchpadError::InsufficientLiquidity
+        );
+        let opener_lamports = spendable_lamports
+            .checked_sub(sol_for_pool)
+            .ok_or(LaunchpadError::MathOverflow)?;
 
         let v_sol = token_state.virtual_sol_reserve;
         let v_token = token_state.virtual_token_reserve;
         let initial_vault_tokens = ctx.accounts.token_vault.amount;
 
-        require!(spendable_lamports > 0, LaunchpadError::InsufficientLiquidity);
         require!(initial_vault_tokens > 0, LaunchpadError::InsufficientLiquidity);
         require!(v_sol > 0 && v_token > 0, LaunchpadError::MathOverflow);
 
         // Terminal bonding spot (raw): virtual_token / virtual_sol → pool token amount for this SOL.
         let token_amount_for_pool =
-            token_amount_for_omnipair_at_terminal_price(spendable_lamports, v_sol, v_token)?;
+            token_amount_for_omnipair_at_terminal_price(sol_for_pool, v_sol, v_token)?;
         require!(token_amount_for_pool > 0, LaunchpadError::InsufficientLiquidity);
         require!(
             token_amount_for_pool <= initial_vault_tokens,
@@ -606,7 +616,7 @@ pub mod higher_launchpad {
 
         msg!(
             "bootstrap_omnipair_pool: spendable_lamports={} token_for_pool={} vault_before={} leftover_burn={} v_sol={} v_token={}",
-            spendable_lamports,
+            sol_for_pool,
             token_amount_for_pool,
             initial_vault_tokens,
             leftover_burn,
@@ -615,14 +625,28 @@ pub mod higher_launchpad {
         );
 
         let (amount0_in, amount1_in) = if token0 == wsol {
-            (spendable_lamports, token_amount_for_pool)
+            (sol_for_pool, token_amount_for_pool)
         } else {
-            (token_amount_for_pool, spendable_lamports)
+            (token_amount_for_pool, sol_for_pool)
         };
 
         let mint_key = token_state.mint;
         let vault_seeds: &[&[u8]] = &[b"sol_vault", mint_key.as_ref(), &[token_state.vault_bump]];
         let signer_seeds: &[&[&[u8]]] = &[vault_seeds];
+
+        if opener_lamports > 0 {
+            anchor_lang::system_program::transfer(
+                CpiContext::new_with_signer(
+                    ctx.accounts.system_program.key(),
+                    anchor_lang::system_program::Transfer {
+                        from: ctx.accounts.sol_vault.to_account_info(),
+                        to: ctx.accounts.deployer.to_account_info(),
+                        },
+                    signer_seeds,
+                ),
+                opener_lamports,
+            )?;
+        }
 
         anchor_lang::system_program::transfer(
             CpiContext::new_with_signer(
@@ -633,7 +657,7 @@ pub mod higher_launchpad {
                 },
                 signer_seeds,
             ),
-            spendable_lamports,
+            sol_for_pool,
         )?;
 
         let sync_ix = anchor_spl::token::spl_token::instruction::sync_native(
@@ -697,6 +721,7 @@ pub mod higher_launchpad {
         token_state.gamm_pool = expected_pair;
         token_state.real_sol_reserve = 0;
         token_state.real_token_reserve = 0;
+        token_state.creator_fees_accumulated = 0;
 
         emit!(OmnipairPoolBootstrapped {
             mint: token_state.mint,
@@ -715,6 +740,7 @@ pub mod higher_launchpad {
     /// The client then creates the Dusk market with `@omnipair/dusk-sdk` and calls `link_dusk_market`.
     pub fn release_graduation_reserves(ctx: Context<ReleaseGraduationReserves>) -> Result<()> {
         let token_state = &mut ctx.accounts.token_state;
+        require_platform_operator(&ctx.accounts.platform, &ctx.accounts.deployer.key())?;
         require!(
             token_state.phase == TokenPhase::Graduated,
             LaunchpadError::NotGraduated
@@ -731,17 +757,25 @@ pub mod higher_launchpad {
         let spendable_lamports = vault_lamports
             .checked_sub(rent_min)
             .ok_or(LaunchpadError::MathOverflow)?;
+        let sol_for_pool = token_state.real_sol_reserve;
+        require!(sol_for_pool > 0, LaunchpadError::InsufficientLiquidity);
+        require!(
+            spendable_lamports >= sol_for_pool,
+            LaunchpadError::InsufficientLiquidity
+        );
+        let opener_lamports = spendable_lamports
+            .checked_sub(sol_for_pool)
+            .ok_or(LaunchpadError::MathOverflow)?;
 
         let v_sol = token_state.virtual_sol_reserve;
         let v_token = token_state.virtual_token_reserve;
         let initial_vault_tokens = ctx.accounts.token_vault.amount;
 
-        require!(spendable_lamports > 0, LaunchpadError::InsufficientLiquidity);
         require!(initial_vault_tokens > 0, LaunchpadError::InsufficientLiquidity);
         require!(v_sol > 0 && v_token > 0, LaunchpadError::MathOverflow);
 
         let token_amount_for_pool =
-            token_amount_for_omnipair_at_terminal_price(spendable_lamports, v_sol, v_token)?;
+            token_amount_for_omnipair_at_terminal_price(sol_for_pool, v_sol, v_token)?;
         require!(token_amount_for_pool > 0, LaunchpadError::InsufficientLiquidity);
         require!(
             token_amount_for_pool <= initial_vault_tokens,
@@ -756,6 +790,20 @@ pub mod higher_launchpad {
         let vault_seeds: &[&[u8]] = &[b"sol_vault", mint_key.as_ref(), &[token_state.vault_bump]];
         let signer_seeds: &[&[&[u8]]] = &[vault_seeds];
 
+        if opener_lamports > 0 {
+            anchor_lang::system_program::transfer(
+                CpiContext::new_with_signer(
+                    ctx.accounts.system_program.key(),
+                    anchor_lang::system_program::Transfer {
+                        from: ctx.accounts.sol_vault.to_account_info(),
+                        to: ctx.accounts.deployer.to_account_info(),
+                        },
+                    signer_seeds,
+                ),
+                opener_lamports,
+            )?;
+        }
+
         anchor_lang::system_program::transfer(
             CpiContext::new_with_signer(
                 ctx.accounts.system_program.key(),
@@ -765,7 +813,7 @@ pub mod higher_launchpad {
                 },
                 signer_seeds,
             ),
-            spendable_lamports,
+            sol_for_pool,
         )?;
 
         let sync_ix = anchor_spl::token::spl_token::instruction::sync_native(
@@ -810,11 +858,12 @@ pub mod higher_launchpad {
 
         token_state.real_sol_reserve = 0;
         token_state.real_token_reserve = 0;
+        token_state.creator_fees_accumulated = 0;
 
         emit!(GraduationReservesReleased {
             mint: token_state.mint,
             deployer: ctx.accounts.deployer.key(),
-            sol_amount: spendable_lamports,
+            sol_amount: sol_for_pool,
             token_amount: token_amount_for_pool,
             tokens_burned: leftover_burn,
             timestamp: Clock::get()?.unix_timestamp,
@@ -826,6 +875,7 @@ pub mod higher_launchpad {
     /// Record the Dusk market created by the client SDK. The account must be owned by Dusk.
     pub fn link_dusk_market(ctx: Context<LinkDuskMarket>) -> Result<()> {
         let token_state = &mut ctx.accounts.token_state;
+        require_platform_operator(&ctx.accounts.platform, &ctx.accounts.deployer.key())?;
         require!(
             token_state.phase == TokenPhase::Graduated,
             LaunchpadError::NotGraduated
@@ -839,6 +889,13 @@ pub mod higher_launchpad {
         require_keys_eq!(
             *ctx.accounts.market.owner,
             DUSK_PROGRAM_ID,
+            LaunchpadError::InvalidDuskMarket
+        );
+        // The linked account must actually reference this mint. Ownership alone
+        // would accept any Dusk account, including another token's market.
+        let market_data = ctx.accounts.market.try_borrow_data()?;
+        require!(
+            account_data_contains_pubkey(&market_data, &token_state.mint),
             LaunchpadError::InvalidDuskMarket
         );
 
@@ -855,7 +912,20 @@ pub mod higher_launchpad {
     }
 }
 
-/// Tokens to pair with `spendable_lamports` so pool ratio matches terminal bonding spot
+fn require_platform_operator(platform: &PlatformState, signer: &Pubkey) -> Result<()> {
+    require_keys_eq!(*signer, platform.authority, LaunchpadError::Unauthorized);
+    Ok(())
+}
+
+fn account_data_contains_pubkey(data: &[u8], key: &Pubkey) -> bool {
+    let needle = key.as_ref();
+    if data.len() < needle.len() {
+        return false;
+    }
+    data.windows(needle.len()).any(|window| window == needle)
+}
+
+/// Tokens to pair with curve SOL so the pool ratio matches the terminal bonding spot
 /// `virtual_token / virtual_sol` (same units as the constant-product curve state).
 fn token_amount_for_omnipair_at_terminal_price(
     spendable_lamports: u64,
@@ -1005,7 +1075,7 @@ pub struct Trade<'info> {
     )]
     pub token_state: Account<'info, TokenState>,
 
-    #[account(mut)]
+    #[account(mut, address = token_state.mint)]
     pub mint: Account<'info, Mint>,
 
     #[account(
@@ -1073,7 +1143,7 @@ pub struct Graduate<'info> {
     )]
     pub token_state: Account<'info, TokenState>,
 
-    #[account(mut)]
+    #[account(mut, address = token_state.mint)]
     pub mint: Account<'info, Mint>,
 
     /// PDA holding mint authority — will be stripped of authority
@@ -1136,6 +1206,14 @@ pub struct ClaimFees<'info> {
 }
 
 #[derive(Accounts)]
+pub struct SetFeeRecipient<'info> {
+    #[account(mut, seeds = [b"platform"], bump = platform.bump)]
+    pub platform: Account<'info, PlatformState>,
+    #[account(mut, address = platform.authority)]
+    pub authority: Signer<'info>,
+}
+
+#[derive(Accounts)]
 pub struct BootstrapOmnipairPool<'info> {
     #[account(
         mut,
@@ -1187,6 +1265,9 @@ pub struct BootstrapOmnipairPool<'info> {
     pub system_program: Program<'info, System>,
     pub token_program: Program<'info, Token>,
     pub associated_token_program: Program<'info, AssociatedToken>,
+
+    #[account(seeds = [b"platform"], bump = platform.bump)]
+    pub platform: Account<'info, PlatformState>,
 }
 
 #[derive(Accounts)]
@@ -1240,6 +1321,9 @@ pub struct ReleaseGraduationReserves<'info> {
     pub system_program: Program<'info, System>,
     pub token_program: Program<'info, Token>,
     pub associated_token_program: Program<'info, AssociatedToken>,
+
+    #[account(seeds = [b"platform"], bump = platform.bump)]
+    pub platform: Account<'info, PlatformState>,
 }
 
 #[derive(Accounts)]
@@ -1262,9 +1346,10 @@ pub struct LinkDuskMarket<'info> {
     pub dusk_program: UncheckedAccount<'info>,
 
     pub deployer: Signer<'info>,
-}
 
-// ─── State accounts ────────────────────────────────────────────────────────────
+    #[account(seeds = [b"platform"], bump = platform.bump)]
+    pub platform: Account<'info, PlatformState>,
+}
 
 #[account]
 #[derive(InitSpace)]
@@ -1305,6 +1390,8 @@ pub struct TokenState {
 
     // Post-graduation
     pub gamm_pool: Pubkey,
+    /// Curve-fee lamports currently sitting in `sol_vault` and excluded from tradable reserves.
+    /// Not a creator claim. Graduation sends anything above 0.2 SOL to the treasury.
     pub creator_fees_accumulated: u64,
 
     pub bump: u8,
@@ -1411,11 +1498,13 @@ pub enum TradeType {
     Sell,
 }
 
-/// Shared graduation: skim 0.2 SOL from `sol_vault` for the Omnipair pool open, revoke mint authority, `phase = Graduated`.
+/// Shared graduation: keep the curve SOL plus up to 0.2 SOL of fees in `sol_vault`.
+/// Send any fee above 0.2 SOL to the treasury (`platform.fee_recipient`).
+/// Revoke mint authority and leave `gamm_pool` unset so only the platform authority
+/// can later release reserves.
 ///
-/// **Omnipair:** Pool creation is **not** done here — same-tx graduation only revokes mint authority and
-/// sets `gamm_pool` from the client placeholder. After graduation, call **`bootstrap_omnipair_pool`**
-/// (see `program/OMNIPAIR_INTEGRATION.md`) to CPI Omnipair `initialize` and persist the real pair PDA.
+/// **Omnipair:** Pool creation is **not** done here. After graduation, the platform
+/// authority calls `release_graduation_reserves` (Dusk) or `bootstrap_omnipair_pool`.
 fn graduate_token_now<'info>(
     token_state: &mut TokenState,
     platform: &mut PlatformState,
@@ -1423,7 +1512,7 @@ fn graduate_token_now<'info>(
     mint_authority: &AccountInfo<'info>,
     sol_vault: &AccountInfo<'info>,
     platform_fee_recipient: &AccountInfo<'info>,
-    gamm_pool_placeholder: &AccountInfo<'info>,
+    _gamm_pool_placeholder: &AccountInfo<'info>,
     system_program: &Program<'info, System>,
     token_program: &Program<'info, Token>,
     mint_authority_bump: u8,
@@ -1444,38 +1533,42 @@ fn graduate_token_now<'info>(
         LaunchpadError::InvalidPlatformFeeRecipient
     );
 
-    let pool_open_fee = GRADUATION_POOL_FEE_LAMPORTS;
-    require!(
-        token_state.real_sol_reserve >= pool_open_fee,
-        LaunchpadError::InsufficientLiquidity
-    );
-
-    let rent_min = sol_vault_rent_exempt_min()?;
-    let lamports_after_fee = sol_vault
-        .lamports()
-        .checked_sub(pool_open_fee)
+    let fees = token_state.creator_fees_accumulated;
+    let keep = fees.min(GRADUATION_POOL_FEE_LAMPORTS);
+    let to_treasury = fees
+        .checked_sub(keep)
         .ok_or(LaunchpadError::MathOverflow)?;
-    require!(lamports_after_fee >= rent_min, LaunchpadError::InsufficientLiquidity);
-
     let mint_key = token_state.mint;
-    let vault_seeds = &[b"sol_vault", mint_key.as_ref(), &[vault_bump]];
 
-    anchor_lang::system_program::transfer(
-        CpiContext::new_with_signer(
-            system_program.key(),
-            anchor_lang::system_program::Transfer {
-                from: sol_vault.clone(),
-                to: platform_fee_recipient.clone(),
-            },
-            &[vault_seeds],
-        ),
-        pool_open_fee,
-    )?;
+    if to_treasury > 0 {
+        let rent_min = sol_vault_rent_exempt_min()?;
+        let must_leave = rent_min
+            .checked_add(token_state.real_sol_reserve)
+            .ok_or(LaunchpadError::MathOverflow)?
+            .checked_add(keep)
+            .ok_or(LaunchpadError::MathOverflow)?;
+        let after = sol_vault
+            .lamports()
+            .checked_sub(to_treasury)
+            .ok_or(LaunchpadError::MathOverflow)?;
+        require!(after >= must_leave, LaunchpadError::InsufficientLiquidity);
 
-    token_state.real_sol_reserve = token_state
-        .real_sol_reserve
-        .checked_sub(pool_open_fee)
-        .ok_or(LaunchpadError::MathOverflow)?;
+        let vault_seeds = &[b"sol_vault", mint_key.as_ref(), &[vault_bump]];
+        anchor_lang::system_program::transfer(
+            CpiContext::new_with_signer(
+                system_program.key(),
+                anchor_lang::system_program::Transfer {
+                    from: sol_vault.clone(),
+                    to: platform_fee_recipient.clone(),
+                },
+                &[vault_seeds],
+            ),
+            to_treasury,
+        )?;
+    }
+
+    // The retained fee stays in the vault. It is not curve liquidity.
+    token_state.creator_fees_accumulated = keep;
 
     let auth_seeds = &[b"mint_authority", mint_key.as_ref(), &[mint_authority_bump]];
     let signer_seeds = &[&auth_seeds[..]];
@@ -1491,7 +1584,8 @@ fn graduate_token_now<'info>(
     token::set_authority(cpi_ctx, AuthorityType::MintTokens, None)?;
 
     token_state.phase = TokenPhase::Graduated;
-    token_state.gamm_pool = gamm_pool_placeholder.key();
+    // Ignore the client placeholder. A non-default value here blocks reserve release.
+    token_state.gamm_pool = Pubkey::default();
 
     platform.total_graduated = platform
         .total_graduated

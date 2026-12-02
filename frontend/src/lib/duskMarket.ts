@@ -41,6 +41,7 @@ import {
   marketCreationV0Transaction,
 } from "@omnipair/dusk-sdk";
 import {
+  getPlatformPDA,
   getProgram,
   getReadOnlyProgram,
   getSolVaultPDA,
@@ -689,6 +690,7 @@ async function releaseReserves(
   const program = getProgram(wallet, connection);
   const [tokenState] = getTokenStatePDA(mint);
   const [solVault] = getSolVaultPDA(mint);
+  const [platform] = getPlatformPDA();
   const tokenVault = getAssociatedTokenAddressSync(mint, solVault, true, TOKEN_PROGRAM_ID);
   try {
     await (program.methods as any)
@@ -700,6 +702,7 @@ async function releaseReserves(
         tokenVault,
         deployer: wallet.publicKey,
         wsolMint: NATIVE_MINT,
+        platform,
         systemProgram: SystemProgram.programId,
         tokenProgram: TOKEN_PROGRAM_ID,
       })
@@ -1155,6 +1158,7 @@ export async function graduateToDuskMarket(params: {
   const linked = state.gammPool as PublicKey;
   if (linked.equals(PublicKey.default)) {
     const launchpad = getProgram(wallet, connection);
+    const [platform] = getPlatformPDA();
     lastSig = await (launchpad.methods as any)
       .linkDuskMarket()
       .accounts({
@@ -1163,6 +1167,7 @@ export async function graduateToDuskMarket(params: {
         market,
         duskProgram: programId,
         deployer: owner,
+        platform,
       })
       .rpc();
   }

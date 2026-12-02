@@ -1,14 +1,36 @@
+/**
+ * CID plus an optional single filename. Rejects traversal, redirects, and header injection.
+ * CIDv0 (Qm…) and CIDv1 (baf…) only.
+ */
+export function safeIpfsPath(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const path = raw.trim();
+  if (path.length < 32 || path.length > 180) return null;
+  if (/[\r\n\\?#@]/.test(path) || path.includes("..") || path.includes("//")) return null;
+  if (!/^[A-Za-z0-9]+(?:\/[A-Za-z0-9._-]{1,80})?$/.test(path)) return null;
+  const cid = path.split("/")[0] ?? "";
+  if (/^Qm[1-9A-HJ-NP-Za-km-z]{44}$/.test(cid)) return path;
+  if (/^baf[a-z2-7]{20,100}$/.test(cid)) return path;
+  return null;
+}
+
 /** Extract CID (+ optional path) from ipfs:// or common gateway URLs. */
 export function extractIpfsPath(uri: string): string | null {
   const t = uri.trim();
   if (!t) return null;
   if (t.startsWith("ipfs://")) {
-    return t.replace(/^ipfs:\/\//i, "").replace(/^ipfs\//i, "");
+    return safeIpfsPath(t.replace(/^ipfs:\/\//i, "").replace(/^ipfs\//i, ""));
   }
   try {
     const u = new URL(t);
     const m = u.pathname.match(/\/ipfs\/(.+)$/i);
-    if (m?.[1]) return m[1];
+    if (m?.[1]) {
+      try {
+        return safeIpfsPath(decodeURIComponent(m[1]));
+      } catch {
+        return safeIpfsPath(m[1]);
+      }
+    }
   } catch {
     /* ignore */
   }

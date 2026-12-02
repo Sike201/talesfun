@@ -389,6 +389,17 @@
         {
           "name": "associated_token_program",
           "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "platform",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [112, 108, 97, 116, 102, 111, 114, 109]
+              }
+            ]
+          }
         }
       ],
       "args": [
@@ -1438,6 +1449,39 @@
       ]
     },
     {
+      "name": "set_fee_recipient",
+      "docs": [
+        "Point platform.fee_recipient at the treasury. Platform authority only.",
+        "Surplus curve fees above the 0.2 SOL pool-open reserve are sent there."
+      ],
+      "discriminator": [227, 18, 215, 42, 237, 246, 151, 66],
+      "accounts": [
+        {
+          "name": "platform",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [112, 108, 97, 116, 102, 111, 114, 109]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        }
+      ],
+      "args": [
+        {
+          "name": "new_recipient",
+          "type": "pubkey"
+        }
+      ]
+    },
+    {
       "name": "link_dusk_market",
       "docs": [
         "Record the Dusk market created by the client SDK. The account must be owned by Dusk."
@@ -1495,6 +1539,17 @@
         {
           "name": "deployer",
           "signer": true
+        },
+        {
+          "name": "platform",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [112, 108, 97, 116, 102, 111, 114, 109]
+              }
+            ]
+          }
         }
       ],
       "args": []
@@ -1866,6 +1921,17 @@
         {
           "name": "associated_token_program",
           "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "platform",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [112, 108, 97, 116, 102, 111, 114, 109]
+              }
+            ]
+          }
         }
       ],
       "args": []

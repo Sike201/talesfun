@@ -38,6 +38,7 @@ import { IDL as OmnipairIdl } from "@omnipair/program-interface";
 import type { Omnipair } from "@omnipair/program-interface";
 
 import {
+  getPlatformPDA,
   getProgram,
   getReadOnlyProgram,
   getSolVaultPDA,
@@ -1499,6 +1500,7 @@ async function sendBootstrapOmnipairPoolTxV1(params: {
 
   const [tokenState] = getTokenStatePDA(mint);
   const [solVault] = getSolVaultPDA(mint);
+  const [platform] = getPlatformPDA();
   const tokenVault = getAssociatedTokenAddressSync(mint, solVault, true);
 
   const config = {
@@ -1529,6 +1531,7 @@ async function sendBootstrapOmnipairPoolTxV1(params: {
       tokenVault,
       deployer: wallet.publicKey,
       wsolMint: NATIVE_MINT,
+      platform,
       systemProgram: SystemProgram.programId,
       tokenProgram: TOKEN_PROGRAM_ID,
       associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,

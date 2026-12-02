@@ -106,8 +106,10 @@ export const OMNIPAIR_PAIR_FEE_SOL: number = (() => {
 export const CREATOR_FEE_BPS = 0;
 /**
  * Bonding-curve fee, in bps. Stays in the vault.
- * A graduation target under 85 SOL is the dev curve: 4%, so a 5 SOL raise holds 0.2 SOL of fee.
- * The 85 SOL mainnet curve is 1%, which holds 0.85 SOL. Graduation skims 0.2 SOL of that for the pool open.
+ * A graduation target under 85 SOL is the dev curve: 4%.
+ * The 85 SOL mainnet curve is 1%.
+ * Fees sit in the vault apart from tradable SOL. At graduation, 0.2 SOL of fee stays
+ * for the pool open and the rest is sent to the treasury. The curve SOL is not reduced.
  * Must match the deployed program (`dev-graduation` vs production).
  */
 export const TOTAL_FEE_BPS = GRADUATION_SOL >= 85 ? 100 : 400;

@@ -816,6 +816,13 @@ function SwapPanel({
 
   const handleTrade = async () => {
     if (!connected || !amount || swapPendingRef.current) return;
+    const curveFull =
+      token.phase !== "bonding" ||
+      (token.targetSOL > 0 && token.solRaised >= token.targetSOL - 1e-8);
+    if (curveFull && !omnipairPoolSnapshot) {
+      toast.error("Something is happening. Swaps are paused while the market opens.");
+      return;
+    }
     swapPendingRef.current = true;
     setLoading(true);
     try {

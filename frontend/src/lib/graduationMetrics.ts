@@ -1,6 +1,7 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import { getReadOnlyProgram, getTokenStatePDA } from "@/lib/program";
 import { supabaseAdmin } from "@/lib/supabase-server";
+import { confirmedTxReferencesMint } from "@/lib/verifySubmittedTrade";
 
 export type GraduationSyncResult = {
   mint: string;
@@ -69,8 +70,19 @@ export async function syncGraduationMetricsForMint(params: {
     total_supply: postSupplyRaw.toString(),
     graduation_synced_at: new Date().toISOString(),
   };
-  if (bootstrapSignature && bootstrapSignature.trim()) {
-    update.bootstrap_signature = bootstrapSignature.trim();
+  const claimedSig = bootstrapSignature?.trim() ?? "";
+  if (/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(claimedSig)) {
+    try {
+      const tx = await connection.getParsedTransaction(claimedSig, {
+        commitment: "confirmed",
+        maxSupportedTransactionVersion: 0,
+      });
+      if (tx?.meta && !tx.meta.err && confirmedTxReferencesMint(tx, mintStr)) {
+        update.bootstrap_signature = claimedSig;
+      }
+    } catch (e) {
+      console.warn("[graduation] ignored unverified bootstrap signature", e);
+    }
   }
 
   const { error } = await supabaseAdmin.from("tokens").update(update).eq("mint", mintStr);

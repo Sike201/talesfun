@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import { cronRequestAuthorized } from "@/lib/cronAuth";
 import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { sendOmnipairSwapTx } from "@/lib/omnipairSwap";
 import {
@@ -11,16 +12,7 @@ import {
 export const dynamic = "force-dynamic";
 
 function authorize(request: NextRequest): boolean {
-  const secret = (
-    process.env.CRON_SECRET ||
-    process.env.OMNIPAIR_BOOTSTRAP_KEEPER_SECRET ||
-    ""
-  ).trim();
-  if (!secret) return false;
-  return (
-    request.headers.get("authorization") === `Bearer ${secret}` ||
-    request.headers.get("x-cron-secret") === secret
-  );
+  return cronRequestAuthorized(request);
 }
 
 function loadPayer(): Keypair {
@@ -35,6 +27,9 @@ function loadPayer(): Keypair {
  * GET /api/dev/omnipair-smoke?mint=...
  */
 export async function GET(request: NextRequest) {
+  if (process.env.ENABLE_DEV_SMOKE !== "1") {
+    return Response.json({ error: "Not found" }, { status: 404 });
+  }
   if (!authorize(request)) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }

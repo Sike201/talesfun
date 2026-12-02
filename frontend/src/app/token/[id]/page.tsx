@@ -41,6 +41,33 @@ import TokenPositionsList from "@/components/token/TokenPositionsList";
 import { listOpenPositions } from "@/lib/openPositions";
 import { Token, Trade, TOKEN_DECIMALS, TOKEN_RAW_PER_UI } from "@/types";
 import { Copy, CheckCircle2 } from "lucide-react";
+
+/** Curve has hit its raise, and the graduated market is not linked yet. */
+function curveFilledAwaitingMarket(token: Token): boolean {
+  const filled =
+    token.phase === "graduated" ||
+    token.phase === "ready_to_graduate" ||
+    (token.targetSOL > 0 && token.solRaised >= token.targetSOL - 1e-8);
+  return filled && !hasRealOmnipairPoolOnChain(token);
+}
+
+function CurveFilledPause() {
+  return (
+    <div
+      className="rounded-2xl border border-white/[0.08] bg-[#0c0c0c] px-6 py-10 text-center"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="mb-3 flex items-center justify-center gap-2">
+        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white/80" />
+        <p className="text-sm font-medium text-white">Something is happening</p>
+      </div>
+      <p className="mx-auto max-w-[16rem] text-[13px] leading-relaxed text-white/45">
+        The curve is full. Swaps are paused while the market opens.
+      </p>
+    </div>
+  );
+}
 import toast from "react-hot-toast";
 import { logTokenStateChainVsSupabase } from "@/lib/debugChainVsSupabase";
 import { logBondingPanelDebug } from "@/lib/bondingCurveQuote";
@@ -997,14 +1024,13 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
           <p className="mb-6 text-sm text-white/45">{token.ticker} · Bonding target reached</p>
 
           <div className="mb-4 flex items-center justify-center gap-2">
-            <div className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
-            <span className="text-sm font-semibold text-white/90">Opening the Omnipair market…</span>
+            <div className="h-1.5 w-1.5 animate-pulse rounded-full bg-white/80" />
+            <span className="text-sm font-medium text-white">Something is happening</span>
           </div>
 
           <p className="text-xs leading-relaxed text-white/45">
-            The bonding curve has filled. The graduation transaction is being
-            submitted automatically. This page will refresh once the token is live
-            on the GAMM pool.
+            The curve is full. Swaps are paused while the market opens. This page
+            will refresh once trading is available again.
           </p>
 
           <div className="mt-6 text-xs text-white/40">
@@ -1232,6 +1258,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             </div>
 
             {railView === "trade" ? (
+              curveFilledAwaitingMarket(token) ? (
+                <CurveFilledPause />
+              ) : (
               <TradingInterface
                 token={token}
                 spotPriceSol={
@@ -1251,6 +1280,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                 initialMode={tradingInitialMode}
                 initialLeverageDirection={tradingLeverageDir}
               />
+              )
             ) : (
               <div className="rounded-2xl border border-white/[0.08] bg-[#111111] p-3.5">
                 <TokenPositionsList
@@ -1517,7 +1547,11 @@ function BondingPhasePage({
           </div>
 
           <div className="token-layout-rail flex flex-col gap-4">
-            <TradingInterface token={token} modes={["swap"]} />
+            {curveFilledAwaitingMarket(token) ? (
+              <CurveFilledPause />
+            ) : (
+              <TradingInterface token={token} modes={["swap"]} />
+            )}
           </div>
         </div>
       </div>

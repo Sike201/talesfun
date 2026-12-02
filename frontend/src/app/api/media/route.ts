@@ -1,8 +1,10 @@
 import { NextRequest } from "next/server";
+import { sniffedStillImageMime } from "@/lib/imageUploadLimits";
 import {
   extractIpfsPath,
   isAllowedIpfsFetchUrl,
   pinataDedicatedGatewayHost,
+  safeIpfsPath,
 } from "@/lib/ipfs";
 
 export const runtime = "nodejs";
@@ -49,12 +51,12 @@ export async function GET(request: NextRequest) {
   const cidParam = request.nextUrl.searchParams.get("cid");
   const rawUrl = request.nextUrl.searchParams.get("url");
 
-  let path = cidParam?.trim() || null;
-  if (!path && rawUrl) {
-    if (!isAllowedIpfsFetchUrl(rawUrl) && !extractIpfsPath(rawUrl)) {
+  const path = safeIpfsPath(cidParam) || (rawUrl ? extractIpfsPath(rawUrl) : null);
+  if ((cidParam || rawUrl) && !path) {
+    if (rawUrl && !isAllowedIpfsFetchUrl(rawUrl)) {
       return Response.json({ error: "URL not allowed" }, { status: 400 });
     }
-    path = extractIpfsPath(rawUrl);
+    return Response.json({ error: "Invalid content id" }, { status: 400 });
   }
 
   if (!path) {
@@ -74,13 +76,20 @@ export async function GET(request: NextRequest) {
     return Response.redirect(dedicated, 302);
   }
 
-  const contentType =
-    hit.res.headers.get("content-type") || "application/octet-stream";
-  // Stream when possible — avoid buffering full image on the edge.
-  return new Response(hit.res.body, {
+  const bytes = new Uint8Array(await hit.res.arrayBuffer());
+  if (bytes.byteLength > 2_000_000) {
+    return Response.json({ error: "Media is too large" }, { status: 413 });
+  }
+  const sniffed = sniffedStillImageMime(bytes);
+  if (!sniffed) {
+    return Response.json({ error: "Unsupported media type" }, { status: 415 });
+  }
+  return new Response(bytes, {
     status: 200,
     headers: {
-      "Content-Type": contentType,
+      "Content-Type": sniffed,
+      "X-Content-Type-Options": "nosniff",
+      "Content-Disposition": "inline",
       "Cache-Control": "public, max-age=86400, s-maxage=604800, immutable",
       "CDN-Cache-Control": "public, s-maxage=604800, immutable",
     },

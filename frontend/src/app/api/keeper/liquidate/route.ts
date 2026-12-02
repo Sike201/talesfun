@@ -7,7 +7,8 @@
  * Manual / backup:
  *   GET /api/keeper/liquidate?pair=<pair>&mint=<mint>&dryRun=1
  *
- * When `CRON_SECRET` is set in env, requires `Authorization: Bearer <CRON_SECRET>`.
+ * Requires `Authorization: Bearer <CRON_SECRET>` (or `x-cron-secret`). Refuses to run
+ * when the secret is unset.
  */
 import { NextResponse } from "next/server";
 import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
@@ -15,6 +16,7 @@ import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import { fetchOmnipairPoolSnapshot, type OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { scanAndLiquidatePair } from "@/lib/omnipairLiquidationKeeper";
 import { scanAndLiquidateDuskMarkets } from "@/lib/duskLiquidationKeeper";
+import { cronRequestAuthorized } from "@/lib/cronAuth";
 import { supabaseAdmin } from "@/lib/supabase-server";
 
 export const runtime = "nodejs";
@@ -37,12 +39,8 @@ function keypairToAnchorWallet(kp: Keypair): AnchorWallet {
 }
 
 export async function GET(req: Request) {
-  const cronSecret = process.env.CRON_SECRET?.trim();
-  if (cronSecret) {
-    const auth = req.headers.get("authorization") || "";
-    if (auth !== `Bearer ${cronSecret}`) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+  if (!cronRequestAuthorized(req)) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   const keeperRaw = process.env.OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON?.trim();

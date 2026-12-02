@@ -3,6 +3,7 @@ import {
   IMAGE_TYPE_ERROR,
   MAX_COMPRESSED_IMAGE_BYTES,
   isAllowedTokenImageType,
+  sniffedStillImageMime,
 } from "@/lib/imageUploadLimits";
 import { websiteHref, xHandle } from "@/lib/socialLinks";
 
@@ -35,10 +36,26 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
+    if (name.length > 32 || symbol.length > 10 || description.length > 4000) {
+      return Response.json(
+        { error: "Name, symbol, or description is too long" },
+        { status: 400 }
+      );
+    }
+    if (twitter && twitter.length > 15) {
+      return Response.json({ error: "Invalid X handle" }, { status: 400 });
+    }
+    if (website && website.length > 200) {
+      return Response.json({ error: "Website is too long" }, { status: 400 });
+    }
+    if (telegram && (telegram.length > 64 || /[\r\n]/.test(telegram))) {
+      return Response.json({ error: "Invalid Telegram" }, { status: 400 });
+    }
 
     const hasImage = image instanceof File && image.size > 0;
 
     let imageUri = "";
+    let sniffed: string | null = null;
 
     if (hasImage) {
       if (image.size > MAX_COMPRESSED_IMAGE_BYTES) {
@@ -56,11 +73,21 @@ export async function POST(request: NextRequest) {
           { status: 400 }
         );
       }
-      // Pinata expects multipart field name "file" with a filename for many clients
+      sniffed = sniffedStillImageMime(new Uint8Array(await image.arrayBuffer()));
+      if (!sniffed) {
+        return Response.json(
+          { error: IMAGE_TYPE_ERROR },
+          { status: 400 }
+        );
+      }
+      const ext =
+        sniffed === "image/jpeg" ? "jpg" : sniffed.split("/")[1] || "png";
+      // Pinata expects multipart field name "file" with a filename for many clients.
+      // The browser-supplied name is ignored so it cannot carry a path or HTML payload.
       const imageFormData = new FormData();
-      const filename =
-        image.name && image.name.length > 0 ? image.name : "token-image.png";
-      imageFormData.append("file", image, filename);
+      const filename = `token-image.${ext}`;
+      const pinned = new File([image], filename, { type: sniffed });
+      imageFormData.append("file", pinned, filename);
       imageFormData.append(
         "pinataMetadata",
         JSON.stringify({ name: `${symbol}-image` })
@@ -78,10 +105,7 @@ export async function POST(request: NextRequest) {
       if (!imageRes.ok) {
         const err = await imageRes.text();
         console.error("[upload] pinFileToIPFS failed:", imageRes.status, err);
-        return Response.json(
-          { error: "Pinata image upload failed", details: err },
-          { status: 502 }
-        );
+        return Response.json({ error: "Pinata image upload failed" }, { status: 502 });
       }
 
       const imageData = (await imageRes.json()) as {
@@ -91,7 +115,7 @@ export async function POST(request: NextRequest) {
       const imageCid = imageData.IpfsHash ?? imageData.cid;
       if (!imageCid) {
         return Response.json(
-          { error: "Pinata image upload returned no CID", details: JSON.stringify(imageData) },
+          { error: "Pinata image upload returned no CID" },
           { status: 502 }
         );
       }
@@ -106,7 +130,7 @@ export async function POST(request: NextRequest) {
       ...(imageUri ? { image: imageUri } : { image: "" }),
       properties: hasImage
         ? {
-            files: [{ uri: imageUri, type: image.type || "image/png" }],
+            files: [{ uri: imageUri, type: sniffed || "image/png" }],
             category: "image",
           }
         : { category: "image" },
@@ -139,10 +163,7 @@ export async function POST(request: NextRequest) {
     if (!metadataRes.ok) {
       const err = await metadataRes.text();
       console.error("[upload] pinJSONToIPFS failed:", metadataRes.status, err);
-      return Response.json(
-        { error: "Pinata metadata upload failed", details: err },
-        { status: 502 }
-      );
+      return Response.json({ error: "Pinata metadata upload failed" }, { status: 502 });
     }
 
     const metadataData = (await metadataRes.json()) as {
@@ -152,7 +173,7 @@ export async function POST(request: NextRequest) {
     const metaCid = metadataData.IpfsHash ?? metadataData.cid;
     if (!metaCid) {
       return Response.json(
-        { error: "Pinata metadata returned no CID", details: JSON.stringify(metadataData) },
+        { error: "Pinata metadata returned no CID" },
         { status: 502 }
       );
     }
@@ -161,9 +182,6 @@ export async function POST(request: NextRequest) {
     return Response.json({ uri: metadataUri, imageUri: imageUri || null });
   } catch (error) {
     console.error("[upload]", error);
-    return Response.json(
-      { error: "Upload failed", details: String(error) },
-      { status: 500 }
-    );
+    return Response.json({ error: "Upload failed" }, { status: 500 });
   }
 }

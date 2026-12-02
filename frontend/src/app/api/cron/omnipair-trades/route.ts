@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { cronRequestAuthorized } from "@/lib/cronAuth";
 import {
   getIndexerRpcConnection,
   runOmnipairSwapIndexer,
@@ -19,25 +20,13 @@ export async function GET(request: NextRequest) {
   return handleCron(request);
 }
 
-function authorize(request: NextRequest): boolean {
-  const secret =
-    process.env.CRON_SECRET?.trim() ||
-    process.env.INDEXER_SECRET?.trim() ||
-    "";
-  if (!secret) {
-    console.warn(
-      "[omnipair:indexer] CRON_SECRET / INDEXER_SECRET not set — refusing run"
-    );
-    return false;
-  }
-  const auth = request.headers.get("authorization");
-  if (auth === `Bearer ${secret}`) return true;
-  if (request.headers.get("x-cron-secret") === secret) return true;
-  return false;
-}
-
 async function handleCron(request: NextRequest) {
-  if (!authorize(request)) {
+  if (!cronRequestAuthorized(request)) {
+    if (!process.env.CRON_SECRET?.trim() && !process.env.INDEXER_SECRET?.trim()) {
+      console.warn(
+        "[omnipair:indexer] CRON_SECRET / INDEXER_SECRET not set — refusing run"
+      );
+    }
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
 

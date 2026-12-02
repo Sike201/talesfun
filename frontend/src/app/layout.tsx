@@ -5,6 +5,7 @@ import WalletContextProvider from "@/context/WalletContextProvider";
 import Navbar from "@/components/layout/Navbar";
 import SiteFooter from "@/components/layout/SiteFooter";
 import HomeBodyClass from "@/components/landing/HomeBodyClass";
+import { Analytics } from "@vercel/analytics/next";
 import { Toaster } from "react-hot-toast";
 import { cn } from "@/lib/utils";
 import { geist, fraunces } from "@/lib/fonts";
@@ -53,6 +54,7 @@ export default function RootLayout({
               },
             }}
           />
+          <Analytics />
         </WalletContextProvider>
       </body>
     </html>

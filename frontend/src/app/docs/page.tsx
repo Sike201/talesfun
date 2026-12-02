@@ -14,7 +14,7 @@ const SECTIONS = [
   },
   {
     title: "Graduation & Omnipair market",
-    body: `When the curve hits ${GRADUATION_SOL} SOL, the program skims 0.2 SOL from the vault to pay Omnipair's pair-creation fee and revokes mint authority. Bootstrap then moves the remaining liquidity into the pool. The 0.30% Tales overlay applies only to trades after that pool is open.`,
+    body: `When net deposits hit ${GRADUATION_SOL} SOL, the vault keeps that liquidity plus 0.2 SOL of curve fees for the pool open. Any fee above 0.2 SOL is sent to the treasury. The 0.30% Tales overlay is separate and applies only to trades after the pool is open.`,
   },
   {
     title: "Trade after graduation",
