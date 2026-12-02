@@ -4,6 +4,7 @@ import {
   MAX_COMPRESSED_IMAGE_BYTES,
   isAllowedTokenImageType,
 } from "@/lib/imageUploadLimits";
+import { websiteHref, xHandle } from "@/lib/socialLinks";
 
 const PINATA_JWT = process.env.PINATA_JWT;
 const PINATA_GATEWAY = "https://gateway.pinata.cloud/ipfs";
@@ -24,9 +25,9 @@ export async function POST(request: NextRequest) {
     const name = String(formData.get("name") ?? "").trim();
     const symbol = String(formData.get("symbol") ?? "").trim();
     const description = String(formData.get("description") ?? "").trim();
-    const twitter = formData.get("twitter") as string | null;
+    const twitter = xHandle(String(formData.get("twitter") ?? ""));
     const telegram = formData.get("telegram") as string | null;
-    const website = formData.get("website") as string | null;
+    const website = websiteHref(String(formData.get("website") ?? ""));
 
     if (!name || !symbol || !description) {
       return Response.json(
@@ -114,7 +115,10 @@ export async function POST(request: NextRequest) {
     const attributes: { trait_type: string; value: string }[] = [];
     if (twitter) attributes.push({ trait_type: "twitter", value: twitter });
     if (telegram) attributes.push({ trait_type: "telegram", value: telegram });
-    if (website) attributes.push({ trait_type: "website", value: website });
+    if (website) {
+      attributes.push({ trait_type: "website", value: website });
+      metadata.external_url = website;
+    }
     if (attributes.length > 0) metadata.attributes = attributes;
 
     const metadataRes = await fetch(

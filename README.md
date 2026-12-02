@@ -9,8 +9,8 @@ The site is [tales.fun](https://www.tales.fun). The Anchor program is still `hig
 ## How a token moves
 
 1. **Create.** `/create` uploads image and Metaplex metadata to Pinata, then calls `create_token`. The mint is 9 decimals so it can pair with WSOL on Dusk. The full supply is minted to a bonding-curve vault. A PDA holds mint authority.
-2. **Bond.** Buys and sells are a constant-product curve with a 30 SOL virtual reserve. A 1% fee stays in the vault as liquidity. There is no creator royalty on the curve (`CREATOR_FEE_BPS = 0`).
-3. **Graduate in the same transaction** once `sol_raised` crosses the threshold. `graduate` (also run inside `buy`) takes a 2% platform fee from the curve’s real SOL, revokes mint authority, and records a placeholder pool address. Pool creation is a later transaction.
+2. **Bond.** Buys and sells are a constant-product curve with a 30 SOL virtual reserve. The curve fee stays in the vault. There is no creator royalty (`CREATOR_FEE_BPS = 0`). The dev build (`dev-graduation`, 5 SOL) charges 4% so the raise holds 0.2 SOL of fee. The mainnet build (85 SOL) charges 1%, which holds 0.85 SOL.
+3. **Graduate in the same transaction** once `sol_raised` crosses the threshold. `graduate` (also run inside `buy`) skims a flat 0.2 SOL from the vault to the market opener, revokes mint authority, and records a placeholder pool address. That 0.2 SOL pays Omnipair’s pair-creation fee. On mainnet it comes out of the 0.85 SOL of curve fees. Pool creation is a later transaction.
 4. **Open the Dusk market.** `release_graduation_reserves` moves SOL and the token amount that matches the terminal curve price to the graduating wallet, and burns the rest of the vault. The client then opens a Dusk market with `@omnipair/dusk-sdk` and `link_dusk_market` stores that market on the token account. Claimable srLP is sent to the incinerator.
 5. **Trade the market.** Spot, long, short, borrow, and close go through Dusk. Tales adds a 0.30% SOL overlay on transactions this site builds. That overlay is a client transfer to `NEXT_PUBLIC_PLATFORM_FEE_WALLET`. A wallet that calls Omnipair directly does not pay it.
 
@@ -29,10 +29,10 @@ The directory, token page, and dashboard read Supabase (`tokens`, `trades`) and 
 | Seeded into the Dusk market | 206,900,000 (sized to the terminal curve price; the rest of the vault is burned) |
 | Virtual SOL | 30 |
 | Graduation | 85 SOL in a production build. Cargo feature `dev-graduation` lowers this to 5 SOL for devnet. `NEXT_PUBLIC_GRADUATION_SOL` must match the binary you deployed. |
-| Curve fee | 1%, kept in the vault |
-| Graduation fee | 2% of real SOL in the vault, sent to the platform fee recipient set in `initialize_platform` |
-| Dusk swap fee | 30 bps, set when the market is opened |
-| Tales overlay | 30 bps on site-built market transactions |
+| Curve fee | 4% on the 5 SOL dev curve. 1% on the 85 SOL mainnet curve. Stays in the vault. |
+| Graduation skim | Flat 0.2 SOL from the vault, sent to the market opener (`platform.fee_recipient`) to pay Omnipair’s pair-creation fee. On mainnet this is 0.2 of the 0.85 SOL in curve fees. |
+| Dusk swap fee | 30 bps, set when the market is opened. Starts once the pool exists. |
+| Tales overlay | 30 bps on site-built trades after the pool is open. Not charged on the bonding curve. |
 
 Mint authority is revoked at graduation. Supply does not increase after that.
 
@@ -85,10 +85,10 @@ Build flags in `program/programs/higher-launchpad/Cargo.toml`:
 | Feature | Effect |
 |---|---|
 | *(default)* | Graduation at 85 SOL. `link_dusk_market` accepts devnet Dusk `9gEvWS1Vqxmd9qr9w5KpEN2PGcn9DN1rE5NptD1ZcqXH`. |
-| `dev-graduation` | Graduation at 5 SOL. Do not use this on mainnet. |
+| `dev-graduation` | Graduation at 5 SOL and a 4% curve fee. Do not use this on mainnet. |
 | `dusk-mainnet` | Pins Dusk to mainnet `DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj`. Required for a mainnet binary. Devnet Dusk and mainnet Dusk are not interchangeable. |
 
-`initialize_platform` runs once. The signer becomes platform authority, and the pubkey passed in is the graduation fee recipient. Call it from the authority wallet you intend to keep. The button on `/create` currently passes the connected wallet.
+`initialize_platform` runs once. The signer becomes platform authority. The pubkey passed in receives the 0.2 SOL pool-open skim, and it cannot be changed later. The button on `/create` passes `NEXT_PUBLIC_PLATFORM_AUTHORITY` when that is set, otherwise the connected wallet. Redeploy the program for the flat 0.2 SOL skim and the 4% dev curve fee to apply on chain.
 
 ---
 

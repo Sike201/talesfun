@@ -49,6 +49,7 @@ import {
 import type { OmnipairPoolSnapshot } from "./omnipairPoolState";
 import { OMNIPAIR_SWAP_FEE_BPS } from "@/types";
 import { resolveDuskProgramId } from "./duskProgramId";
+import { buildPlatformFeeTransferIx } from "./platformFee";
 
 /**
  * Solana incinerator — dead address used to permanently lock srLP.
@@ -166,6 +167,12 @@ function readOnlyWallet(connection: Connection): AnchorWallet {
     signTransaction: async <T,>(tx: T) => tx,
     signAllTransactions: async <T,>(txs: T[]) => txs,
   } as AnchorWallet;
+}
+
+/** 0.30% SOL overlay to the platform treasury. Null when unset or dust. */
+function overlayFeeIx(from: PublicKey, solUi: number): TransactionInstruction | null {
+  if (!(solUi > 0) || !Number.isFinite(solUi)) return null;
+  return buildPlatformFeeTransferIx({ from, solUi })?.ix ?? null;
 }
 
 async function sendLegacy(
@@ -495,6 +502,16 @@ export async function sendDuskSwapTx(params: {
       /* ignore */
     }
   }
+  let buyFeeIx: TransactionInstruction | null = null;
+  if (side === "buy") {
+    const buyFee = buildPlatformFeeTransferIx({ from: owner, solUi: amountUi });
+    const feeLamports = buyFee?.feeLamports ?? BigInt(0);
+    if (feeLamports > BigInt(0)) {
+      if (amountIn <= feeLamports) throw new Error("SOL amount too small after platform fee");
+      amountIn -= feeLamports;
+      buyFeeIx = buyFee?.ix ?? null;
+    }
+  }
   if (amountIn <= BigInt(0)) throw new Error("Amount too small");
 
   const quote = await dusk.get.previewSwap({
@@ -541,6 +558,7 @@ export async function sendDuskSwapTx(params: {
     );
   }
   if (side === "buy") {
+    if (buyFeeIx) setup.push(buyFeeIx);
     setup.push(
       SystemProgram.transfer({
         fromPubkey: owner,
@@ -564,11 +582,14 @@ export async function sendDuskSwapTx(params: {
   cleanup.push(
     createCloseAccountInstruction(userWsol, owner, owner, [], TOKEN_PROGRAM_ID)
   );
+  const sellFeeIx =
+    side === "sell" ? overlayFeeIx(owner, Number(minOut) / 1e9) : null;
 
   const signature = await sendLegacy(connection, wallet, [
     ...setup,
     ...swapTx.instructions,
     ...cleanup,
+    ...(sellFeeIx ? [sellFeeIx] : []),
   ]);
 
   // Never leave sell proceeds / buy dust as wrapped SOL.
@@ -650,8 +671,10 @@ export async function sendDuskAddLiquidityTx(params: {
     quoteDepositAmount: quoteRaw.toString(),
     minSrlpAmount: minSrlp.toString(),
   });
+  const lpFee = overlayFeeIx(owner, solUi);
   return sendLegacy(connection, wallet, [
     ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+    ...(lpFee ? [lpFee] : []),
     ...setup,
     ...tx.instructions,
   ]);
@@ -1265,6 +1288,13 @@ export async function sendDuskOpenLeverageTx(params: {
       createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID)
     );
   }
+  const openFee = overlayFeeIx(
+    owner,
+    debtMint.equals(NATIVE_MINT)
+      ? marginUi
+      : marginUi * Math.max(snapshot.spotPriceSol, 0)
+  );
+  if (openFee) setupBase.push(openFee);
   if (debtMint.equals(NATIVE_MINT)) {
     setupBase.push(
       createAssociatedTokenAccountIdempotentInstruction(
@@ -1560,6 +1590,13 @@ export async function sendDuskAddToLeverageTx(params: {
       createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID)
     );
   }
+  const addFee = overlayFeeIx(
+    owner,
+    debtMint.equals(NATIVE_MINT)
+      ? marginUi
+      : marginUi * Math.max(snapshot.spotPriceSol, 0)
+  );
+  if (addFee) setupBase.push(addFee);
   if (debtMint.equals(NATIVE_MINT)) {
     setupBase.push(
       createAssociatedTokenAccountIdempotentInstruction(
@@ -2030,12 +2067,26 @@ export async function sendDuskCloseLeverageTx(params: {
     }
   }
 
+  let closeFeeSol = 0;
+  if (predictedNetOut > debtRaw) {
+    const residual = predictedNetOut - debtRaw;
+    if (debtMint.equals(NATIVE_MINT)) {
+      closeFeeSol = Number(residual) / 1e9;
+    } else {
+      const dec = snapshot.projectTokenDecimals || 9;
+      closeFeeSol =
+        (Number(residual) / 10 ** dec) * Math.max(snapshot.spotPriceSol, 0);
+    }
+  }
+  const closeFeeIx = overlayFeeIx(owner, closeFeeSol);
+
   const signature = await sendLegacy(connection, wallet, [
     ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
     ...setup,
     ...repayIxs,
     ...closeTx.instructions,
     ...cleanup,
+    ...(closeFeeIx ? [closeFeeIx] : []),
   ]);
 
   // Belt-and-suspenders: if anything left WSOL behind, unwrap in a follow-up.
@@ -2171,7 +2222,12 @@ export async function sendDuskBorrowTx(params: {
     ownerDebtAccount: ownerDebtAta,
   });
 
+  const borrowFee = overlayFeeIx(
+    owner,
+    collateralTokenUi * Math.max(snapshot.spotPriceSol, 0)
+  );
   const signature = await sendLegacy(connection, wallet, [
+    ...(borrowFee ? [borrowFee] : []),
     ...setup,
     depositIx,
     borrowIx,
@@ -2407,8 +2463,10 @@ export async function sendDuskBorrowAgainstSolTx(params: {
     ownerDebtAccount: ownerDebtAta,
   });
 
+  const borrowFee = overlayFeeIx(owner, collateralSolUi);
   const signature = await sendLegacy(connection, wallet, [
     ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+    ...(borrowFee ? [borrowFee] : []),
     ...setup,
     depositIx,
     borrowIx,

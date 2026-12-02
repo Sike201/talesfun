@@ -858,7 +858,9 @@ export default function TradePanel({ token }: Props) {
           <p className="text-[12px] font-semibold tracking-wide text-white/80">
             Swap
           </p>
-          <span className="text-[10px] font-medium text-white/35">1% fee</span>
+          <span className="text-[10px] font-medium text-white/35">
+            {TOTAL_FEE_BPS / 100}% fee
+          </span>
         </div>
       </div>
 

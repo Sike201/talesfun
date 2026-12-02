@@ -1,5 +1,6 @@
 import type { Token } from "@/types";
 import { resolveToHttps } from "@/lib/ipfs";
+import { websiteHref, xHandle } from "@/lib/socialLinks";
 
 export { resolveToHttps } from "@/lib/ipfs";
 
@@ -80,9 +81,9 @@ export function mergeTokenMetadataFromSupabaseRow(
     description: desc ?? about ?? token.description,
     about: about ?? desc ?? token.about ?? token.description,
     metadataUri: uri || token.metadataUri,
-    twitter: twitter ?? token.twitter,
+    twitter: xHandle(twitter) ?? xHandle(token.twitter) ?? undefined,
     telegram: telegram ?? token.telegram,
-    website: website ?? token.website,
+    website: websiteHref(website) ?? websiteHref(token.website) ?? undefined,
   };
 }
 
@@ -127,13 +128,13 @@ export function enrichTokenFromMetaplexJson(
   for (const a of attrs) {
     const trait = (a.trait_type || "").toLowerCase();
     const val = a.value != null ? String(a.value) : "";
-    if (trait === "twitter" && val) twitter = val.replace(/^@/, "");
+    if (trait === "twitter" && val) twitter = xHandle(val) ?? undefined;
     if (trait === "telegram" && val) telegram = val;
-    if (trait === "website" && val) website = val;
+    if (trait === "website" && val) website = websiteHref(val) ?? undefined;
   }
 
   if (!website && typeof json.external_url === "string" && json.external_url.trim()) {
-    website = json.external_url.trim();
+    website = websiteHref(json.external_url.trim()) ?? undefined;
   }
 
   return {

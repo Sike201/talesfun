@@ -104,10 +104,15 @@ export const OMNIPAIR_PAIR_FEE_SOL: number = (() => {
 })();
 /** Creator fee removed — kept at 0 for legacy quote helpers. */
 export const CREATOR_FEE_BPS = 0;
-/** Bonding-curve fee that stays in the vault as liquidity (1%). */
-export const LP_FEE_BPS = 100;
-/** Total bonding-curve fee (1%). Omnipair market swap fee is separate (30 bps). */
-export const TOTAL_FEE_BPS = 100;
+/**
+ * Bonding-curve fee, in bps. Stays in the vault.
+ * A graduation target under 85 SOL is the dev curve: 4%, so a 5 SOL raise holds 0.2 SOL of fee.
+ * The 85 SOL mainnet curve is 1%, which holds 0.85 SOL. Graduation skims 0.2 SOL of that for the pool open.
+ * Must match the deployed program (`dev-graduation` vs production).
+ */
+export const TOTAL_FEE_BPS = GRADUATION_SOL >= 85 ? 100 : 400;
+export const LP_FEE_BPS = TOTAL_FEE_BPS;
+export const CURVE_FEE_PCT = TOTAL_FEE_BPS / 100;
 /** Omnipair / Dusk base swap fee when opening a graduated market. */
 export const OMNIPAIR_SWAP_FEE_BPS = 30;
 export const PROGRAM_ID = "72bwK5ffBy2vRTu694L8WtQ6xaXYA8ePJtxB34fnV2wv";

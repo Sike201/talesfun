@@ -15,8 +15,8 @@ no-log-ix-name = []
 cpi = ["no-entrypoint"]
 default = []
 idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
-# 5 SOL graduation threshold for hackathon / demo E2E on scarce devnet SOL.
-# Build: anchor build -- --features dev-graduation
+# 5 SOL graduation and a 4% curve fee, so the raise holds 0.2 SOL for the pool open.
+# Production (no feature) is 85 SOL and a 1% curve fee. Build: anchor build -- --features dev-graduation
 dev-graduation = []
 # Pin Dusk mainnet program id in `link_dusk_market` (default is public Solana Devnet).
 dusk-mainnet = []

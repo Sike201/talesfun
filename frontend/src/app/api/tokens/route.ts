@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { supabase } from "@/lib/supabase";
 import { supabaseAdmin } from "@/lib/supabase-server";
+import { websiteHref, xHandle } from "@/lib/socialLinks";
 
 // GET /api/tokens — list all tokens, filterable by ?phase=bonding|graduated
 export async function GET(request: NextRequest) {
@@ -73,9 +74,9 @@ function normalizeTokenUpsert(body: Record<string, unknown>) {
     image_url: optStr(body.image_url),
     description: optStr(body.description),
     about: optStr(body.about ?? body.description),
-    twitter: optStr(body.twitter),
+    twitter: xHandle(optStr(body.twitter)),
     telegram: optStr(body.telegram),
-    website: optStr(body.website),
+    website: websiteHref(optStr(body.website)),
     phase,
   };
 

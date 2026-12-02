@@ -12,6 +12,7 @@ import {
   formatUSD,
   shortenAddress,
 } from "@/lib/utils";
+import { websiteHref, websiteLabel, xHandle, xProfileUrl } from "@/lib/socialLinks";
 
 type Props = {
   token: Token;
@@ -48,6 +49,9 @@ export default function TokenGraduatedInfo({
 }: Props) {
   const { connection } = useConnection();
   const about = String(token.about || token.description || "").trim();
+  const xUrl = xProfileUrl(token.twitter);
+  const handle = xHandle(token.twitter);
+  const siteUrl = websiteHref(token.website);
   const pair = omnipairSnapshot?.pair.toBase58();
   const [pairCreatedAt, setPairCreatedAt] = useState<Date | null>(null);
 
@@ -201,18 +205,35 @@ export default function TokenGraduatedInfo({
           </>
         )}
 
-        {token.twitter ? (
+        {xUrl && handle ? (
           <div className="token-info-row">
             <dt>X</dt>
             <dd>
               <a
-                href={`https://twitter.com/${token.twitter}`}
+                href={xUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 text-sm text-white/70 hover:text-white"
               >
-                @{token.twitter.replace(/^@/, "")}
+                <span className="font-mono">@{handle}</span>
                 <ExternalLink size={12} className="opacity-50" />
+              </a>
+            </dd>
+          </div>
+        ) : null}
+
+        {siteUrl ? (
+          <div className="token-info-row">
+            <dt>Website</dt>
+            <dd>
+              <a
+                href={siteUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex max-w-full items-center gap-1 text-sm text-white/70 hover:text-white"
+              >
+                <span className="truncate font-mono">{websiteLabel(siteUrl)}</span>
+                <ExternalLink size={12} className="shrink-0 opacity-50" />
               </a>
             </dd>
           </div>

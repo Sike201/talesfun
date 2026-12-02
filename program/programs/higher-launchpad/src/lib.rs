@@ -63,10 +63,18 @@ pub const GRADUATION_THRESHOLD_LAMPORTS: u64 = 85_000_000_000;
 /// Creator fee removed — no escrow split on buys.
 pub const CREATOR_FEE_BPS: u16 = 0;
 
-/// Bonding-curve LP fee: 100 bps = 1%. Stays in the curve (vault) as liquidity.
+/// Bonding-curve fee. Stays in the vault (buyers are priced on the net SOL).
+/// `dev-graduation` (5 SOL) uses 4% so the raise holds 0.2 SOL of fee, enough to open the pool.
+/// Production (85 SOL) uses 1%, which holds 0.85 SOL; 0.2 SOL of that is skimmed at graduation.
+#[cfg(feature = "dev-graduation")]
+pub const LP_FEE_BPS: u16 = 400;
+#[cfg(not(feature = "dev-graduation"))]
 pub const LP_FEE_BPS: u16 = 100;
 
-/// Total bonding-curve fee: 100 bps = 1% (all LP; no creator cut).
+/// Total bonding-curve fee (all LP; no creator cut). Matches `LP_FEE_BPS`.
+#[cfg(feature = "dev-graduation")]
+pub const TOTAL_FEE_BPS: u16 = 400;
+#[cfg(not(feature = "dev-graduation"))]
 pub const TOTAL_FEE_BPS: u16 = 100;
 
 /// Virtual token reserve for smooth curve — matches pump.fun math (scaled to 9 decimals)
@@ -78,8 +86,11 @@ pub const BONDING_CURVE_ALLOCATION: u64 = 793_100_000_000_000_000; // 793.1M * 1
 /// Tokens seeded into GAMM pool at graduation (~20.7% of supply)
 pub const GAMM_POOL_ALLOCATION: u64 = 206_900_000_000_000_000; // 206.9M * 10^9
 
-/// Platform fee on graduation: 2% of raised SOL
-pub const PLATFORM_FEE_BPS: u16 = 200;
+/// Flat SOL taken from the vault when a token graduates.
+/// Pays Omnipair's 0.2 SOL pair-creation fee. The market opener
+/// (`platform.fee_recipient`) receives it, then pays that fee while opening the pool.
+/// On the 5 SOL dev curve this is the whole 4% fee. On the 85 SOL curve it is 0.2 of the 0.85 SOL fee.
+pub const GRADUATION_POOL_FEE_LAMPORTS: u64 = 200_000_000;
 
 /// `sol_vault` is a 0-byte System-owned PDA; this is its rent-exempt lamport minimum.
 /// Accounting invariant: `sol_vault.lamports() == rent_exempt_min + real_sol_reserve`.
@@ -216,7 +227,7 @@ pub mod higher_launchpad {
 
     /// Buy tokens from the bonding curve.
     /// Uses constant-product AMM: k = virtual_sol * virtual_tokens
-    /// Deducts 1% curve fee before pricing; the full SOL payment stays in the vault
+    /// Deducts the curve fee (`TOTAL_FEE_BPS`) before pricing; the full SOL payment stays in the vault
     /// so the fee remains as bonding-curve liquidity (no creator escrow split).
     pub fn buy(ctx: Context<Trade>, sol_amount: u64, min_tokens_out: u64) -> Result<()> {
         let token_state = &mut ctx.accounts.token_state;
@@ -224,7 +235,7 @@ pub mod higher_launchpad {
         require!(token_state.phase == TokenPhase::Bonding, LaunchpadError::NotOnBondingCurve);
         require!(sol_amount > 0, LaunchpadError::ZeroAmount);
 
-        // 1% curve fee: price tokens on net, but deposit full gross into the vault.
+        // Curve fee: price tokens on net, but deposit full gross into the vault.
         let curve_fee = (sol_amount as u128 * TOTAL_FEE_BPS as u128 / 10_000) as u64;
         let net_sol_amount = sol_amount - curve_fee;
 
@@ -1400,7 +1411,7 @@ pub enum TradeType {
     Sell,
 }
 
-/// Shared graduation: platform fee from `sol_vault`, revoke mint authority, `phase = Graduated`.
+/// Shared graduation: skim 0.2 SOL from `sol_vault` for the Omnipair pool open, revoke mint authority, `phase = Graduated`.
 ///
 /// **Omnipair:** Pool creation is **not** done here — same-tx graduation only revokes mint authority and
 /// sets `gamm_pool` from the client placeholder. After graduation, call **`bootstrap_omnipair_pool`**
@@ -1433,13 +1444,16 @@ fn graduate_token_now<'info>(
         LaunchpadError::InvalidPlatformFeeRecipient
     );
 
-    let platform_fee =
-        (token_state.real_sol_reserve as u128 * PLATFORM_FEE_BPS as u128 / 10_000) as u64;
+    let pool_open_fee = GRADUATION_POOL_FEE_LAMPORTS;
+    require!(
+        token_state.real_sol_reserve >= pool_open_fee,
+        LaunchpadError::InsufficientLiquidity
+    );
 
     let rent_min = sol_vault_rent_exempt_min()?;
     let lamports_after_fee = sol_vault
         .lamports()
-        .checked_sub(platform_fee)
+        .checked_sub(pool_open_fee)
         .ok_or(LaunchpadError::MathOverflow)?;
     require!(lamports_after_fee >= rent_min, LaunchpadError::InsufficientLiquidity);
 
@@ -1455,8 +1469,13 @@ fn graduate_token_now<'info>(
             },
             &[vault_seeds],
         ),
-        platform_fee,
+        pool_open_fee,
     )?;
+
+    token_state.real_sol_reserve = token_state
+        .real_sol_reserve
+        .checked_sub(pool_open_fee)
+        .ok_or(LaunchpadError::MathOverflow)?;
 
     let auth_seeds = &[b"mint_authority", mint_key.as_ref(), &[mint_authority_bump]];
     let signer_seeds = &[&auth_seeds[..]];

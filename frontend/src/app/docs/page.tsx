@@ -3,10 +3,6 @@
 import Link from "next/link";
 import { GRADUATION_SOL } from "@/types";
 
-const PAIR_FEE_SOL = Number(
-  process.env.NEXT_PUBLIC_OMNIPAIR_PAIR_FEE_SOL || "0.25"
-);
-
 const SECTIONS = [
   {
     title: "What is Tales?",
@@ -18,7 +14,7 @@ const SECTIONS = [
   },
   {
     title: "Graduation & Omnipair market",
-    body: `When the curve hits ${GRADUATION_SOL} SOL, mint authority is revoked and the token is ready for Omnipair. Bootstrap moves vault liquidity into a GAMM pool. Keep at least ~${PAIR_FEE_SOL} SOL available for Omnipair pair creation (protocol fee is ~0.2 SOL plus rent; we budget ${PAIR_FEE_SOL} SOL as headroom). At ${GRADUATION_SOL} SOL that reserve is ${((PAIR_FEE_SOL / GRADUATION_SOL) * 100).toFixed(1)}% of the raise.`,
+    body: `When the curve hits ${GRADUATION_SOL} SOL, the program skims 0.2 SOL from the vault to pay Omnipair's pair-creation fee and revokes mint authority. Bootstrap then moves the remaining liquidity into the pool. The 0.30% Tales overlay applies only to trades after that pool is open.`,
   },
   {
     title: "Trade after graduation",

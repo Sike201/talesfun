@@ -8,7 +8,7 @@ import {
   Upload, Bird, Send, Globe, Zap, AlertCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { FIXED_SUPPLY } from "@/types";
+import { FIXED_SUPPLY, TOTAL_FEE_BPS } from "@/types";
 import toast from "react-hot-toast";
 import Image from "next/image";
 import type { AnchorProvider } from "@coral-xyz/anchor";
@@ -40,6 +40,7 @@ import {
   buildLaunchFeeTransferIx,
   LAUNCH_FEE_SOL,
 } from "@/lib/platformFee";
+import { websiteHref, xHandle } from "@/lib/socialLinks";
 
 interface FormData {
   name: string;
@@ -149,9 +150,18 @@ export default function CreatePage() {
     setInitializingPlatform(true);
     try {
       console.log("[higher.run] Calling initializePlatform...");
-      console.log("[higher.run] Authority (your wallet):", publicKey.toBase58());
+      // 0.2 SOL graduation skim pays the wallet that opens the Omnipair pool.
+      const authorityRaw = process.env.NEXT_PUBLIC_PLATFORM_AUTHORITY?.trim();
+      let recipient = publicKey;
+      if (authorityRaw) {
+        try {
+          recipient = new PublicKey(authorityRaw);
+        } catch {
+          recipient = publicKey;
+        }
+      }
       const tx = await program.methods
-        .initializePlatform(publicKey) // fee recipient = your wallet for now
+        .initializePlatform(recipient)
         .accountsPartial({})
         .rpc();
       console.log("[higher.run] initializePlatform TX:", tx);
@@ -227,6 +237,16 @@ export default function CreatePage() {
     }
     const err = validate();
     if (err) { toast.error(err); return; }
+    const twitterHandle = xHandle(form.twitter);
+    const websiteUrl = websiteHref(form.website);
+    if (form.twitter.trim() && !twitterHandle) {
+      toast.error("X needs a handle or an x.com profile link");
+      return;
+    }
+    if (form.website.trim() && !websiteUrl) {
+      toast.error("Website needs a link or a domain");
+      return;
+    }
 
     setIsLaunching(true);
     setLaunchStep("launching");
@@ -254,9 +274,9 @@ export default function CreatePage() {
         image_url: imgUrl || null,
         description: form.description.trim(),
         about: form.description.trim(),
-        twitter: form.twitter.trim() || null,
+        twitter: twitterHandle,
         telegram: form.telegram.trim() || null,
-        website: form.website.trim() || null,
+        website: websiteUrl,
         phase: "bonding" as const,
         total_supply: totalSupplyRaw,
       };
@@ -311,9 +331,9 @@ export default function CreatePage() {
         uploadData.append("symbol", form.ticker);
         uploadData.append("description", form.description);
         if (form.image) uploadData.append("image", form.image);
-        if (form.twitter) uploadData.append("twitter", form.twitter);
+        if (twitterHandle) uploadData.append("twitter", twitterHandle);
         if (form.telegram) uploadData.append("telegram", form.telegram);
-        if (form.website) uploadData.append("website", form.website);
+        if (websiteUrl) uploadData.append("website", websiteUrl);
 
         const uploadRes = await fetch("/api/upload", { method: "POST", body: uploadData });
         if (!uploadRes.ok) {
@@ -745,7 +765,7 @@ export default function CreatePage() {
             imagePreview={form.imagePreview}
             launchFeeSol={LAUNCH_FEE_SOL.toFixed(3)}
             creatorFeePct={0}
-            curveFeePct={1}
+            curveFeePct={TOTAL_FEE_BPS / 100}
             swapFeePct={0.3}
           />
         </div>
