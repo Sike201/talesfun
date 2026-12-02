@@ -151,6 +151,58 @@ export async function unwrapWsolAta(params: {
   ]);
 }
 
+/**
+ * Archive drained income books so leverage/borrow can issue new receivables.
+ * Without this, Dusk throws IncomeEpochNeedsRollover (6139 / 0x17fb).
+ */
+export async function ensureDuskIncomeEpochsRolled(params: {
+  connection: Connection;
+  wallet: AnchorWallet;
+  market: PublicKey;
+}): Promise<string[]> {
+  const { connection, wallet, market } = params;
+  const dusk = duskFor(connection, wallet);
+  const sigs: string[] = [];
+  try {
+    const { transactions } = await dusk.tranches.prepareDrainedIncomeBooks({
+      market,
+      payer: wallet.publicKey,
+    });
+    for (const tx of transactions) {
+      const sig = await sendLegacy(connection, wallet, tx.instructions, [], 400_000);
+      sigs.push(sig);
+      console.info("[dusk] rolled drained income book", sig);
+    }
+  } catch (e) {
+    console.warn(
+      "[dusk] prepareDrainedIncomeBooks",
+      e instanceof Error ? e.message : e
+    );
+  }
+  // Partially-paid books that still need archival (NeedsRollover).
+  for (let bookIndex = 0; bookIndex < 4; bookIndex++) {
+    try {
+      const { transaction } = await dusk.tranches.rollIncome({
+        market,
+        payer: wallet.publicKey,
+        bookIndex,
+      });
+      const sig = await sendLegacy(
+        connection,
+        wallet,
+        transaction.instructions,
+        [],
+        400_000
+      );
+      sigs.push(sig);
+      console.info("[dusk] rollIncome", { bookIndex, sig });
+    } catch {
+      /* nothing to roll on this book */
+    }
+  }
+  return sigs;
+}
+
 function asPubkey(value: unknown): PublicKey {
   if (value instanceof PublicKey) return value;
   if (value && typeof value === "object" && "toBase58" in value) {
@@ -1076,6 +1128,12 @@ export async function sendDuskOpenLeverageTx(params: {
   // Small submit haircut — UI max is already dusk-clipped; this covers EMA drift.
   let lev = Math.max(1, leverage * 0.95);
   const dusk = duskFor(connection, wallet);
+  // Clear IncomeEpochNeedsRollover before sizing the open.
+  await ensureDuskIncomeEpochsRolled({
+    connection,
+    wallet,
+    market: snapshot.pair,
+  });
   const market = await dusk.get.market(snapshot.pair);
   const baseMint = asPubkey(market.baseSide.assetMint);
   const quoteMint = asPubkey(market.quoteSide.assetMint);
@@ -1231,6 +1289,7 @@ export async function sendDuskOpenLeverageTx(params: {
   async function simulateOk(ixs: TransactionInstruction[]): Promise<{
     ok: boolean;
     imTooLow: boolean;
+    needsIncomeRoll: boolean;
     logs: string[];
   }> {
     const { blockhash } = await connection.getLatestBlockhash("confirmed");
@@ -1243,17 +1302,30 @@ export async function sendDuskOpenLeverageTx(params: {
     const sim = await connection.simulateTransaction(tx);
     const logs = sim.value.logs ?? [];
     const err = sim.value.err;
-    if (!err) return { ok: true, imTooLow: false, logs };
+    if (!err) {
+      return { ok: true, imTooLow: false, needsIncomeRoll: false, logs };
+    }
     const blob = logs.join("\n") + JSON.stringify(err);
     return {
       ok: false,
       imTooLow: /LeverageInitialMarginTooLow|0x17ea/i.test(blob),
+      needsIncomeRoll: /IncomeEpochNeedsRollover|0x17fb/i.test(blob),
       logs,
     };
   }
 
   let built = await buildOpenIxs(lev);
   let sim = await simulateOk(built.ixs);
+  if (!sim.ok && sim.needsIncomeRoll) {
+    console.info("[dusk] open needs income epoch rollover — rolling then retry");
+    await ensureDuskIncomeEpochsRolled({
+      connection,
+      wallet,
+      market: snapshot.pair,
+    });
+    built = await buildOpenIxs(lev);
+    sim = await simulateOk(built.ixs);
+  }
   // Step down on IM until the open would clear Phantom simulation.
   while (!sim.ok && sim.imTooLow && lev > 1.15) {
     lev = Math.round((lev - 0.15) * 100) / 100;
@@ -1265,7 +1337,9 @@ export async function sendDuskOpenLeverageTx(params: {
   if (!sim.ok) {
     const tip = sim.imTooLow
       ? "Leverage too high for current pool IM — try a lower multiple or smaller size."
-      : sim.logs.slice(-8).join(" | ") || "Open simulation failed";
+      : sim.needsIncomeRoll
+        ? "Market income epoch needs rollover — retry in a moment."
+        : sim.logs.slice(-8).join(" | ") || "Open simulation failed";
     throw new Error(tip);
   }
 
@@ -1461,6 +1535,11 @@ export async function sendDuskBorrowTx(params: {
   if (!(collateralTokenUi > 0)) throw new Error("Enter collateral amount");
   if (!(borrowSolUi > 0)) throw new Error("Borrow amount too small");
 
+  await ensureDuskIncomeEpochsRolled({
+    connection,
+    wallet,
+    market: snapshot.pair,
+  });
   const dusk = duskFor(connection, wallet);
   const market = await dusk.get.market(snapshot.pair);
   const baseMint = asPubkey(market.baseSide.assetMint);
