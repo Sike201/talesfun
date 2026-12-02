@@ -1862,17 +1862,25 @@ export async function sendDuskCloseLeverageTx(params: {
     }
   }
 
-  // Haircut prediction + pad so interest / impact between sim and land can't
-  // re-trip InsufficientAmount.
+  // Longs repay in SOL. Haircut the quote so a tick of interest can't
+  // re-trip InsufficientAmount (0x1798) — that prepay is wrapped SOL.
+  // Shorts repay in the project token. A slippage haircut here was
+  // transferring T69 out of the wallet on a close that credits tokens,
+  // so Phantom showed a token debit for "returning" the short. Only
+  // prepay a gap the swap quote itself is short, and never the whole
+  // debt just because previewSwap failed.
   const slipBps = BigInt(
     Math.min(5000, Math.max(50, Math.round(slippagePercent * 100)))
   );
   const conservativeOut =
     (predictedNetOut * (BigInt(10000) - slipBps)) / BigInt(10000);
   const pad = debtRaw / BigInt(200) + BigInt(10_000); // 0.5% + dust
-  const shortfall =
-    debtRaw > conservativeOut
+  const shortfall = debtMint.equals(NATIVE_MINT)
+    ? debtRaw > conservativeOut
       ? debtRaw - conservativeOut + pad
+      : BigInt(0)
+    : predictedNetOut > BigInt(0) && debtRaw > predictedNetOut
+      ? debtRaw - predictedNetOut + pad
       : BigInt(0);
 
   const repayIxs: TransactionInstruction[] = [];
@@ -2520,6 +2528,12 @@ export type DuskCloseQuote = import("./omnipairLending").ClosePositionQuote & {
   marginCostUi: number;
   /** (receive − marginCost) in USD — same basis as Phantom residual. */
   realizedPnlUsd: number;
+  /**
+   * `pda` is previewSwap against the live leverage account.
+   * `sync` reconstructs from the stored margin and can show 0 on a short
+   * that actually credits tokens.
+   */
+  quotedFrom?: "pda" | "sync";
 };
 
 function duskClosePnlUsd(params: {
@@ -2643,6 +2657,8 @@ export function quoteDuskCloseFromPosition(params: {
       // No cash depth — mid minus fee only (still no phantom profit).
       tokensFromColl = (collSolUi / markSpotSol) * (1 - feeRate);
     }
+    // Sync book is a fallback only. The close modal ignores it for Dusk
+    // positions and waits for the PDA quote, which is signed.
     const residualTok = Math.max(0, tokensFromColl - debtProjUi);
     const slipFactor = 1 + Math.max(0.5, slippagePercent) / 100;
     const minResidualTok = Math.max(
@@ -2675,6 +2691,7 @@ export function quoteDuskCloseFromPosition(params: {
       singleSignatureLikely: true,
       marginCostUi: marginUi,
       realizedPnlUsd,
+      quotedFrom: "sync",
     };
   }
 
@@ -2720,6 +2737,7 @@ export function quoteDuskCloseFromPosition(params: {
     singleSignatureLikely: true,
     marginCostUi: marginUi,
     realizedPnlUsd,
+    quotedFrom: "sync",
   };
 }
 
@@ -2865,8 +2883,11 @@ export async function quoteDuskCloseLive(params: {
       return fallback();
     }
 
-    const residual = netOut > debtRaw ? netOut - debtRaw : BigInt(0);
-    const receiveUi = Number(residual) / 10 ** debtDec;
+    // Signed wallet delta. A short close credits T69 when the collateral
+    // swap clears the debt; flooring at 0 showed "≈ 0" while Phantom
+    // moved the real residual.
+    const signedRaw = netOut - debtRaw;
+    const receiveUi = Number(signedRaw) / 10 ** debtDec;
     const collUi = Number(collRaw) / 10 ** collDec;
     const debtUi = Number(debtRaw) / 10 ** debtDec;
     const grossOutUi = Number(netOut) / 10 ** debtDec;
@@ -2888,7 +2909,7 @@ export async function quoteDuskCloseLive(params: {
         : 0;
     const slipFactor = 1 + Math.max(0.5, slippagePercent) / 100;
     const minGross = grossOutUi / slipFactor;
-    const minReceiveUi = Math.max(0, minGross - debtUi);
+    const minReceiveUi = minGross - debtUi;
     const swapFeeBps = snapshot.swapFeeBps ?? OMNIPAIR_SWAP_FEE_BPS;
     const swapFeeUi =
       feeAtoms > BigInt(0)
@@ -2924,6 +2945,7 @@ export async function quoteDuskCloseLive(params: {
       singleSignatureLikely: true,
       marginCostUi,
       realizedPnlUsd,
+      quotedFrom: "pda",
     };
   } catch (e) {
     console.warn("[dusk] quoteDuskCloseLive failed", e);

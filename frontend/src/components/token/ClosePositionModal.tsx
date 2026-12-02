@@ -66,8 +66,14 @@ export default function ClosePositionModal({
   const minReceiveUi = quote?.minReceiveUi ?? 0;
   const receiveSym = quote?.receiveSymbol === "TOKEN" ? ticker : "SOL";
   const debtSym = quote?.debtSymbol === "TOKEN" ? ticker : "SOL";
+  const quoting = !quote;
+  // Negative residual: collateral swap doesn't cover the debt, so the
+  // wallet pays the gap instead of receiving tokens.
+  const paying = !quoting && receiveUi < -1e-12;
+  const shownReceive = Math.abs(receiveUi);
+  const shownMin = Math.abs(minReceiveUi);
   const fmtAmt = (v: number, sym: string) =>
-    sym === "SOL" ? v.toFixed(4) : formatNumber(v);
+    sym === "SOL" ? Math.abs(v).toFixed(4) : formatNumber(Math.abs(v));
 
   const handleConfirm = async () => {
     setErr(null);
@@ -146,12 +152,25 @@ export default function ClosePositionModal({
 
         {/* Hero output */}
         <div className="mt-5">
-          <p className="text-[12px] text-white/45">You receive</p>
-          <p className="mt-1 text-[28px] font-semibold leading-tight tracking-tight tabular-nums text-white">
-            ≈ {fmtAmt(receiveUi, receiveSym)}{" "}
-            <span className="text-[20px] font-medium text-white/75">
-              {receiveSym}
-            </span>
+          <p className="text-[12px] text-white/45">
+            {paying ? "You pay" : "You receive"}
+          </p>
+          <p
+            className={cn(
+              "mt-1 text-[28px] font-semibold leading-tight tracking-tight tabular-nums",
+              paying ? "text-red-400" : "text-white"
+            )}
+          >
+            {quoting ? (
+              "Quoting…"
+            ) : (
+              <>
+                ≈ {fmtAmt(shownReceive, receiveSym)}{" "}
+                <span className="text-[20px] font-medium text-white/75">
+                  {receiveSym}
+                </span>
+              </>
+            )}
           </p>
           {!isBorrow ? (
             <p
@@ -219,9 +238,11 @@ export default function ClosePositionModal({
           ) : null}
 
           <div className="flex items-center justify-between gap-3">
-            <span className="text-white/45">Minimum received</span>
+            <span className="text-white/45">
+              {paying ? "You pay up to" : "Minimum received"}
+            </span>
             <span className="font-medium tabular-nums text-white/90">
-              {fmtAmt(minReceiveUi, receiveSym)} {receiveSym}
+              {quoting ? "—" : `${fmtAmt(shownMin, receiveSym)} ${receiveSym}`}
             </span>
           </div>
 
