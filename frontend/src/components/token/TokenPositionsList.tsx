@@ -186,6 +186,9 @@ function LiquidationBar({
     liqMcapUsd != null && markMcapUsd > 0
       ? ((liqMcapUsd - markMcapUsd) / markMcapUsd) * 100
       : null;
+  // Mark has crossed the liquidation market cap. Omnipair then lets a keeper
+  // close the position; the owner adds margin to keep it.
+  const pastLiquidation = pctDropToLiq != null && pctDropToLiq < -1;
 
   return (
     <div className="rounded-lg bg-white/[0.02] px-2.5 py-2">
@@ -195,7 +198,7 @@ function LiquidationBar({
           <span className="font-semibold tabular-nums text-red-400">
             {formatCompactMcap(liqMcapUsd)}
           </span>
-          {pctDropToLiq != null ? (
+          {pctDropToLiq != null && !pastLiquidation ? (
             <span className="ml-1 text-[10px] tabular-nums text-white/35">
               ({pctDropToLiq >= 0 ? "+" : ""}
               {pctDropToLiq.toFixed(0)}% from mark)
@@ -203,18 +206,31 @@ function LiquidationBar({
           ) : null}
         </span>
         <span className="tabular-nums text-white/55">
-          {direction === "short" ? "Safe below" : "Safe above"} ·{" "}
-          <span className="font-medium text-white/80">
-            {clamped.toFixed(0)}% buffer
-          </span>
+          {pastLiquidation ? (
+            <span className="font-medium text-red-400">Liquidatable</span>
+          ) : (
+            <>
+              {direction === "short" ? "Safe below" : "Safe above"} ·{" "}
+              <span className="font-medium text-white/80">
+                {clamped.toFixed(0)}% buffer
+              </span>
+            </>
+          )}
         </span>
       </div>
+      {pastLiquidation ? (
+        <p className="mt-1.5 text-[11px] leading-snug text-white/55">
+          A keeper closes this. Add margin to keep it open.
+        </p>
+      ) : null}
+      {pastLiquidation ? null : (
       <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]">
         <div
           className={cn("h-full rounded-full transition-all", fillClass)}
           style={{ width: `${Math.max(4, clamped)}%` }}
         />
       </div>
+      )}
     </div>
   );
 }
@@ -913,7 +929,7 @@ export default function TokenPositionsList({
         pdaQuote.receiveUi < 0
       ) {
         toast(
-          "This short is underwater. Leave it open — the keeper liquidates it. You don't pay tokens to exit."
+          "This short is past liquidation. A keeper closes it. Add margin in the trade box if you want to keep it open."
         );
         return;
       }
@@ -1263,7 +1279,12 @@ export default function TokenPositionsList({
                     {pnlUsd >= 0 ? "+" : ""}
                     {formatUSD(pnlUsd)}
                   </span>
-                  {risk ? (
+                  {p.direction === "short" &&
+                  (duskQuote?.receiveUi ?? 0) < -1e-9 ? (
+                    <span className="font-medium text-red-400">
+                      · Liquidatable
+                    </span>
+                  ) : risk ? (
                     <span className="text-white/35">
                       · {Math.round(risk.toLiquidationPct)}% buffer
                     </span>
@@ -1285,7 +1306,11 @@ export default function TokenPositionsList({
             onClick={() => setCloseTarget(p)}
             className="shrink-0 rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-semibold text-black transition-[filter] hover:brightness-95 disabled:opacity-40"
           >
-            {busy ? "Closing…" : "Close"}
+            {busy
+              ? "…"
+              : p.direction === "short" && (duskQuote?.receiveUi ?? 0) < -1e-9
+                ? "Add margin"
+                : "Close"}
           </button>
         </div>
         {expanded ? (

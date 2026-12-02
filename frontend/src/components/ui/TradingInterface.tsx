@@ -453,7 +453,7 @@ function LeverageRangeControl({
   return (
     <TalesPoolRangeSlider
       label="Leverage"
-      labelHint="Omnipair V2 max for this deposit: size-band initial margin and pool utilization. Smaller deposits can go higher, up to 10x."
+      labelHint="Highest multiple this deposit can open. Recalculates when you change the SOL or token amount — a larger deposit clears a lower leverage."
       value={value}
       min={MIN_LEVERAGE}
       max={hi}
@@ -468,7 +468,7 @@ function LeverageRangeControl({
           <span className="font-semibold text-white/80">{hi.toFixed(1)}x</span>
           {depthSol > 0 ? (
             <FieldHint
-              text={`Highest leverage this deposit can fill right now (borrow cash + CF). Recalculates when margin changes. L≈${depthSol.toFixed(2)} SOL.`}
+              text={`Highest leverage this deposit clears on the live curve (initial margin after swap impact). Moves as soon as the deposit changes. Depth ≈ ${depthSol.toFixed(2)} SOL.`}
             />
           ) : null}
         </span>
@@ -1257,13 +1257,9 @@ function LeveragePanel({
           protocol: poolProtocol,
         })
       : 1;
-  // Solver max still fails on-chain IM by a few tenths (3.0× landed as 2.8×).
-  // Show that executable ceiling as the slider max and submit it unchanged.
-  const executableMax = Math.max(
-    1,
-    Math.floor(maxLevRaw * 0.95 * 10) / 10
-  );
-  const maxLev = clampLeverage(executableMax, executableMax);
+  // This is the multiple the deposit can actually open (round-trip IM).
+  // Submit it unchanged — a second haircut made the thumb lie again.
+  const maxLev = clampLeverage(maxLevRaw, maxLevRaw);
   const [leverage, setLeverage] = useState(() =>
     clampLeverage(Math.min(3, maxLev), maxLev)
   );
@@ -1668,6 +1664,7 @@ function LeveragePanel({
       let collateralRaw: bigint | undefined;
       let debtRaw: bigint | undefined;
       let duskPositionId: string | undefined;
+      let repaidDebt = false;
       const existing = listOpenPositions(token.mint).find(
         p =>
           p.wallet === wallet.publicKey.toBase58() &&
@@ -1693,6 +1690,7 @@ function LeveragePanel({
         debtRaw = added.debtRaw;
         collateralRaw = added.collateralRaw;
         duskPositionId = added.positionId;
+        repaidDebt = Boolean(added.repaidDebt);
       } else {
         const opened = await sendDuskOpenLeverageTx({
           connection,
@@ -1710,9 +1708,12 @@ function LeveragePanel({
       }
       const primarySig = sigs[sigs.length - 1] || sigs[0];
       // Combined margin when topping up the same PDA.
-      const totalMarginUi = addedToExisting
-        ? (existing?.marginUi ?? 0) + marginUi
-        : marginUi;
+      const totalMarginUi =
+        addedToExisting && repaidDebt
+          ? (existing?.marginUi ?? marginUi)
+          : addedToExisting
+            ? (existing?.marginUi ?? 0) + marginUi
+            : marginUi;
       // Persist fillable leverage from live debt / total margin.
       let effLev = displayLev;
       if (debtRaw != null && totalMarginUi > 0) {
@@ -1772,9 +1773,11 @@ function LeveragePanel({
       setMargin("");
       maxPinnedRef.current = false;
       toast.success(
-        addedToExisting
-          ? `Added to ${direction === "long" ? "Long" : "Short"} · ${effLev.toFixed(1)}x`
-          : `${direction === "long" ? "Long" : "Short"} ${effLev.toFixed(1)}x opened`
+        repaidDebt
+          ? `Paid ${direction === "long" ? `${marginUi.toFixed(4)} SOL` : `${formatNumberCompact(marginUi)} ${token.ticker}`} against debt. That size can't grow the position — initial margin is on the whole position, so a larger deposit can.`
+          : addedToExisting
+            ? `Added to ${direction === "long" ? "Long" : "Short"} · ${effLev.toFixed(1)}x`
+            : `${direction === "long" ? "Long" : "Short"} ${effLev.toFixed(1)}x opened`
       );
       if (primarySig) {
         const solRaw =

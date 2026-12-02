@@ -1455,6 +1455,8 @@ export async function sendDuskAddToLeverageTx(params: {
   /** Target effective leverage for the added slice (uses position multiplier). */
   leverage?: number;
   slippagePercent?: number;
+  /** Build and simulate only. Does not submit. */
+  simulateOnly?: boolean;
 }): Promise<{
   sigs: string[];
   positionId: string;
@@ -1462,6 +1464,9 @@ export async function sendDuskAddToLeverageTx(params: {
   debtRaw: bigint;
   collateralRaw?: bigint;
   marginRaw: bigint;
+  /** True when the deposit repaid debt instead of increasing size. */
+  repaidDebt?: boolean;
+  simulated?: boolean;
 }> {
   const {
     connection,
@@ -1681,8 +1686,10 @@ export async function sendDuskAddToLeverageTx(params: {
     ixs = await buildAddIxs(debtAmount);
     sim = await simulateOk(ixs);
   }
-  // Step borrow down on IM (including to margin-only) so underwater / tight
-  // pool adds still clear Phantom simulation.
+  // Step borrow down on IM (including to margin-only). A small deposit at
+  // the slider multiple borrows m×(L−1) more and the whole position must
+  // clear initial margin again — that rejects 2M and accepts 20M. Never
+  // tell the user to deposit less when the chain wants more collateral.
   while (!sim.ok && sim.imTooLow && debtAmount > BigInt(0)) {
     const next =
       debtAmount > marginRaw / BigInt(4)
@@ -1696,13 +1703,68 @@ export async function sendDuskAddToLeverageTx(params: {
     ixs = await buildAddIxs(debtAmount);
     sim = await simulateOk(ixs);
   }
+  // increase_leverage re-checks IM on the whole position. repay_leverage
+  // does not — Omnipair uses it to pay debt down at any size.
+  let repaidDebt = false;
+  if (!sim.ok && sim.imTooLow) {
+    const repayTx = await dusk.write.repayLeverageTransaction({
+      market: snapshot.pair,
+      positionOwner: owner,
+      positionId,
+      debtMint,
+      collateralMint,
+      debtAsset,
+      owner,
+      leveragePosition,
+      amount: marginRaw.toString(),
+      ownerDebtAccount: ownerDebtAta,
+    });
+    const repayIxs = [
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+      ...setupBase,
+      ...repayTx.instructions,
+      createCloseAccountInstruction(
+        ownerWsol,
+        owner,
+        owner,
+        [],
+        TOKEN_PROGRAM_ID
+      ),
+    ];
+    const repaySim = await simulateOk(repayIxs);
+    if (!repaySim.ok) {
+      const tail = repaySim.logs.slice(-3).join(" | ");
+      throw new Error(
+        sim.needsIncomeRoll || repaySim.needsIncomeRoll
+          ? "Market income epoch needs rollover — retry in a moment."
+          : /insufficient funds|0x1\b/i.test(tail)
+            ? "Not enough balance to pay this amount against the debt."
+            : "This deposit can't grow the position. Initial margin applies to the whole position, so add more." +
+              (tail ? ` ${tail}` : "")
+      );
+    }
+    ixs = repayIxs;
+    debtAmount = BigInt(0);
+    repaidDebt = true;
+    sim = repaySim;
+  }
   if (!sim.ok) {
-    const tip = sim.imTooLow
-      ? "Pool IM too tight to add at this size — try a smaller deposit."
-      : sim.needsIncomeRoll
-        ? "Market income epoch needs rollover — retry in a moment."
-        : sim.logs.slice(-8).join(" | ") || "Add simulation failed";
+    const tip = sim.needsIncomeRoll
+      ? "Market income epoch needs rollover — retry in a moment."
+      : sim.logs.slice(-8).join(" | ") || "Add simulation failed";
     throw new Error(tip);
+  }
+
+  if (params.simulateOnly) {
+    return {
+      sigs: [],
+      positionId: positionId.toBase58(),
+      leveragePosition: leveragePosition.toBase58(),
+      debtRaw: debtAmount,
+      marginRaw,
+      repaidDebt,
+      simulated: true,
+    };
   }
 
   const signature = await sendLegacy(connection, wallet, ixs);
@@ -1747,6 +1809,7 @@ export async function sendDuskAddToLeverageTx(params: {
     collateralRaw:
       collateralRaw && collateralRaw > BigInt(0) ? collateralRaw : undefined,
     marginRaw,
+    repaidDebt,
   };
 }
 
@@ -1874,7 +1937,7 @@ export async function sendDuskCloseLeverageTx(params: {
     debtRaw > predictedNetOut
   ) {
     throw new Error(
-      "This short is underwater. Leave it open — the keeper liquidates it once maintenance is breached. You don't pay tokens to exit."
+      "This short is past liquidation. A keeper closes it — you don't pay tokens. Add margin if you want to keep it open."
     );
   }
   const slipBps = BigInt(

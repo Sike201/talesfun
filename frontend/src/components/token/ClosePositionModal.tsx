@@ -67,9 +67,11 @@ export default function ClosePositionModal({
   const receiveSym = quote?.receiveSymbol === "TOKEN" ? ticker : "SOL";
   const debtSym = quote?.debtSymbol === "TOKEN" ? ticker : "SOL";
   const quoting = !quote;
-  // Negative residual: collateral swap doesn't cover the debt, so the
-  // wallet pays the gap instead of receiving tokens.
+  // Negative residual: the collateral sale cannot cover the debt.
+  // Omnipair will not let the owner pay that gap. A keeper closes the
+  // position; the owner adds margin to keep it.
   const paying = !quoting && receiveUi < -1e-12;
+  const keeperCloses = paying && isShort;
   const shownReceive = Math.abs(receiveUi);
   const shownMin = Math.abs(minReceiveUi);
   const fmtAmt = (v: number, sym: string) =>
@@ -98,7 +100,7 @@ export default function ClosePositionModal({
         {/* Header */}
         <div className="flex items-center justify-between">
           <h3 className="text-[17px] font-semibold tracking-tight text-white">
-            Close
+            {keeperCloses ? "Liquidatable" : "Close"}
           </h3>
           <button
             type="button"
@@ -152,12 +154,15 @@ export default function ClosePositionModal({
 
         {/* Hero output */}
         <div className="mt-5">
+          {keeperCloses ? (
+            <p className="text-[14px] leading-relaxed text-white/70">
+              This short is past liquidation. A keeper closes it. You
+              don&apos;t pay tokens. Add margin if you want to keep it open.
+            </p>
+          ) : (
+            <>
           <p className="text-[12px] text-white/45">
-            {paying && isShort
-              ? "Left for the keeper"
-              : paying
-                ? "You pay"
-                : "You receive"}
+            {paying ? "You pay" : "You receive"}
           </p>
           <p
             className={cn(
@@ -176,13 +181,9 @@ export default function ClosePositionModal({
               </>
             )}
           </p>
-          {paying && isShort ? (
-            <p className="mt-2 text-[12px] leading-snug text-white/55">
-              This short no longer covers its debt. You don&apos;t pay tokens
-              to get out — it stays open until the keeper liquidates it.
-            </p>
-          ) : null}
-          {!isBorrow ? (
+            </>
+          )}
+          {!isBorrow && !keeperCloses ? (
             <p
               className={cn(
                 "mt-1 text-[13px] font-medium tabular-nums",
@@ -196,6 +197,7 @@ export default function ClosePositionModal({
         </div>
 
         {/* Breakdown rows */}
+        {keeperCloses ? null : (
         <div className="mt-5 space-y-2.5 border-t border-white/[0.06] pt-4 text-[13px]">
           <div className="flex items-center justify-between gap-3">
             <span className="text-white/45">At the mark</span>
@@ -279,8 +281,10 @@ export default function ClosePositionModal({
             </div>
           </div>
         </div>
+        )}
 
         {/* Step pill (Omnipair-style) */}
+        {keeperCloses ? null : (
         <div className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 text-[12px]">
           <div className="flex min-w-0 items-center gap-2.5">
             <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-white/[0.1] text-[11px] font-semibold text-white/80">
@@ -299,6 +303,7 @@ export default function ClosePositionModal({
                 : "To sign"}
           </span>
         </div>
+        )}
 
         {err ? (
           <p className="mt-3 rounded-lg bg-red-500/10 px-3 py-2 text-[11px] text-red-300">
@@ -309,8 +314,14 @@ export default function ClosePositionModal({
         {/* Primary CTA */}
         <button
           type="button"
-          disabled={submitting || (paying && isShort)}
-          onClick={() => void handleConfirm()}
+          disabled={submitting}
+          onClick={() => {
+            if (keeperCloses) {
+              onClose();
+              return;
+            }
+            void handleConfirm();
+          }}
           className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-[#f4f4f5] py-3 text-[14px] font-semibold text-[#0a0a0a] transition-[filter] hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {submitting ? (
@@ -318,8 +329,8 @@ export default function ClosePositionModal({
               <Loader2 size={15} className="animate-spin" />
               Confirming in wallet…
             </>
-          ) : paying && isShort ? (
-            "Keeper liquidates this"
+          ) : keeperCloses ? (
+            "Add margin"
           ) : (
             isBorrow ? "Repay & Return Tokens" : "Confirm in wallet"
           )}

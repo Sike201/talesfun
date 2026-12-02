@@ -14,6 +14,7 @@ import {
   leverageReferenceDepthSol,
   maxLeverageForMargin,
   poolSafeCf,
+  sizeBasedInitialMargin,
 } from "./poolMaxLeverage";
 
 /** Constant-product token out for SOL in (matches omnipairSwap quoteBuyTokenOutCpmm). */
@@ -130,10 +131,106 @@ export function fillableLeverageFromBorrowLoops(params: {
   return Math.max(1, 1 + debt / m);
 }
 
+/** CPMM out, fee in bps, integer reserves. Fee stays in the pool. */
+function cpmmOut(
+  reserveIn: bigint,
+  reserveOut: bigint,
+  amountIn: bigint,
+  feeBps: number
+): bigint {
+  if (amountIn <= BigInt(0) || reserveIn <= BigInt(0) || reserveOut <= BigInt(0)) {
+    return BigInt(0);
+  }
+  const fee = BigInt(Math.min(2_000, Math.max(0, Math.round(feeBps))));
+  const net = (amountIn * (BigInt(10_000) - fee)) / BigInt(10_000);
+  if (net <= BigInt(0)) return BigInt(0);
+  return (reserveOut * net) / (reserveIn + net);
+}
+
+/**
+ * Round-trip the open on the live curve: swap margin×L in, then sell the
+ * collateral straight back. Dusk admits the position only when
+ * (Q − D) / Q ≥ IM (`LeverageInitialMarginTooLow`). Idealised 1/L ignores
+ * this, so a 6× slider was opening near 3× once the deposit was large
+ * relative to the pool.
+ */
+function roundTripClearsInitialMargin(params: {
+  direction: "long" | "short";
+  marginUi: number;
+  leverage: number;
+  reserveSolRaw: bigint;
+  reserveProjectRaw: bigint;
+  projectDecimals: number;
+  spot: number;
+  feeBps: number;
+  referenceDepthSol: number;
+  sideBookCollateralSol?: number;
+}): boolean {
+  const levBps = BigInt(Math.round(params.leverage * 10_000));
+  if (levBps <= BigInt(10_000)) return true;
+  const dec = Math.max(0, params.projectDecimals);
+  const scale = 10 ** dec;
+  let q: bigint;
+  let debt: bigint;
+  let collateralSol: number;
+  if (params.direction === "long") {
+    const marginRaw = BigInt(Math.floor(params.marginUi * 1e9));
+    if (marginRaw <= BigInt(0)) return false;
+    const spend = (marginRaw * levBps) / BigInt(10_000);
+    debt = spend - marginRaw;
+    const tokOut = cpmmOut(
+      params.reserveSolRaw,
+      params.reserveProjectRaw,
+      spend,
+      params.feeBps
+    );
+    if (tokOut <= BigInt(0) || tokOut >= params.reserveProjectRaw) return false;
+    const solBack = cpmmOut(
+      params.reserveProjectRaw - tokOut,
+      params.reserveSolRaw + spend,
+      tokOut,
+      params.feeBps
+    );
+    q = solBack;
+    collateralSol = (Number(tokOut) / scale) * Math.max(params.spot, 0);
+  } else {
+    const marginRaw = BigInt(Math.floor(params.marginUi * scale));
+    if (marginRaw <= BigInt(0)) return false;
+    const spend = (marginRaw * levBps) / BigInt(10_000);
+    debt = spend - marginRaw;
+    const solOut = cpmmOut(
+      params.reserveProjectRaw,
+      params.reserveSolRaw,
+      spend,
+      params.feeBps
+    );
+    if (solOut <= BigInt(0) || solOut >= params.reserveSolRaw) return false;
+    const tokBack = cpmmOut(
+      params.reserveSolRaw - solOut,
+      params.reserveProjectRaw + spend,
+      solOut,
+      params.feeBps
+    );
+    q = tokBack;
+    collateralSol = Number(solOut) / 1e9;
+  }
+  if (q <= debt || !(collateralSol > 0)) return false;
+  const { im } = sizeBasedInitialMargin({
+    positionNotionalSol: collateralSol,
+    referenceDepthSol: params.referenceDepthSol,
+    sideBookCollateralSol: params.sideBookCollateralSol,
+  });
+  // IM rounds up to whole bps; the closeout test rounds equity down.
+  const imBps = Math.ceil(im * 10_000 - 1e-9);
+  const equityBps = Number(((q - debt) * BigInt(10_000)) / q);
+  return equityBps >= imBps;
+}
+
 /**
  * Highest leverage that fits this deposit (Omnipair "Max that fits"):
- * V2 size-band IM (c ≈ m·L) ∩ cash headroom ∩ (V1 only) recursive CF.
- * Tiny deposits → high max; large deposits → lower IM + cash.
+ * size-band IM ∩ cash headroom ∩ round-trip closeout on the live curve
+ * ∩ (V1 only) recursive CF.
+ * Recomputed from the deposit: a larger SOL/token amount clears a lower multiple.
  */
 export function maxLeverageFromBorrowHeadroom(params: {
   direction: "long" | "short";
@@ -153,38 +250,83 @@ export function maxLeverageFromBorrowHeadroom(params: {
     Number(
       params.snapshot.cashReserveSolRaw ?? params.snapshot.reserveSolRaw
     ) / 1e9;
+  const dec = params.snapshot.projectTokenDecimals || 6;
+  const cashProject =
+    Number(
+      params.snapshot.cashReserveProjectRaw ?? params.snapshot.reserveProjectRaw
+    ) /
+    10 ** dec;
   const spot = Math.max(0, params.snapshot.spotPriceSol);
   const util =
     params.direction === "long"
       ? params.snapshot.utilizationSol
       : params.snapshot.utilizationProject;
-  // Long: margin already in SOL. Short: token margin → SOL notional for IM bands.
-  const marginSol =
-    params.direction === "long" ? m : m * spot;
+  const marginSol = params.direction === "long" ? m : m * spot;
   const headroomSol =
     params.direction === "long"
       ? longBorrowHeadroomSol(params.snapshot)
       : shortBorrowHeadroomTokenUi(params.snapshot) * spot;
-  const L = leverageReferenceDepthSol({
+  const curveDepth = leverageReferenceDepthSol({
     reserveSol,
     cashReserveSol,
     utilization: util,
   });
+  // Docs: L starts at collateral-side cash and shrinks when debt-side cash is thinner.
+  const collCashSol =
+    params.direction === "long" ? cashProject * spot : cashReserveSol;
+  const debtCashSol =
+    params.direction === "long" ? cashReserveSol : cashProject * spot;
+  const depthFromCash =
+    collCashSol > 0
+      ? collCashSol * (Math.min(debtCashSol, collCashSol) / collCashSol)
+      : curveDepth;
+  const L = Math.max(1e-9, Math.min(curveDepth, depthFromCash));
   const sideBook =
     params.direction === "long"
       ? Number(params.snapshot.leverageQuoteCollateralSol ?? 0)
       : Number(params.snapshot.leverageBaseCollateralSol ?? 0);
+  const reserveSolRaw = BigInt(
+    params.snapshot.virtualReserveSolRaw ?? params.snapshot.reserveSolRaw ?? "0"
+  );
+  const reserveProjectRaw = BigInt(
+    params.snapshot.virtualReserveProjectRaw ??
+      params.snapshot.reserveProjectRaw ??
+      "0"
+  );
+  const feeBps = params.snapshot.swapFeeBps ?? 30;
   const sizeFit = maxLeverageForMargin({
     marginSol,
     referenceDepthSol: L,
     sideBookCollateralSol: sideBook > 0 ? sideBook : undefined,
     borrowHeadroomSol: headroomSol,
-    impactReserveSol: Math.max(cashReserveSol, reserveSol * 0.5),
+    impactReserveSol: Math.max(1e-9, reserveSol),
   });
-  // Omnipair V2 isolated leverage: size-band IM ∩ cash ∩ CPMM impact.
-  // Tiny margin vs deep pool → high L; large margin / thin pool → lower L.
-  // Public-borrow CF must NOT flatten Dusk isolated opens (docs: leverage debt
-  // is isolated and does not share the public-borrow CF loop).
+
+  let roundTripFit = 1;
+  for (let tenths = 100; tenths >= 10; tenths -= 1) {
+    const lev = tenths / 10;
+    if (lev > sizeFit + 1e-9) continue;
+    const borrowSol = marginSol * (lev - 1);
+    if (borrowSol > headroomSol + 1e-12) continue;
+    if (
+      roundTripClearsInitialMargin({
+        direction: params.direction,
+        marginUi: m,
+        leverage: lev,
+        reserveSolRaw,
+        reserveProjectRaw,
+        projectDecimals: dec,
+        spot,
+        feeBps,
+        referenceDepthSol: L,
+        sideBookCollateralSol: sideBook > 0 ? sideBook : undefined,
+      })
+    ) {
+      roundTripFit = lev;
+      break;
+    }
+  }
+
   if (params.protocol === "v1") {
     const cf = impactAwareBorrowCf({
       reserveSol,
@@ -193,11 +335,9 @@ export function maxLeverageFromBorrowHeadroom(params: {
       fixedCfBps: params.snapshot.fixedCfBps,
     });
     const cfCeil = recursiveCfLeverageCeiling(cf);
-    return Math.max(1, Math.min(sizeFit, cfCeil));
+    return Math.max(1, Math.min(roundTripFit, sizeFit, cfCeil));
   }
-  // Dusk on-chain IM uses EMA + live CPMM fill; client size bands alone are
-  // optimistic (~0.2–0.5× high). Haircut so slider "Max" can actually open.
-  return Math.max(1, Math.round(sizeFit * 0.88 * 10) / 10);
+  return Math.max(1, Math.min(roundTripFit, sizeFit));
 }
 
 export type LongOpenFlows = {
