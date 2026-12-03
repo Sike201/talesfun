@@ -3,7 +3,7 @@ import { NextRequest } from "next/server";
 export const runtime = "nodejs";
 export const maxDuration = 30;
 import { mintsOnThisCluster } from "@/lib/clusterMints";
-import { walletCanLaunch } from "@/lib/launchAllowlist";
+import { tokenListedForDirectory, walletCanLaunch } from "@/lib/launchAllowlist";
 import { supabase } from "@/lib/supabase";
 import { supabaseAdmin } from "@/lib/supabase-server";
 import { tokenIndexRowFromChain } from "@/lib/tokenIndexWrite";
@@ -55,7 +55,7 @@ export async function GET(request: NextRequest) {
       rows.filter(
         (row) =>
           onCluster.has(row.mint) &&
-          walletCanLaunch(typeof row.creator === "string" ? row.creator : "")
+          tokenListedForDirectory(typeof row.creator === "string" ? row.creator : "")
       )
     );
   } catch (error) {

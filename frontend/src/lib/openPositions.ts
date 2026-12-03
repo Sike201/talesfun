@@ -122,11 +122,10 @@ export function dismissOpenPosition(id: string) {
 }
 
 /**
- * Live effective leverage after deposits / debt changes.
- * Prefer this over on-chain `multiplierBps`, which stays at the open multiple
- * even after add-margin lowers the real ratio.
- *
- * L_eff = (margin + debt) / margin  in debt-asset units.
+ * Deposit leverage: (margin + debt) / margin.
+ * Dusk does not update `marginAmount` or `multiplierBps` when more margin is
+ * added, so this stays at the opening multiple. Prefer
+ * `effectiveLeverageFromExposure` for a live position.
  */
 export function effectiveLeverageFromParts(params: {
   marginUi: number;
@@ -137,6 +136,58 @@ export function effectiveLeverageFromParts(params: {
   if (!(marginUi > 0) || !Number.isFinite(marginUi)) return 0;
   if (!(debtUi > 0) || !Number.isFinite(debtUi)) return 1;
   return (marginUi + debtUi) / marginUi;
+}
+
+function rawToUi(raw: string | undefined, decimals: number): number {
+  let v = 0n;
+  try {
+    v = BigInt(raw || "0");
+  } catch {
+    return 0;
+  }
+  if (v <= 0n) return 0;
+  const scale = 10n ** BigInt(Math.max(0, decimals));
+  return Number(v / scale) + Number(v % scale) / Number(scale);
+}
+
+/**
+ * Mark leverage in the debt token: collateral value / equity.
+ * A 1x top-up adds collateral and leaves debt unchanged, so this falls.
+ * Equity at or below zero is treated as maxed out.
+ */
+export function effectiveLeverageFromExposure(params: {
+  collateralValueUi: number;
+  debtUi: number;
+}): number {
+  const collateral = params.collateralValueUi;
+  const debt = params.debtUi;
+  if (!(collateral > 0) || !Number.isFinite(collateral)) return 0;
+  if (!(debt > 0) || !Number.isFinite(debt)) return 1;
+  const equity = collateral - debt;
+  if (!(equity > 0)) return 50;
+  return collateral / equity;
+}
+
+/** Mid-price leverage from a Dusk PDA when a swap quote is not ready yet. */
+export function duskMarkLeverage(params: {
+  direction: "long" | "short";
+  collateralRaw?: string;
+  debtRaw?: string;
+  spotSol: number;
+  projectDecimals: number;
+}): number {
+  if (!(params.spotSol > 0)) return 0;
+  const dec = params.projectDecimals || 9;
+  if (params.direction === "long") {
+    return effectiveLeverageFromExposure({
+      collateralValueUi: rawToUi(params.collateralRaw, dec) * params.spotSol,
+      debtUi: rawToUi(params.debtRaw, 9),
+    });
+  }
+  return effectiveLeverageFromExposure({
+    collateralValueUi: rawToUi(params.collateralRaw, 9) / params.spotSol,
+    debtUi: rawToUi(params.debtRaw, dec),
+  });
 }
 
 /**

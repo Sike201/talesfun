@@ -16,3 +16,14 @@ export function walletCanLaunch(pubkey: string | null | undefined): boolean {
   if (!pubkey) return false;
   return ALLOWED.has(pubkey);
 }
+
+/** Devnet and testnet directories show every token on that cluster. */
+export function directoryListsAllCreators(): boolean {
+  const network = (process.env.NEXT_PUBLIC_NETWORK || "mainnet").toLowerCase();
+  return network === "devnet" || network === "testnet";
+}
+
+export function tokenListedForDirectory(creator: string | null | undefined): boolean {
+  if (directoryListsAllCreators()) return true;
+  return walletCanLaunch(creator);
+}
