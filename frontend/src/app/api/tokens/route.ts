@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
+import { mintsOnThisCluster } from "@/lib/clusterMints";
 import { supabase } from "@/lib/supabase";
 import { supabaseAdmin } from "@/lib/supabase-server";
 import { tokenIndexRowFromChain } from "@/lib/tokenIndexWrite";
@@ -38,7 +39,18 @@ export async function GET(request: NextRequest) {
       return Response.json({ error: "Failed to fetch tokens" }, { status: 500 });
     }
 
-    return Response.json(data);
+    const rows = data ?? [];
+    let onCluster: Set<string>;
+    try {
+      onCluster = await mintsOnThisCluster(
+        rows.map((row) => (typeof row.mint === "string" ? row.mint : ""))
+      );
+    } catch (chainError) {
+      console.error("[tokens] cluster filter failed", chainError);
+      return Response.json([]);
+    }
+
+    return Response.json(rows.filter((row) => onCluster.has(row.mint)));
   } catch (error) {
     return Response.json({ error: "Failed to fetch tokens" }, { status: 500 });
   }

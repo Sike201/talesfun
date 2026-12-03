@@ -206,9 +206,13 @@ export function useTokensDirectory() {
         const recentPromise = fetch("/api/trades/recent-activity")
           .then(r => r.json())
           .catch(() => ({ byMint: {} }));
-        const devRecentPromise = fetch("/dev-recent-activity.json")
-          .then(r => (r.ok ? r.json() : {}))
-          .catch(() => ({}));
+        const network = (process.env.NEXT_PUBLIC_NETWORK || "mainnet").toLowerCase();
+        const devRecentPromise =
+          network === "devnet" || network === "testnet"
+            ? fetch("/dev-recent-activity.json")
+                .then(r => (r.ok ? r.json() : {}))
+                .catch(() => ({}))
+            : Promise.resolve({});
         // Kick chain GPA in parallel — don't block first paint on it.
         const chainPromise = fetchChainWithSu(undefined);
 
@@ -307,14 +311,17 @@ export function useTokensDirectory() {
 
         const chainList = chainRaw.filter(t => !isDemoMarketMint(t.mint));
         chainBacked = chainList.length > 0;
+        const chainMints = new Set(chainList.map(t => t.mint));
 
-        const unioned = unionDirectoryTokens({
-          chain: chainList,
-          supabase: quick,
-          previous: null,
-          byMintSb: byMint,
-          solUsd: su,
-        });
+        const unioned = chainList.length
+          ? unionDirectoryTokens({
+              chain: chainList,
+              supabase: quick.filter(t => chainMints.has(t.mint)),
+              previous: null,
+              byMintSb: byMint,
+              solUsd: su,
+            })
+          : quick;
         merged = applySpotMapToTokens(unioned, serverSpotByMint, su);
         setTokens(merged);
         setRankingReady(true);

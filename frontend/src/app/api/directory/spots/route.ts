@@ -1,4 +1,5 @@
 import { Connection, PublicKey } from "@solana/web3.js";
+import { mintsOnThisCluster } from "@/lib/clusterMints";
 import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { supabase } from "@/lib/supabase";
 
@@ -34,11 +35,21 @@ export async function GET() {
       .order("updated_at", { ascending: false })
       .limit(MAX_SPOTS);
 
-    const poolByMint = new Map<string, string>();
+    const candidates: { mint: string; gammPool: string }[] = [];
     for (const row of sbRes.data ?? []) {
       const m = typeof row.mint === "string" ? row.mint.trim() : "";
       const p = typeof row.gamm_pool === "string" ? row.gamm_pool.trim() : "";
-      if (m && p && p !== DEFAULT_PK) poolByMint.set(m, p);
+      if (m && p && p !== DEFAULT_PK) candidates.push({ mint: m, gammPool: p });
+    }
+    let onCluster = new Set<string>();
+    try {
+      onCluster = await mintsOnThisCluster(candidates.map((row) => row.mint));
+    } catch (chainError) {
+      console.error("[directory/spots] cluster filter failed", chainError);
+    }
+    const poolByMint = new Map<string, string>();
+    for (const row of candidates) {
+      if (onCluster.has(row.mint)) poolByMint.set(row.mint, row.gammPool);
     }
 
     const targets = Array.from(poolByMint.entries()).map(([mint, gammPool]) => ({

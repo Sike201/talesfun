@@ -24,9 +24,11 @@ export async function GET() {
 
     if (error) {
       console.warn("[recent-activity] Supabase:", error.message);
+      const network = (process.env.NEXT_PUBLIC_NETWORK || "mainnet").toLowerCase();
+      const seed = network === "devnet" || network === "testnet" ? DEV_RECENT : {};
       return Response.json({
         since,
-        byMint: { ...DEV_RECENT },
+        byMint: { ...seed },
         unavailable: true,
         hint: "Run frontend/supabase/bootstrap.sql in Supabase SQL editor",
       });
@@ -47,7 +49,9 @@ export async function GET() {
       };
     }
 
-    const merged = { ...DEV_RECENT, ...byMint };
+    const network = (process.env.NEXT_PUBLIC_NETWORK || "mainnet").toLowerCase();
+    const seed = network === "devnet" || network === "testnet" ? DEV_RECENT : {};
+    const merged = { ...seed, ...byMint };
     return Response.json({ since, byMint: merged, unavailable: false });
   } catch (e) {
     return Response.json({
