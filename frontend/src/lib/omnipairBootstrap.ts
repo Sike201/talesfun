@@ -1496,7 +1496,7 @@ async function sendBootstrapOmnipairPoolTxV1(params: {
     logLabeledOmnipairMetas(omniIx.keys);
   }
 
-  const higher = getProgram(wallet, connection);
+  const program = getProgram(wallet, connection);
 
   const [tokenState] = getTokenStatePDA(mint);
   const [solVault] = getSolVaultPDA(mint);
@@ -1522,7 +1522,7 @@ async function sendBootstrapOmnipairPoolTxV1(params: {
   };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const bootstrapIx = await (higher.methods as any)
+  const bootstrapIx = await (program.methods as any)
     .bootstrapOmnipairPool(config)
     .accounts({
       tokenState,

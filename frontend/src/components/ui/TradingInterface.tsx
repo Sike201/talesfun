@@ -912,7 +912,7 @@ function SwapPanel({
         });
         if (typeof window !== "undefined") {
           window.dispatchEvent(
-            new CustomEvent("higher:trade-complete", {
+            new CustomEvent("tales:trade-complete", {
               detail: {
                 mint: token.mint,
                 timestamp: fill.timestamp,
@@ -954,7 +954,7 @@ function SwapPanel({
         });
         if (typeof window !== "undefined") {
           window.dispatchEvent(
-            new CustomEvent("higher:trade-complete", {
+            new CustomEvent("tales:trade-complete", {
               detail: {
                 mint: token.mint,
                 timestamp: fill.timestamp,
@@ -1719,11 +1719,11 @@ function LeveragePanel({
   useEffect(() => {
     syncOpenFromStorage();
     const onChange = () => syncOpenFromStorage();
-    window.addEventListener("higher:positions-changed", onChange);
-    window.addEventListener("higher:trade-complete", onChange);
+    window.addEventListener("tales:positions-changed", onChange);
+    window.addEventListener("tales:trade-complete", onChange);
     return () => {
-      window.removeEventListener("higher:positions-changed", onChange);
-      window.removeEventListener("higher:trade-complete", onChange);
+      window.removeEventListener("tales:positions-changed", onChange);
+      window.removeEventListener("tales:trade-complete", onChange);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token.mint, walletAdapter.publicKey]);
@@ -1956,7 +1956,7 @@ function LeveragePanel({
         });
       }
       window.dispatchEvent(
-        new CustomEvent("higher:trade-complete", {
+        new CustomEvent("tales:trade-complete", {
           detail: {
             mint: token.mint,
             source: "omnipair-leverage",
@@ -2186,7 +2186,7 @@ function LeveragePanel({
         } ${receivedSymbol}`
       );
       window.dispatchEvent(
-        new CustomEvent("higher:trade-complete", {
+        new CustomEvent("tales:trade-complete", {
           detail: {
             mint: token.mint,
             source: isLoan

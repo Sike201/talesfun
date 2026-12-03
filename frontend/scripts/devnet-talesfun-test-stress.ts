@@ -108,7 +108,7 @@ function loadPayer(): Keypair {
 function loadIdl(): Record<string, unknown> {
   return JSON.parse(
     fs.readFileSync(
-      path.join(ROOT, "src/lib/idl/higher_launchpad.json"),
+      path.join(ROOT, "src/lib/idl/talesfun.json"),
       "utf8"
     )
   );

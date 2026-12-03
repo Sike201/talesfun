@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Higher launchpad — buffer-based upgrade (large .so)
+# tales.fun — buffer-based upgrade (large .so)
 # =============================================================================
 #
 # WHY DEFAULT `anchor deploy` / ONE-SHOT `solana program deploy` OFTEN FAILS:
@@ -30,13 +30,13 @@ set -euo pipefail
 PROGRAM_ID="${PROGRAM_ID:-72bwK5ffBy2vRTu694L8WtQ6xaXYA8ePJtxB34fnV2wv}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROGRAM_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-BINARY="${BINARY:-${PROGRAM_ROOT}/target/deploy/higher_launchpad.so}"
+BINARY="${BINARY:-${PROGRAM_ROOT}/target/deploy/talesfun.so}"
 # Same keypair as Anchor.toml [provider] wallet — must be the upgrade authority.
 UPGRADE_AUTHORITY_KEYPAIR="${UPGRADE_AUTHORITY_KEYPAIR:-$HOME/.config/solana/id.json}"
 # Optional: override cluster (otherwise uses `solana config get`)
 SOLANA_URL="${SOLANA_URL:-}"
 # Buffer keypair: reuse file to allow resuming a failed write-buffer
-BUFFER_KEYPAIR="${BUFFER_KEYPAIR:-${PROGRAM_ROOT}/target/deploy/higher_launchpad_buffer.json}"
+BUFFER_KEYPAIR="${BUFFER_KEYPAIR:-${PROGRAM_ROOT}/target/deploy/talesfun_buffer.json}"
 # Extra headroom when extending ProgramData (bytes)
 EXTEND_SLACK="${EXTEND_SLACK:-65536}"
 # More retries → longer total window before giving up on blockhash expiry

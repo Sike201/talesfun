@@ -99,7 +99,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     let cancelled = false;
 
     const fetchTrades = async () => {
-      console.log("[higher.run] trade history: querying mint", mint);
+      console.log("[tales.fun] trade history: querying mint", mint);
       try {
         const res = await fetch(
           `/api/tokens/${encodeURIComponent(mint)}/trades?limit=50`
@@ -107,15 +107,15 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         const data = await res.json();
         if (cancelled) return;
         if (!res.ok || (data && typeof data === "object" && "error" in data)) {
-          console.warn("[higher.run] trade history: fetch failed", data);
+          console.warn("[tales.fun] trade history: fetch failed", data);
           setTrades([]);
           return;
         }
         const rows = Array.isArray(data) ? (data as TradeHistoryRow[]) : [];
-        console.log("[higher.run] trade history: row count", rows.length);
+        console.log("[tales.fun] trade history: row count", rows.length);
         if (rows.length > 0) {
           const r = rows[0];
-          console.log("[higher.run] trade history: first row preview", {
+          console.log("[tales.fun] trade history: first row preview", {
             mint: r.mint,
             side: r.side,
             wallet: r.wallet ? `${String(r.wallet).slice(0, 4)}…` : null,
@@ -126,7 +126,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         setTrades(rows.map(mapTradeHistoryRow));
       } catch (e) {
         if (!cancelled) {
-          console.warn("[higher.run] trade history: error", e);
+          console.warn("[tales.fun] trade history: error", e);
           setTrades([]);
         }
       }
@@ -138,10 +138,10 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
       const detail = (e as CustomEvent<{ mint?: string }>).detail;
       if (detail?.mint === mint) void fetchTrades();
     };
-    window.addEventListener("higher:trade-complete", onTradeComplete);
+    window.addEventListener("tales:trade-complete", onTradeComplete);
     return () => {
       cancelled = true;
-      window.removeEventListener("higher:trade-complete", onTradeComplete);
+      window.removeEventListener("tales:trade-complete", onTradeComplete);
     };
   }, [token?.mint]);
 

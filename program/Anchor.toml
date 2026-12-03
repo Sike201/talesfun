@@ -5,11 +5,14 @@ anchor_version = "1.0.0"
 resolution = true
 skip-lint = false
 
+[programs.mainnet]
+talesfun = "72bwK5ffBy2vRTu694L8WtQ6xaXYA8ePJtxB34fnV2wv"
+
 [programs.devnet]
-higher_launchpad = "72bwK5ffBy2vRTu694L8WtQ6xaXYA8ePJtxB34fnV2wv"
+talesfun = "72bwK5ffBy2vRTu694L8WtQ6xaXYA8ePJtxB34fnV2wv"
 
 [programs.localnet]
-higher_launchpad = "72bwK5ffBy2vRTu694L8WtQ6xaXYA8ePJtxB34fnV2wv"
+talesfun = "72bwK5ffBy2vRTu694L8WtQ6xaXYA8ePJtxB34fnV2wv"
 
 [registry]
 url = "https://api.apr.dev"

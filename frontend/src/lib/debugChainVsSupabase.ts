@@ -18,7 +18,7 @@ export function logTokenStateChainVsSupabase(
 ): void {
   if (process.env.NEXT_PUBLIC_DEBUG_CHAIN_VS_SUPABASE !== "1") return;
 
-  console.log("[higher:chain-vs-sb] on-chain TokenState (source of truth)", {
+  console.log("[tales:chain-vs-sb] on-chain TokenState (source of truth)", {
     mint: mintShort,
     phase: chain.phase,
     sol_raised_sol: chain.solRaised,
@@ -27,7 +27,7 @@ export function logTokenStateChainVsSupabase(
     tokens_sold_ui: chain.tokensSold,
   });
 
-  console.log("[higher:chain-vs-sb] supabase tokens row (index/metadata only)", {
+  console.log("[tales:chain-vs-sb] supabase tokens row (index/metadata only)", {
     mint: mintShort,
     phase: typeof supabaseRow?.phase === "string" ? supabaseRow.phase : supabaseRow?.phase,
     sol_raised: supabaseRow?.sol_raised,

@@ -1,12 +1,12 @@
 #!/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
-# higher.run — Devnet Deployment Script
+# tales.fun — Devnet Deployment Script
 # ─────────────────────────────────────────────────────────────────────────────
 set -e
 
 echo ""
 echo "╔══════════════════════════════════════════════╗"
-echo "║         higher.run Devnet Deployment         ║"
+echo "║         tales.fun Devnet Deployment         ║"
 echo "╚══════════════════════════════════════════════╝"
 echo ""
 
@@ -50,13 +50,13 @@ cd "$(dirname "$0")/../program"
 anchor build
 
 # 6. Get the program ID
-PROGRAM_ID=$(solana-keygen pubkey target/deploy/higher_launchpad-keypair.json)
+PROGRAM_ID=$(solana-keygen pubkey target/deploy/talesfun-keypair.json)
 echo "📦 Program ID: $PROGRAM_ID"
 
 # 7. Update program ID in Anchor.toml and lib.rs
 echo "📝 Updating program IDs..."
 sed -i.bak "s/HiGHrLaunchPadXXXXXXXXXXXXXXXXXXXXXXXXXXXXX/$PROGRAM_ID/g" Anchor.toml
-sed -i.bak "s/HiGHrLaunchPadXXXXXXXXXXXXXXXXXXXXXXXXXXXXX/$PROGRAM_ID/g" programs/higher-launchpad/src/lib.rs
+sed -i.bak "s/HiGHrLaunchPadXXXXXXXXXXXXXXXXXXXXXXXXXXXXX/$PROGRAM_ID/g" programs/talesfun/src/lib.rs
 
 # Rebuild with updated ID
 echo "🔨 Rebuilding with correct program ID..."
@@ -86,7 +86,7 @@ import { PublicKey, SystemProgram } from "@solana/web3.js";
 async function main() {
   const provider = anchor.AnchorProvider.env();
   anchor.setProvider(provider);
-  const program = anchor.workspace.HigherLaunchpad;
+  const program = anchor.workspace.Talesfun;
 
   const [platformPda] = PublicKey.findProgramAddressSync(
     [Buffer.from("platform")],

@@ -47,7 +47,7 @@ export async function GET(request: NextRequest) {
 // POST /api/tokens — index a token that already exists on the launchpad program.
 // The body only selects the mint. Name, creator, phase, pool, and metadata are read from chain.
 export async function POST(request: NextRequest) {
-  console.log("[higher.run] FRONTEND /api/tokens POST handler invoked");
+  console.log("[tales.fun] FRONTEND /api/tokens POST handler invoked");
   try {
     const body = (await request.json()) as Record<string, unknown>;
     const mint = typeof body.mint === "string" ? body.mint.trim() : "";
@@ -59,12 +59,12 @@ export async function POST(request: NextRequest) {
     }
     const built = await tokenIndexRowFromChain(mint);
     if ("error" in built) {
-      console.warn("[higher.run] /api/tokens POST: chain check failed:", built.error);
+      console.warn("[tales.fun] /api/tokens POST: chain check failed:", built.error);
       return Response.json({ error: built.error }, { status: built.status });
     }
 
     const { row } = built;
-    console.log("[higher.run] /api/tokens POST: chain row mint:", row.mint);
+    console.log("[tales.fun] /api/tokens POST: chain row mint:", row.mint);
 
     const { data, error } = await supabaseAdmin
       .from("tokens")
@@ -74,7 +74,7 @@ export async function POST(request: NextRequest) {
 
     if (error) {
       console.error(
-        "[higher.run] /api/tokens POST: Supabase error:",
+        "[tales.fun] /api/tokens POST: Supabase error:",
         error.message,
         "code:",
         error.code,
@@ -84,10 +84,10 @@ export async function POST(request: NextRequest) {
       return Response.json({ error: "Failed to upsert token" }, { status: 500 });
     }
 
-    console.log("[higher.run] /api/tokens POST: Supabase upsert ok, mint:", data?.mint);
+    console.log("[tales.fun] /api/tokens POST: Supabase upsert ok, mint:", data?.mint);
     return Response.json(data, { status: 201 });
   } catch (error) {
-    console.error("[higher.run] /api/tokens POST: handler error:", error);
+    console.error("[tales.fun] /api/tokens POST: handler error:", error);
     return Response.json({ error: "Failed to upsert token" }, { status: 500 });
   }
 }

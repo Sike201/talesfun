@@ -98,7 +98,7 @@ export type BondingIndexedTrade = CanonicalTradeRow & {
 };
 
 /**
- * Parse a higher-launchpad buy/sell from a confirmed tx.
+ * Parse a talesfun buy/sell from a confirmed tx.
  * Account layout: [token_state, mint, sol_vault, token_vault, user_ata, user, ...]
  */
 export function parseBondingTradeFromTx(

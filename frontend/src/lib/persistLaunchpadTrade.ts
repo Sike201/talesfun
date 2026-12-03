@@ -37,11 +37,11 @@ export async function persistLaunchpadTrade(payload: LaunchpadTradePayload): Pro
       payload.signature.slice(0, 8) + "…"
     );
     if (payload.side === "sell") {
-      console.log("[higher.run] SELL ABOUT TO PERSIST TRADE");
-      console.log("[higher.run] SELL persist payload:", JSON.stringify(payload));
+      console.log("[tales.fun] SELL ABOUT TO PERSIST TRADE");
+      console.log("[tales.fun] SELL persist payload:", JSON.stringify(payload));
     }
-    console.log("[higher.run] FRONTEND persist trade payload:", JSON.stringify(payload));
-    console.log("[higher.run] FRONTEND ABOUT TO POST /api/trades");
+    console.log("[tales.fun] FRONTEND persist trade payload:", JSON.stringify(payload));
+    console.log("[tales.fun] FRONTEND ABOUT TO POST /api/trades");
     const res = await fetch("/api/trades", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -57,14 +57,14 @@ export async function persistLaunchpadTrade(payload: LaunchpadTradePayload): Pro
     } catch {
       /* non-JSON body */
     }
-    console.log("[higher.run] FRONTEND persist trade response:", res.status, responseBody);
+    console.log("[tales.fun] FRONTEND persist trade response:", res.status, responseBody);
     if (payload.side === "sell") {
-      console.log("[higher.run] SELL /api/trades response:", res.status, responseBody);
+      console.log("[tales.fun] SELL /api/trades response:", res.status, responseBody);
     }
     if (!res.ok) {
-      console.warn("[higher.run] FRONTEND trade persist failed:", res.status, responseBody);
+      console.warn("[tales.fun] FRONTEND trade persist failed:", res.status, responseBody);
     }
   } catch (e) {
-    console.warn("[higher.run] FRONTEND trade persist error:", e);
+    console.warn("[tales.fun] FRONTEND trade persist error:", e);
   }
 }

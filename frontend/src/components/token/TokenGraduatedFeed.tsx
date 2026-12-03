@@ -66,11 +66,11 @@ export default function TokenGraduatedFeed({
     };
     syncLocal();
     const onChange = () => syncLocal();
-    window.addEventListener("higher:positions-changed", onChange);
+    window.addEventListener("tales:positions-changed", onChange);
     window.addEventListener("tales:positions-updated", onChange);
     window.addEventListener("storage", onChange);
     return () => {
-      window.removeEventListener("higher:positions-changed", onChange);
+      window.removeEventListener("tales:positions-changed", onChange);
       window.removeEventListener("tales:positions-updated", onChange);
       window.removeEventListener("storage", onChange);
     };
@@ -79,7 +79,7 @@ export default function TokenGraduatedFeed({
   const requestClose = useMemo(
     () => (position: OpenLeveragePosition) => {
       window.dispatchEvent(
-        new CustomEvent("higher:request-close-position", {
+        new CustomEvent("tales:request-close-position", {
           detail: { mint: token.mint, positionId: position.id, position },
         })
       );

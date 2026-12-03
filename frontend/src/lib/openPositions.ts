@@ -30,7 +30,7 @@ export type OpenLeveragePosition = {
   protocol?: "dusk" | "v1";
 };
 
-const STORAGE_KEY = "higher:open-positions:v1";
+const STORAGE_KEY = "tales:open-positions:v1";
 
 function readAll(): OpenLeveragePosition[] {
   if (typeof window === "undefined") return [];
@@ -108,7 +108,7 @@ export function upsertOpenPosition(
   writeAll([row, ...rest]);
   if (typeof window !== "undefined") {
     window.dispatchEvent(
-      new CustomEvent("higher:positions-changed", { detail: { mint: row.mint } })
+      new CustomEvent("tales:positions-changed", { detail: { mint: row.mint } })
     );
   }
   return row;
@@ -117,7 +117,7 @@ export function upsertOpenPosition(
 export function dismissOpenPosition(id: string) {
   writeAll(readAll().filter(p => p.id !== id));
   if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("higher:positions-changed", { detail: {} }));
+    window.dispatchEvent(new CustomEvent("tales:positions-changed", { detail: {} }));
   }
 }
 

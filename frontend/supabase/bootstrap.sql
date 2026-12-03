@@ -1,4 +1,4 @@
--- Tales / higher.run — full schema for a fresh Supabase project.
+-- Tales / tales.fun — full schema for a fresh Supabase project.
 -- Run once in Supabase Dashboard → SQL Editor.
 
 create table if not exists public.tokens (

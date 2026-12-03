@@ -257,7 +257,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     feedSectionParam === "positions" ? "positions" : "trade"
   );
   const [openPositionsCount, setOpenPositionsCount] = useState(0);
-  /** Activity → Positions close handoff (position id from higher:request-close-position). */
+  /** Activity → Positions close handoff (position id from tales:request-close-position). */
   const [pendingClosePositionId, setPendingClosePositionId] = useState<
     string | null
   >(null);
@@ -286,10 +286,10 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
       setPendingClosePositionId(detail.positionId);
       setRailView("positions");
     };
-    window.addEventListener("higher:request-close-position", onRequestClose);
+    window.addEventListener("tales:request-close-position", onRequestClose);
     return () =>
       window.removeEventListener(
-        "higher:request-close-position",
+        "tales:request-close-position",
         onRequestClose
       );
   }, [token?.mint]);
@@ -946,10 +946,10 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
       const detail = (e as CustomEvent<{ mint?: string }>).detail;
       if (detail?.mint === mintAddress) void refreshAfterTradeComplete();
     };
-    window.addEventListener("higher:trade-complete", onTradeComplete);
+    window.addEventListener("tales:trade-complete", onTradeComplete);
     return () => {
       cancelled = true;
-      window.removeEventListener("higher:trade-complete", onTradeComplete);
+      window.removeEventListener("tales:trade-complete", onTradeComplete);
     };
     // Trade History + listener: mint + RPC only — not `solUsd` or wallet (see `solUsdRef` / `walletLogRef`).
   }, [token?.mint, connection]);

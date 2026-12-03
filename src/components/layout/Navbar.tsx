@@ -50,8 +50,8 @@ export default function Navbar() {
       <div className="max-w-5xl mx-auto flex items-center justify-between h-14 px-6">
         {/* Logo */}
         <Link href="/" className="flex items-center gap-2 flex-shrink-0">
-          <img src="/higherdotrunlogo.png" alt="higher.run" className="h-[18px] w-auto" />
-          <span className="text-[17px] font-extrabold tracking-tight text-gray-900 leading-none">HIGHER.RUN</span>
+          <img src="/talesfunlogo.png" alt="tales.fun" className="h-[18px] w-auto" />
+          <span className="text-[17px] font-extrabold tracking-tight text-gray-900 leading-none">tales.fun</span>
         </Link>
 
         {/* Nav links — centered */}

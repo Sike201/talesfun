@@ -447,13 +447,13 @@ export default function TokenPositionsList({
   useEffect(() => {
     void refresh();
     const onChange = () => void refresh();
-    window.addEventListener("higher:positions-changed", onChange);
+    window.addEventListener("tales:positions-changed", onChange);
     window.addEventListener("storage", onChange);
-    window.addEventListener("higher:trade-complete", onChange);
+    window.addEventListener("tales:trade-complete", onChange);
     return () => {
-      window.removeEventListener("higher:positions-changed", onChange);
+      window.removeEventListener("tales:positions-changed", onChange);
       window.removeEventListener("storage", onChange);
-      window.removeEventListener("higher:trade-complete", onChange);
+      window.removeEventListener("tales:trade-complete", onChange);
     };
   }, [refresh]);
 
@@ -1032,7 +1032,7 @@ export default function TokenPositionsList({
           : `Closed (${result.sigs.length} signatures)`
       );
       window.dispatchEvent(
-        new CustomEvent("higher:trade-complete", {
+        new CustomEvent("tales:trade-complete", {
           detail: {
             mint,
             source:

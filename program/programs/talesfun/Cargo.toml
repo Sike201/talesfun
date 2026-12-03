@@ -1,12 +1,12 @@
 [package]
-name = "higher-launchpad"
+name = "talesfun"
 version = "0.1.0"
-description = "Higher.run — Creator-first bonding curve launchpad with Omnipair GAMM graduation"
+description = "tales.fun — Creator-first bonding curve launchpad with Omnipair GAMM graduation"
 edition = "2021"
 
 [lib]
 crate-type = ["cdylib", "lib"]
-name = "higher_launchpad"
+name = "talesfun"
 
 [features]
 no-entrypoint = []

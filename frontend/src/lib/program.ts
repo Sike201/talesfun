@@ -1,7 +1,7 @@
 import { Program, AnchorProvider, BN } from "@coral-xyz/anchor";
 import { Connection, PublicKey } from "@solana/web3.js";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
-import idl from "./idl/higher_launchpad.json";
+import idl from "./idl/talesfun.json";
 import { type Token, GRADUATION_SOL } from "@/types";
 import { OMNIPAIR_PROGRAM_ID_STR } from "./omnipairProgram";
 import { launchpadMarketCapUsd } from "./marketStats";
@@ -29,12 +29,12 @@ const METADATA_PROGRAM_ID = new PublicKey(
 );
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type HigherProgram = Program<any>;
+export type TalesProgram = Program<any>;
 
 export function getProgram(
   wallet: AnchorWallet,
   connection: Connection
-): HigherProgram {
+): TalesProgram {
   const provider = new AnchorProvider(connection, wallet, {
     commitment: "confirmed",
   });
@@ -42,7 +42,7 @@ export function getProgram(
   return new Program(idl as any, provider);
 }
 
-export function getReadOnlyProgram(connection: Connection): HigherProgram {
+export function getReadOnlyProgram(connection: Connection): TalesProgram {
   const dummyWallet = {
     publicKey: PublicKey.default,
     signTransaction: async <T,>(tx: T) => tx,

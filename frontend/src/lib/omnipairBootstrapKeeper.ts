@@ -97,7 +97,7 @@ function defaultLpUriBase(): string {
   const u =
     process.env.NEXT_PUBLIC_BASE_URL?.replace(/\/$/, "") ||
     (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "") ||
-    "https://higher.run";
+    "https://tales.fun";
   return u;
 }
 

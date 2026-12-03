@@ -42,12 +42,12 @@ export default function HomePage() {
           <Link href="/writing">
             <div className="rounded-lg overflow-hidden bg-white hover:shadow-md transition-shadow cursor-pointer">
               <div className="bg-gray-950 h-44 flex items-center justify-center">
-                <span className="text-white text-4xl font-extrabold tracking-tight select-none">higher.run</span>
+                <span className="text-white text-4xl font-extrabold tracking-tight select-none">tales.fun</span>
               </div>
               <div className="px-6 py-5">
                 <div className="flex items-start justify-between gap-4 mb-2">
                   <h2 className="text-base font-bold text-gray-900 leading-snug">
-                    The Higher.run Protocol: On-Chain Capital Markets for Every Token
+                    The tales.fun Protocol: On-Chain Capital Markets for Every Token
                   </h2>
                   <ArrowUpRight size={16} className="text-gray-400 flex-shrink-0 mt-0.5" />
                 </div>
@@ -56,7 +56,7 @@ export default function HomePage() {
                   just a speculative asset — it's a financial instrument."
                 </p>
                 <p className="text-xs text-gray-400">
-                  higher.run Research&nbsp;/&nbsp;Protocol Overview&nbsp;/&nbsp;Apr 2026
+                  tales.fun Research&nbsp;/&nbsp;Protocol Overview&nbsp;/&nbsp;Apr 2026
                 </p>
               </div>
             </div>

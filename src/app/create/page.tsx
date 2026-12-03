@@ -36,7 +36,7 @@ interface FormData {
 
 export default function CreatePage() {
   useEffect(() => {
-    console.log("[higher.run] LIVE create page loaded (tree: repo-root src/app/create)");
+    console.log("[tales.fun] LIVE create page loaded (tree: repo-root src/app/create)");
   }, []);
 
   const { connected, publicKey } = useWallet();
@@ -63,9 +63,9 @@ export default function CreatePage() {
         const info = await connection.getAccountInfo(pda);
         setPlatformReady(info !== null);
         if (info) {
-          console.log("[higher.run] Platform PDA found:", pda.toBase58());
+          console.log("[tales.fun] Platform PDA found:", pda.toBase58());
         } else {
-          console.warn("[higher.run] Platform PDA not initialized yet:", pda.toBase58());
+          console.warn("[tales.fun] Platform PDA not initialized yet:", pda.toBase58());
         }
       } catch {
         setPlatformReady(false);
@@ -77,9 +77,9 @@ export default function CreatePage() {
   // Log wallet connection state
   useEffect(() => {
     if (connected && publicKey) {
-      console.log("[higher.run] Wallet connected:", publicKey.toBase58());
+      console.log("[tales.fun] Wallet connected:", publicKey.toBase58());
     } else {
-      console.log("[higher.run] Wallet not connected");
+      console.log("[tales.fun] Wallet not connected");
     }
   }, [connected, publicKey]);
 
@@ -87,17 +87,17 @@ export default function CreatePage() {
     if (!program || !publicKey) return;
     setInitializingPlatform(true);
     try {
-      console.log("[higher.run] Calling initializePlatform...");
-      console.log("[higher.run] Authority (your wallet):", publicKey.toBase58());
+      console.log("[tales.fun] Calling initializePlatform...");
+      console.log("[tales.fun] Authority (your wallet):", publicKey.toBase58());
       const tx = await program.methods
         .initializePlatform(publicKey) // fee recipient = your wallet for now
         .accountsPartial({})
         .rpc();
-      console.log("[higher.run] initializePlatform TX:", tx);
+      console.log("[tales.fun] initializePlatform TX:", tx);
       toast.success(`Platform initialized! TX: ${tx.slice(0, 8)}...`);
       setPlatformReady(true);
     } catch (error) {
-      console.error("[higher.run] initializePlatform failed:", error);
+      console.error("[tales.fun] initializePlatform failed:", error);
       toast.error(error instanceof Error ? error.message : "Platform initialization failed");
     } finally {
       setInitializingPlatform(false);
@@ -144,7 +144,7 @@ export default function CreatePage() {
       let metadataUri = "";
       let imageUrl = "";
       if (form.image) {
-        console.log("[higher.run] Uploading image to Pinata...");
+        console.log("[tales.fun] Uploading image to Pinata...");
         const uploadData = new FormData();
         uploadData.append("image", form.image);
         uploadData.append("name", form.name);
@@ -159,7 +159,7 @@ export default function CreatePage() {
         const uploadJson = (await uploadRes.json()) as { uri?: string; imageUri?: string };
         metadataUri = uploadJson.uri ?? "";
         imageUrl = uploadJson.imageUri ?? "";
-        console.log("[higher.run] Metadata URI:", metadataUri);
+        console.log("[tales.fun] Metadata URI:", metadataUri);
       }
 
       // 2. Generate mint keypair and derive all PDAs
@@ -174,15 +174,15 @@ export default function CreatePage() {
       // ATA owned by sol_vault PDA (allowOwnerOffCurve = true because sol_vault is a PDA)
       const tokenVaultATA = getAssociatedTokenAddressSync(mint, solVaultPDA, true);
 
-      console.log("[higher.run] === createToken accounts ===");
-      console.log("[higher.run]   creator        :", publicKey.toBase58());
-      console.log("[higher.run]   mint            :", mint.toBase58());
-      console.log("[higher.run]   token_state PDA :", tokenStatePDA.toBase58());
-      console.log("[higher.run]   mint_authority  :", mintAuthorityPDA.toBase58());
-      console.log("[higher.run]   sol_vault PDA   :", solVaultPDA.toBase58());
-      console.log("[higher.run]   token_vault ATA :", tokenVaultATA.toBase58());
-      console.log("[higher.run]   metadata PDA    :", metadataPDA.toBase58());
-      console.log("[higher.run]   platform PDA    :", platformPDA.toBase58());
+      console.log("[tales.fun] === createToken accounts ===");
+      console.log("[tales.fun]   creator        :", publicKey.toBase58());
+      console.log("[tales.fun]   mint            :", mint.toBase58());
+      console.log("[tales.fun]   token_state PDA :", tokenStatePDA.toBase58());
+      console.log("[tales.fun]   mint_authority  :", mintAuthorityPDA.toBase58());
+      console.log("[tales.fun]   sol_vault PDA   :", solVaultPDA.toBase58());
+      console.log("[tales.fun]   token_vault ATA :", tokenVaultATA.toBase58());
+      console.log("[tales.fun]   metadata PDA    :", metadataPDA.toBase58());
+      console.log("[tales.fun]   platform PDA    :", platformPDA.toBase58());
 
       // 3. Determine fee recipient
       let feeRecipient = publicKey;
@@ -192,7 +192,7 @@ export default function CreatePage() {
       }
 
       // 4. Call the on-chain createToken instruction
-      console.log("[higher.run] Sending createToken — Phantom should prompt to sign...");
+      console.log("[tales.fun] Sending createToken — Phantom should prompt to sign...");
       const tx = await program.methods
         .createToken({
           name: form.name,
@@ -213,7 +213,7 @@ export default function CreatePage() {
         .signers([mintKeypair])
         .rpc();
 
-      console.log("[higher.run] createToken TX confirmed:", tx);
+      console.log("[tales.fun] createToken TX confirmed:", tx);
 
       const totalSupplyRaw = FIXED_SUPPLY * 1_000_000;
       const persistPayload = {
@@ -232,8 +232,8 @@ export default function CreatePage() {
         phase: "bonding" as const,
         total_supply: totalSupplyRaw,
       };
-      console.log("[higher.run] token persist payload:", JSON.stringify(persistPayload));
-      console.log("[higher.run] ABOUT TO POST /api/tokens");
+      console.log("[tales.fun] token persist payload:", JSON.stringify(persistPayload));
+      console.log("[tales.fun] ABOUT TO POST /api/tokens");
       try {
         const persistRes = await fetch("/api/tokens", {
           method: "POST",
@@ -241,7 +241,7 @@ export default function CreatePage() {
           body: JSON.stringify(persistPayload),
         });
         const persistJson = await persistRes.json().catch(() => ({}));
-        console.log("[higher.run] token persist response:", persistRes.status, persistJson);
+        console.log("[tales.fun] token persist response:", persistRes.status, persistJson);
         if (!persistRes.ok) {
           toast.error(
             typeof persistJson?.error === "string"
@@ -250,7 +250,7 @@ export default function CreatePage() {
           );
         }
       } catch (e) {
-        console.error("[higher.run] token persist request failed:", e);
+        console.error("[tales.fun] token persist request failed:", e);
         toast.error("Could not reach server to save token metadata");
       }
 
@@ -258,7 +258,7 @@ export default function CreatePage() {
       setLaunchedMint(mintKeypair.publicKey.toBase58());
       setLaunched(true);
     } catch (error) {
-      console.error("[higher.run] Launch failed:", error);
+      console.error("[tales.fun] Launch failed:", error);
       if (
         error !== null &&
         typeof error === "object" &&
@@ -267,7 +267,7 @@ export default function CreatePage() {
       ) {
         try {
           const logs = await (error as { getLogs: () => Promise<string[] | null> }).getLogs();
-          console.error("[higher.run] Launch logs:", logs);
+          console.error("[tales.fun] Launch logs:", logs);
         } catch {
           // getLogs itself failed — ignore
         }
@@ -544,4 +544,4 @@ export default function CreatePage() {
   );
 }
 
-console.log("[higher.run] LIVE create page loaded");
+console.log("[tales.fun] LIVE create page loaded");

@@ -158,7 +158,7 @@ async function logSendTransactionErrorLogs(error: unknown): Promise<void> {
     try {
       const logs = await (error as { getLogs: () => Promise<string[] | null> }).getLogs();
       if (logs && logs.length > 0) {
-        console.error("[higher.run] trade simulation logs:\n" + logs.join("\n"));
+        console.error("[tales.fun] trade simulation logs:\n" + logs.join("\n"));
         printedLogs = true;
       }
     } catch {
@@ -166,7 +166,7 @@ async function logSendTransactionErrorLogs(error: unknown): Promise<void> {
     }
   }
   if (!printedLogs) {
-    console.error("[higher.run] trade error (no simulation logs):", msg);
+    console.error("[tales.fun] trade error (no simulation logs):", msg);
   }
 }
 
@@ -176,7 +176,7 @@ interface Props {
 
 export default function TradePanel({ token }: Props) {
   useEffect(() => {
-    console.log("[higher.run] LIVE TradePanel loaded (tree: repo-root src/components/ui/TradePanel)");
+    console.log("[tales.fun] LIVE TradePanel loaded (tree: repo-root src/components/ui/TradePanel)");
   }, []);
 
   const { connected, publicKey } = useWallet();
@@ -194,7 +194,7 @@ export default function TradePanel({ token }: Props) {
 
   const handleTrade = async () => {
     if (tradePendingRef.current || isTrading) {
-      console.log("[higher.run] trade blocked (already pending)", { mode });
+      console.log("[tales.fun] trade blocked (already pending)", { mode });
       return;
     }
     if (!connected || !program || !publicKey) {
@@ -211,7 +211,7 @@ export default function TradePanel({ token }: Props) {
     }
 
     tradePendingRef.current = true;
-    console.log("[higher.run] trade start", { action: mode });
+    console.log("[tales.fun] trade start", { action: mode });
     setIsTrading(true);
     try {
       const mint = new PublicKey(token.mint);
@@ -228,13 +228,13 @@ export default function TradePanel({ token }: Props) {
         try {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const ts = await (program.account as any).tokenState.fetch(tokenState);
-          console.log("[higher.run] refreshed tokenState solRaised (raw):", ts.solRaised?.toString?.());
+          console.log("[tales.fun] refreshed tokenState solRaised (raw):", ts.solRaised?.toString?.());
         } catch (e) {
-          console.warn("[higher.run] tokenState refresh failed:", e);
+          console.warn("[tales.fun] tokenState refresh failed:", e);
         }
         if (typeof window !== "undefined") {
           window.dispatchEvent(
-            new CustomEvent("higher:trade-complete", { detail: { mint: mint.toBase58() } })
+            new CustomEvent("tales:trade-complete", { detail: { mint: mint.toBase58() } })
           );
         }
       };
@@ -258,16 +258,16 @@ export default function TradePanel({ token }: Props) {
           signature = await rpcCall();
         } catch (e) {
           if (isAlreadyProcessedError(e)) {
-            console.log("[higher.run] duplicate / already-processed error treated as success", {
+            console.log("[tales.fun] duplicate / already-processed error treated as success", {
               action: kind,
               snippet: collectErrorText(e).slice(0, 200),
             });
             const maybeSig = extractSignatureFromError(e);
             if (maybeSig) {
-              console.log("[higher.run] tx signature (from error text):", maybeSig);
+              console.log("[tales.fun] tx signature (from error text):", maybeSig);
               try {
                 const conf = await confirmTradeSignature(connection, maybeSig);
-                console.log("[higher.run] confirmation result (duplicate path):", conf);
+                console.log("[tales.fun] confirmation result (duplicate path):", conf);
                 await refreshAfterTrade();
                 recordTrade(maybeSig);
                 const verb = kind === "buy" ? "Bought" : "Sold";
@@ -275,7 +275,7 @@ export default function TradePanel({ token }: Props) {
                 setAmount("");
                 return;
               } catch (dupErr) {
-                console.warn("[higher.run] duplicate path confirm failed, refreshing anyway:", dupErr);
+                console.warn("[tales.fun] duplicate path confirm failed, refreshing anyway:", dupErr);
               }
             }
             await refreshAfterTrade();
@@ -290,9 +290,9 @@ export default function TradePanel({ token }: Props) {
           throw e;
         }
 
-        console.log("[higher.run] tx signature:", signature);
+        console.log("[tales.fun] tx signature:", signature);
         const confResult = await confirmTradeSignature(connection, signature);
-        console.log("[higher.run] confirmation result:", confResult);
+        console.log("[tales.fun] confirmation result:", confResult);
         await refreshAfterTrade();
         recordTrade(signature);
         const verb = kind === "buy" ? "Bought" : "Sold";
@@ -300,7 +300,7 @@ export default function TradePanel({ token }: Props) {
         setAmount("");
       };
 
-      console.log("[higher.run] trade accounts derived:", {
+      console.log("[tales.fun] trade accounts derived:", {
         mint: mint.toBase58(),
         tokenState: tokenState.toBase58(),
         solVault: solVault.toBase58(),
@@ -350,7 +350,7 @@ export default function TradePanel({ token }: Props) {
         );
         const minTokensOut = expectedTokensOut.mul(new BN(99)).div(new BN(100));
 
-        console.log("[higher.run] buy quote:", {
+        console.log("[tales.fun] buy quote:", {
           solLamports: solLamports.toString(),
           creatorFee: creatorFee.toString(),
           netSol: netSol.toString(),
@@ -402,7 +402,7 @@ export default function TradePanel({ token }: Props) {
           return;
         }
 
-        console.log("[higher.run] sell amount parse:", {
+        console.log("[tales.fun] sell amount parse:", {
           inputUi: amount,
           parsedTokenRaw: parsedRawBn.toString(),
           walletTokenRaw: walletRawBn.toString(),
@@ -416,7 +416,7 @@ export default function TradePanel({ token }: Props) {
         );
         const minSolOut = expectedSolOut.mul(new BN(99)).div(new BN(100));
 
-        console.log("[higher.run] sell quote:", {
+        console.log("[tales.fun] sell quote:", {
           tokenRaw: tokenRaw.toString(),
           expectedSolOut: expectedSolOut.toString(),
           minSolOut: minSolOut.toString(),
@@ -445,7 +445,7 @@ export default function TradePanel({ token }: Props) {
       }
     } catch (error) {
       if (isAlreadyProcessedError(error)) {
-        console.log("[higher.run] duplicate / already-processed (outer) treated as success", {
+        console.log("[tales.fun] duplicate / already-processed (outer) treated as success", {
           action: mode,
         });
         try {
@@ -455,17 +455,17 @@ export default function TradePanel({ token }: Props) {
           try {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const ts = await (program!.account as any).tokenState.fetch(tokenState);
-            console.log("[higher.run] refreshed tokenState solRaised (raw):", ts.solRaised?.toString?.());
+            console.log("[tales.fun] refreshed tokenState solRaised (raw):", ts.solRaised?.toString?.());
           } catch (e) {
-            console.warn("[higher.run] tokenState refresh failed:", e);
+            console.warn("[tales.fun] tokenState refresh failed:", e);
           }
           if (typeof window !== "undefined") {
             window.dispatchEvent(
-              new CustomEvent("higher:trade-complete", { detail: { mint: mint.toBase58() } })
+              new CustomEvent("tales:trade-complete", { detail: { mint: mint.toBase58() } })
             );
           }
         } catch (refreshErr) {
-          console.warn("[higher.run] refresh after duplicate (outer) failed:", refreshErr);
+          console.warn("[tales.fun] refresh after duplicate (outer) failed:", refreshErr);
         }
         toast.success(
           `${mode === "buy" ? "Buy" : "Sell"} completed on-chain. Balances refreshed.`
@@ -473,7 +473,7 @@ export default function TradePanel({ token }: Props) {
         setAmount("");
         return;
       }
-      console.error("[higher.run] Trade failed:", error);
+      console.error("[tales.fun] Trade failed:", error);
       if (mode === "sell" && isInsufficientLiquidityError(error)) {
         toast.error(
           "This sell can't complete: the bonding vault doesn't have enough SOL for this payout " +
@@ -634,4 +634,4 @@ export default function TradePanel({ token }: Props) {
   );
 }
 
-console.log("[higher.run] LIVE TradePanel loaded");
+console.log("[tales.fun] LIVE TradePanel loaded");

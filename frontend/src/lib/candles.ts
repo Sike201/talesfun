@@ -143,7 +143,7 @@ export function aggregateTradesToCandles(
   });
 }
 
-/** `window` event `higher:trade-complete` — include tick fields when available for live candles. */
+/** `window` event `tales:trade-complete` — include tick fields when available for live candles. */
 export type TradeCompleteEventDetail = {
   mint: string;
   timestamp?: string;

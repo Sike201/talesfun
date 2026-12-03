@@ -101,7 +101,7 @@ fn sol_vault_rent_exempt_min() -> Result<u64> {
 // ─── Program ──────────────────────────────────────────────────────────────────
 
 #[program]
-pub mod higher_launchpad {
+pub mod talesfun {
     use super::*;
 
     /// Initialize the global platform state (called once by admin).

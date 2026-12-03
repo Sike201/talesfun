@@ -2,7 +2,7 @@ import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
 
 export const metadata = {
-  title: "Solana's Memecoin Economy Isn't Broken — higher.run",
+  title: "Solana's Memecoin Economy Isn't Broken — tales.fun",
   description: "Spend enough time trading tokens on Solana and eventually something clicks. The system is working exactly as designed. Just not for you.",
 };
 
@@ -65,16 +65,16 @@ const sections = [
     ],
   },
   {
-    heading: "Higher.run Changes the Market Structure",
+    heading: "tales.fun Changes the Market Structure",
     paragraphs: [
-      "Higher.run starts from a different premise.",
+      "tales.fun starts from a different premise.",
       "Launching tokens is not a hard problem anymore. Solana solved that already.",
       "The real problem is what happens after.",
-      "Higher.run changes that moment.",
+      "tales.fun changes that moment.",
       "Instead of migrating into a traditional AMM pool like PumpSwap, Raydium CPMM, or Meteora liquidity pool, tokens graduate directly into an Omnipair Generalized AMM (GAMM).",
       "And suddenly the token isn't just something you can trade. It becomes a financial instrument.",
       "Omnipair pools combine multiple financial primitives inside the same liquidity system. Spot trading. Lending. Borrowing. Leverage. All inside the same pool.",
-      "That means the moment a token graduates on Higher.run, the market around it becomes something completely different.",
+      "That means the moment a token graduates on tales.fun, the market around it becomes something completely different.",
     ],
   },
   {
@@ -84,7 +84,7 @@ const sections = [
       "Even if they believe in their own project, they often have no way to unlock liquidity without selling tokens.",
       "Which means the moment they need funding for development, marketing, or simply time — they become another seller on the chart.",
       "That sale turns into a red candle. Which scares traders. Which causes more selling. Which accelerates the slow bleed every launch eventually faces.",
-      "Higher.run removes that pressure.",
+      "tales.fun removes that pressure.",
       "Creators can simply borrow against their tokens. Instead of dumping their bags onto holders, they can deposit their tokens as collateral and borrow SOL or USDC to fund whatever comes next.",
       "Their upside stays intact. Their incentives stay aligned with the market.",
       "And on top of that, creators earn 0.5% of every trade in their token's pool forever.",
@@ -98,7 +98,7 @@ const sections = [
     paragraphs: [
       "The shift for traders is just as important.",
       "Right now, launchpad trading is essentially a single directional bet. Buy early. Hope it runs. Exit before it rugs.",
-      "Higher.run changes that completely.",
+      "tales.fun changes that completely.",
       "Because Omnipair pools support collateralized borrowing and margin trading, traders can approach the token from multiple directions.",
       "Bullish? Open a leveraged long. Think that the token is part of the 99.9% that will rug? Short the token directly. Neutral? Provide liquidity and earn yield.",
       "For the first time in a launchpad environment, traders aren't forced into a purely bullish casino.",
@@ -110,11 +110,11 @@ const sections = [
     heading: "The Meta Changes When the Infrastructure Changes",
     paragraphs: [
       "The current launchpad ecosystem isn't failing. It's simply incomplete.",
-      "Launchpads solved the problem of creating tokens. Higher.run solves the problem of giving them something to become.",
-      "Instead of feeding tokens into shallow swap pools where the only strategy is flipping charts, Higher.run launches them into markets where borrowing, leverage and yield exist from day one.",
+      "Launchpads solved the problem of creating tokens. tales.fun solves the problem of giving them something to become.",
+      "Instead of feeding tokens into shallow swap pools where the only strategy is flipping charts, tales.fun launches them into markets where borrowing, leverage and yield exist from day one.",
       "For creators, that means tokens capable of funding real ideas. For traders, that means markets where strategy matters as much as timing. For Solana, it means an ecosystem where tokens can evolve into real financial assets instead of disposable speculation.",
       "The trenches don't need more launches. They need better markets.",
-      "Higher.run is where those markets start.",
+      "tales.fun is where those markets start.",
       "And once the infrastructure changes, the meta changes with it.",
     ],
   },
@@ -124,13 +124,13 @@ export default function WritingPage() {
   return (
     <div className="max-w-2xl mx-auto px-8 py-16">
       <Link href="/" className="inline-flex items-center gap-2 text-sm text-gray-400 hover:text-gray-700 transition-colors mb-12">
-        <ArrowLeft size={14} /> Back to higher.run
+        <ArrowLeft size={14} /> Back to tales.fun
       </Link>
 
       {/* Article header */}
       <div className="mb-12">
         <p className="text-xs font-semibold uppercase tracking-wider mb-4" style={{ color: "#8a7050" }}>
-          higher.run Research&nbsp;·&nbsp;April 2026
+          tales.fun Research&nbsp;·&nbsp;April 2026
         </p>
         <h1 className="text-3xl sm:text-4xl font-extrabold text-gray-900 leading-tight mb-6">
           Solana's Memecoin Economy Isn't Broken. It's Working Exactly As Designed.
@@ -158,7 +158,7 @@ export default function WritingPage() {
 
       {/* Footer */}
       <div className="mt-16 pt-8 border-t border-gray-100 flex items-center justify-between">
-        <p className="text-xs text-gray-400">higher.run Research&nbsp;·&nbsp;April 2026</p>
+        <p className="text-xs text-gray-400">tales.fun Research&nbsp;·&nbsp;April 2026</p>
         <Link href="/" className="inline-flex items-center gap-2 text-sm text-gray-400 hover:text-gray-700 transition-colors">
           <ArrowLeft size={14} /> Back
         </Link>

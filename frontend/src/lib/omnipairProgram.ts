@@ -5,7 +5,7 @@ import {
 } from "@omnipair/program-interface";
 
 /**
- * Omnipair program used for PDA derivation, IDL `address`, and CPI alignment with * `higher_launchpad::OMNIPAIR_PROGRAM_ID`.
+ * Omnipair program used for PDA derivation, IDL `address`, and CPI alignment with * `talesfun::OMNIPAIR_PROGRAM_ID`.
  *
  * Set `NEXT_PUBLIC_OMNIPAIR_PROGRAM_ID` for browser bundles; `OMNIPAIR_PROGRAM_ID` also works in Node.
  * Falls back to the official id from `@omnipair/program-interface` when unset.

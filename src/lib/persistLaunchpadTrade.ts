@@ -12,8 +12,8 @@ export type LaunchpadTradePayload = {
 /** Record a confirmed bonding-curve trade in Supabase via API. */
 export async function persistLaunchpadTrade(payload: LaunchpadTradePayload): Promise<void> {
   try {
-    console.log("[higher.run] persist trade payload:", JSON.stringify(payload));
-    console.log("[higher.run] ABOUT TO POST /api/trades");
+    console.log("[tales.fun] persist trade payload:", JSON.stringify(payload));
+    console.log("[tales.fun] ABOUT TO POST /api/trades");
     const res = await fetch("/api/trades", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -26,11 +26,11 @@ export async function persistLaunchpadTrade(payload: LaunchpadTradePayload): Pro
     } catch {
       /* non-JSON body */
     }
-    console.log("[higher.run] persist trade response:", res.status, responseBody);
+    console.log("[tales.fun] persist trade response:", res.status, responseBody);
     if (!res.ok) {
-      console.warn("[higher.run] trade persist failed:", res.status, responseBody);
+      console.warn("[tales.fun] trade persist failed:", res.status, responseBody);
     }
   } catch (e) {
-    console.warn("[higher.run] trade persist error:", e);
+    console.warn("[tales.fun] trade persist error:", e);
   }
 }

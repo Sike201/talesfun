@@ -80,8 +80,8 @@ export function useWalletBalances(mintAddress: string | undefined): WalletBalanc
       }
     };
     if (typeof window === "undefined") return;
-    window.addEventListener("higher:trade-complete", handler);
-    return () => window.removeEventListener("higher:trade-complete", handler);
+    window.addEventListener("tales:trade-complete", handler);
+    return () => window.removeEventListener("tales:trade-complete", handler);
   }, [mintAddress, refreshBalances]);
 
   const solBalanceDisplay = (solBalanceLamports / 1e9).toLocaleString(undefined, {

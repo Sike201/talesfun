@@ -192,7 +192,7 @@ async function main() {
     log("1. Pinned $TALES logo:", imageUrl);
 
     const idl = JSON.parse(
-      fs.readFileSync(path.join(ROOT, "src/lib/idl/higher_launchpad.json"), "utf8")
+      fs.readFileSync(path.join(ROOT, "src/lib/idl/talesfun.json"), "utf8")
     );
     idl.address = PROGRAM_ID.toBase58();
     const launchProg = new Program(

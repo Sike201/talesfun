@@ -1,6 +1,6 @@
 # Omnipair GAMM integration (launchpad graduation)
 
-This document describes Omnipair integration for Higher: a **post-graduation** `bootstrap_omnipair_pool` instruction now CPIs Omnipair `initialize`, then sets `token_state.gamm_pool` to the new pair PDA. Graduation itself still does not create the pool; bootstrap is a separate transaction.
+This document describes Omnipair integration for Tales: a **post-graduation** `bootstrap_omnipair_pool` instruction now CPIs Omnipair `initialize`, then sets `token_state.gamm_pool` to the new pair PDA. Graduation itself still does not create the pool; bootstrap is a separate transaction.
 
 ## 1. Omnipair program id
 
@@ -9,7 +9,7 @@ This document describes Omnipair integration for Higher: a **post-graduation** `
 | Mainnet  | `omnixgS8fnqHfCcTGKWj6JtKjzpJZ1Y5y9pyFkQDkYE` |
 | Devnet   | Same (per [Omnipair docs](https://docs.omnipair.fi/developers/overview)) |
 
-Rust constant: `OMNIPAIR_PROGRAM_ID` in `programs/higher-launchpad/src/lib.rs`.
+Rust constant: `OMNIPAIR_PROGRAM_ID` in `programs/talesfun/src/lib.rs`.
 
 ## 2. What Omnipair expects for a **new** pool
 

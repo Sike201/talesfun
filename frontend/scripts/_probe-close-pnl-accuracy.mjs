@@ -180,9 +180,9 @@ try {
 }
 
 const out =
-  "/Users/Bubble/Desktop/higherdotrun/frontend/.e2e-tmp/close-pnl-accuracy.json";
+  "/Users/Bubble/Desktop/talesfun/frontend/.e2e-tmp/close-pnl-accuracy.json";
 fs.mkdirSync(
-  "/Users/Bubble/Desktop/higherdotrun/frontend/.e2e-tmp",
+  "/Users/Bubble/Desktop/talesfun/frontend/.e2e-tmp",
   { recursive: true }
 );
 fs.writeFileSync(out, JSON.stringify(report, null, 2));

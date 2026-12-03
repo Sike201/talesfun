@@ -62,15 +62,15 @@ export default function DashboardPage() {
     setClaiming(mintAddress);
     try {
       const mint = new PublicKey(mintAddress);
-      console.log("[higher.run] claimCreatorFees for mint:", mintAddress);
+      console.log("[tales.fun] claimCreatorFees for mint:", mintAddress);
       const tx = await program.methods
         .claimCreatorFees()
         .accountsPartial({ mint })
         .rpc();
-      console.log("[higher.run] claimCreatorFees TX confirmed:", tx);
+      console.log("[tales.fun] claimCreatorFees TX confirmed:", tx);
       toast.success(`Claimed royalties from ${tokenName}! TX: ${tx.slice(0, 8)}...`);
     } catch (error) {
-      console.error("[higher.run] Claim failed:", error);
+      console.error("[tales.fun] Claim failed:", error);
       const msg = error instanceof Error ? error.message : "Claim failed";
       toast.error(msg.length > 120 ? msg.slice(0, 120) + "..." : msg);
     } finally {
@@ -79,7 +79,7 @@ export default function DashboardPage() {
   };
 
   const copyLink = () => {
-    navigator.clipboard.writeText(`https://higher.run/${publicKey?.toBase58().slice(0, 8)}`);
+    navigator.clipboard.writeText(`https://tales.fun/${publicKey?.toBase58().slice(0, 8)}`);
     toast.success("Profile link copied");
   };
 
@@ -141,7 +141,7 @@ export default function DashboardPage() {
       <div className="flex items-center gap-3 bg-white rounded-xl px-4 py-3 mb-6">
         <span className="text-xs text-gray-400">🔗</span>
         <span className="text-sm text-gray-600 flex-1 truncate font-mono">
-          higher.run/{publicKey?.toBase58().slice(0, 8)}
+          tales.fun/{publicKey?.toBase58().slice(0, 8)}
         </span>
         <button onClick={copyLink} className="text-gray-400 hover:text-gray-600 transition-colors">
           <Copy size={14} />

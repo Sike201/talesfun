@@ -2,7 +2,7 @@
 
 Bonding-curve launches that graduate into [Omnipair](https://docs.omnipair.fi) Dusk markets. After graduation a token can be traded spot, longed, shorted, or borrowed against from the same page.
 
-The site is [tales.fun](https://www.tales.fun). The Anchor program is still `higher-launchpad` (program id `72bwK5ffBy2vRTu694L8WtQ6xaXYA8ePJtxB34fnV2wv` on devnet).
+The site is [tales.fun](https://www.tales.fun). The Anchor program is `talesfun` (program id `72bwK5ffBy2vRTu694L8WtQ6xaXYA8ePJtxB34fnV2wv` on mainnet and devnet).
 
 ---
 
@@ -42,15 +42,15 @@ Mint authority is revoked at graduation. Supply does not increase after that.
 ## Repo
 
 ```
-higherdotrun/
+talesfun/
 ├── frontend/          Next.js app (App Router)
 │   └── src/
 │       ├── app/       /, /launches, /create, /token/[id], /dashboard, /docs, /writing
 │       │   └── api/   tokens, trades, Pinata upload, candles, keepers
 │       ├── components/
 │       └── lib/       program client, Dusk graduation, Omnipair trading
-├── program/           Anchor program `higher-launchpad`
-│   └── programs/higher-launchpad/src/lib.rs
+├── program/           Anchor program `talesfun`
+│   └── programs/talesfun/src/lib.rs
 └── supabase-schema.sql
 ```
 
@@ -81,7 +81,7 @@ anchor build
 anchor deploy --provider.cluster devnet
 ```
 
-Build flags in `program/programs/higher-launchpad/Cargo.toml`:
+Build flags in `program/programs/talesfun/Cargo.toml`:
 
 | Feature | Effect |
 |---|---|

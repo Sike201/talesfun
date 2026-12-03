@@ -86,7 +86,7 @@ export default function Navbar() {
       <header className="sticky top-0 z-50 bg-[#0a0a0a]/90 backdrop-blur-xl">
         <div className="flex h-14 w-full items-center justify-between px-4 sm:px-6 lg:px-8">
           <Link href="/" className="text-sm font-semibold text-white">
-            HIGHER.RUN
+            tales.fun
           </Link>
           <button
             type="button"

@@ -1,5 +1,5 @@
 /**
- * Omnipair: `create_rate_model` (optional for Higher bootstrap)
+ * Omnipair: `create_rate_model` (optional for Tales bootstrap)
  *
  * The launchpad bootstrap flow passes a **fresh** `rate_model` signer into Omnipair `initialize`,
  * which typically **initializes that account inside the same instruction**. Use this script only if

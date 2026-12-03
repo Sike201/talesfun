@@ -2,8 +2,8 @@ import Link from "next/link";
 import { ArrowLeft, ArrowUpRight } from "lucide-react";
 
 export const metadata = {
-  title: "Writing — higher.run",
-  description: "Articles and research on the Higher.run protocol, on-chain capital markets, and the future of token launches.",
+  title: "Writing — tales.fun",
+  description: "Articles and research on the tales.fun protocol, on-chain capital markets, and the future of token launches.",
 };
 
 export default function WritingPage() {
@@ -16,13 +16,13 @@ export default function WritingPage() {
         <article className="rounded-lg overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.04)] bg-white">
           {/* Dark header image area */}
           <div className="bg-gray-950 flex items-center justify-center h-44">
-            <span className="text-white text-4xl font-extrabold tracking-tight select-none">higher.run</span>
+            <span className="text-white text-4xl font-extrabold tracking-tight select-none">tales.fun</span>
           </div>
           {/* Article body */}
           <div className="px-6 py-5">
             <div className="flex items-start justify-between gap-4 mb-3">
               <h2 className="text-base font-bold text-gray-900 leading-snug">
-                The Higher.run Protocol: On-Chain Capital Markets for Every Token
+                The tales.fun Protocol: On-Chain Capital Markets for Every Token
               </h2>
               <ArrowUpRight size={16} className="text-gray-400 flex-shrink-0 mt-0.5" />
             </div>
@@ -31,7 +31,7 @@ export default function WritingPage() {
               a speculative asset — it's a financial instrument."
             </p>
             <p className="text-xs text-gray-400">
-              higher.run Research&nbsp;/&nbsp;Protocol Overview&nbsp;/&nbsp;Apr 2026
+              tales.fun Research&nbsp;/&nbsp;Protocol Overview&nbsp;/&nbsp;Apr 2026
             </p>
           </div>
         </article>
@@ -42,22 +42,22 @@ export default function WritingPage() {
         <div>
           <p className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">Introduction</p>
           <h1 className="text-3xl font-extrabold text-gray-900 leading-tight mb-4">
-            The Higher.run Protocol: On-Chain Capital Markets for Every Token
+            The tales.fun Protocol: On-Chain Capital Markets for Every Token
           </h1>
           <p className="text-sm text-gray-500 mb-6">
-            higher.run Research&nbsp;·&nbsp;Protocol Overview&nbsp;·&nbsp;April 2026
+            tales.fun Research&nbsp;·&nbsp;Protocol Overview&nbsp;·&nbsp;April 2026
           </p>
           <p className="text-base text-gray-700 leading-relaxed">
             Most token launches end at the launch. A bonding curve fills, the token migrates to a DEX,
             and liquidity fragments across a dozen protocols. Holders are left with a speculative asset
-            and no productive use for their capital. Higher.run was built to change that.
+            and no productive use for their capital. tales.fun was built to change that.
           </p>
         </div>
 
         <div>
-          <h2 className="text-xl font-bold text-gray-900 mb-3">What is Higher.run?</h2>
+          <h2 className="text-xl font-bold text-gray-900 mb-3">What is tales.fun?</h2>
           <p className="text-base text-gray-700 leading-relaxed mb-4">
-            Higher.run is a DeFi-native incubation launchpad on Solana. It lets anyone deploy a token
+            tales.fun is a DeFi-native incubation launchpad on Solana. It lets anyone deploy a token
             with a fixed 10 million supply, raise community capital through a transparent bonding curve,
             and automatically graduate into a full Omnipair GAMM pool — all without writing a single
             line of code.
@@ -72,7 +72,7 @@ export default function WritingPage() {
         <div>
           <h2 className="text-xl font-bold text-gray-900 mb-3">The Bonding Curve Phase</h2>
           <p className="text-base text-gray-700 leading-relaxed mb-4">
-            Every token on Higher.run starts on an automated bonding curve. There are no presales,
+            Every token on tales.fun starts on an automated bonding curve. There are no presales,
             no private allocations, and no insider advantage. The curve prices tokens algorithmically:
             as more SOL flows in, the price rises. When the target is reached, the raise closes
             automatically.
@@ -100,7 +100,7 @@ export default function WritingPage() {
         <div>
           <h2 className="text-xl font-bold text-gray-900 mb-3">Borrow Against Your Tokens</h2>
           <p className="text-base text-gray-700 leading-relaxed mb-4">
-            One of the most important primitives Higher.run unlocks is non-liquidating capital access.
+            One of the most important primitives tales.fun unlocks is non-liquidating capital access.
             Holders can deposit their tokens as collateral and borrow SOL or USDC directly from the
             GAMM pool — without selling a single token.
           </p>
@@ -147,7 +147,7 @@ export default function WritingPage() {
             risk parameters, and UX barriers.
           </p>
           <p className="text-base text-gray-700 leading-relaxed">
-            Higher.run compresses the entire stack into a single, opinionated launchpad. Launch an
+            tales.fun compresses the entire stack into a single, opinionated launchpad. Launch an
             idea. Make it liquid. Let the market decide its value — and give every participant the
             full suite of financial tools to express their conviction.
           </p>
@@ -162,7 +162,7 @@ export default function WritingPage() {
 
       <div className="mt-16">
         <Link href="/" className="inline-flex items-center gap-2 text-sm text-gray-400 hover:text-gray-700 transition-colors">
-          <ArrowLeft size={14} /> Back to higher.run
+          <ArrowLeft size={14} /> Back to tales.fun
         </Link>
       </div>
     </div>

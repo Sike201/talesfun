@@ -1,13 +1,13 @@
 /**
- * Placeholder IDL type for the higher_launchpad program.
+ * Placeholder IDL type for the talesfun program.
  * Replace this file with the real generated IDL after running `anchor build`.
- * The real IDL will be at: program/target/idl/higher_launchpad.json
+ * The real IDL will be at: program/target/idl/talesfun.json
  */
 
-export type HigherLaunchpad = {
+export type Talesfun = {
   address: string;
   metadata: {
-    name: "higher_launchpad";
+    name: "talesfun";
     version: "0.1.0";
     spec: "0.1.0";
   };

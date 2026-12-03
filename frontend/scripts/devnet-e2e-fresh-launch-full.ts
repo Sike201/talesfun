@@ -116,7 +116,7 @@ function loadPayer() {
 }
 
 function loadIdl() {
-  const p = path.join(ROOT, "src/lib/idl/higher_launchpad.json");
+  const p = path.join(ROOT, "src/lib/idl/talesfun.json");
   return JSON.parse(fs.readFileSync(p, "utf8"));
 }
 

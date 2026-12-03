@@ -93,12 +93,12 @@ export async function POST(request: NextRequest) {
     const body = (await request.json()) as Record<string, unknown>;
     const normalized = normalizeTokenUpsert(body);
     if ("error" in normalized) {
-      console.warn("[higher.run] /api/tokens POST: validation failed:", normalized.error);
+      console.warn("[tales.fun] /api/tokens POST: validation failed:", normalized.error);
       return Response.json({ error: normalized.error }, { status: 400 });
     }
 
     const { row } = normalized;
-    console.log("[higher.run] /api/tokens POST: persist payload:", JSON.stringify(row));
+    console.log("[tales.fun] /api/tokens POST: persist payload:", JSON.stringify(row));
 
     const { data, error } = await supabaseAdmin
       .from("tokens")
@@ -108,7 +108,7 @@ export async function POST(request: NextRequest) {
 
     if (error) {
       console.error(
-        "[higher.run] /api/tokens POST: Supabase error:",
+        "[tales.fun] /api/tokens POST: Supabase error:",
         error.message,
         "code:",
         error.code,
@@ -121,10 +121,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    console.log("[higher.run] /api/tokens POST: Supabase upsert ok, mint:", data?.mint);
+    console.log("[tales.fun] /api/tokens POST: Supabase upsert ok, mint:", data?.mint);
     return Response.json(data, { status: 201 });
   } catch (error) {
-    console.error("[higher.run] /api/tokens POST: handler error:", error);
+    console.error("[tales.fun] /api/tokens POST: handler error:", error);
     return Response.json(
       { error: "Failed to upsert token", details: String(error) },
       { status: 500 }

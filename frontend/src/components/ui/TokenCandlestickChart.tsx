@@ -450,8 +450,8 @@ export default function TokenCandlestickChart({
 
       void loadRef.current(autoActiveRef.current ? "auto" : "manual");
     };
-    window.addEventListener("higher:trade-complete", onTradeComplete);
-    return () => window.removeEventListener("higher:trade-complete", onTradeComplete);
+    window.addEventListener("tales:trade-complete", onTradeComplete);
+    return () => window.removeEventListener("tales:trade-complete", onTradeComplete);
   }, [mint, scalePoint]);
 
   // Prefer live figures for the headline so they match the token stat strip.

@@ -6,7 +6,7 @@ import Navbar from "@/components/layout/Navbar";
 import { Toaster } from "react-hot-toast";
 
 export const metadata: Metadata = {
-  title: "higher.run — Launch an idea and make it liquid capital",
+  title: "tales.fun — Launch an idea and make it liquid capital",
   description:
     "The DeFi-native token launchpad on Solana. Launch on a bonding curve, graduate to Omnipair GAMM, borrow, leverage, and earn perpetual royalties.",
 };

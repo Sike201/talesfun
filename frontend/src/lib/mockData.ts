@@ -27,15 +27,15 @@ export const MOCK_TOKENS: Token[] = [
   {
     id: "2",
     mint: "3nXaFV8AtrCFRfxLHqhPoV9R3o1pHJEGTQ7sE5gN2mKp",
-    name: "Higher DAO",
-    ticker: "HIGHER",
-    description: "Governance token for the Higher.run ecosystem.",
-    about: `Higher DAO is the governance and utility token for the higher.run launchpad protocol.\n\nToken holders participate in protocol decisions including fee structure changes, featured project curation, and treasury allocation. The token also unlocks premium analytics, early access to launches, and reduced platform fees.\n\n**Key Metrics**\n- Protocol TVL: $2.1M\n- Monthly active launchers: 340+\n- Avg. time to graduation: 4.2 hours\n\nThe long-term vision is a fully decentralized, community-owned launchpad where HIGHER token holders control every parameter of the protocol. We are building toward on-chain governance with Realms integration.`,
-    imageUrl: "https://picsum.photos/seed/higher/200/200",
+    name: "Tales",
+    ticker: "TALES",
+    description: "Governance token for the tales.fun ecosystem.",
+    about: `Tales is the governance and utility token for the tales.fun launchpad protocol.\n\nToken holders participate in protocol decisions including fee structure changes, featured project curation, and treasury allocation. The token also unlocks premium analytics, early access to launches, and reduced platform fees.\n\n**Key Metrics**\n- Protocol TVL: $2.1M\n- Monthly active launchers: 340+\n- Avg. time to graduation: 4.2 hours\n\nThe long-term vision is a fully decentralized, community-owned launchpad where TALES token holders control every parameter of the protocol. We are building toward on-chain governance with Realms integration.`,
+    imageUrl: "https://picsum.photos/seed/tales/200/200",
     creator: "5vNqAWdKMjTz9D3fYP8LcR6sB4eJ1xGhI7oUwEkCpZnV",
     creatorFeeRecipient: "5vNqAWdKMjTz9D3fYP8LcR6sB4eJ1xGhI7oUwEkCpZnV",
-    twitter: "higherdao",
-    website: "https://higher.run",
+    twitter: "talesfun",
+    website: "https://tales.fun",
     createdAt: new Date(Date.now() - 5 * 60 * 60 * 1000),
     phase: "graduated",
     solRaised: GRADUATION_SOL,
@@ -183,7 +183,7 @@ export const MOCK_TRADES: Trade[] = [
     txSignature: "7Rp2...qW4c",
   },
 
-  /* ── HIGHER (graduated) ── */
+  /* ── TALES (graduated) ── */
   {
     id: "h1",
     tokenMint: "3nXaFV8AtrCFRfxLHqhPoV9R3o1pHJEGTQ7sE5gN2mKp",

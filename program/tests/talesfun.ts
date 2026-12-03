@@ -1,6 +1,6 @@
 import * as anchor from "@coral-xyz/anchor";
 import { Program } from "@coral-xyz/anchor";
-import { HigherLaunchpad } from "../target/types/higher_launchpad";
+import { Talesfun } from "../target/types/talesfun";
 import {
   PublicKey,
   Keypair,
@@ -14,10 +14,10 @@ import {
 } from "@solana/spl-token";
 import { assert } from "chai";
 
-describe("higher-launchpad", () => {
+describe("talesfun", () => {
   const provider = anchor.AnchorProvider.env();
   anchor.setProvider(provider);
-  const program = anchor.workspace.HigherLaunchpad as Program<HigherLaunchpad>;
+  const program = anchor.workspace.Talesfun as Program<Talesfun>;
 
   const creator = provider.wallet as anchor.Wallet;
   const mintKeypair = Keypair.generate();
@@ -83,7 +83,7 @@ describe("higher-launchpad", () => {
 
     await program.methods
       .createToken({
-        name: "Test Higher Token",
+        name: "Test Tales Token",
         symbol: "TEST",
         uri: "https://arweave.net/test-metadata-hash",
         creatorFeeRecipient: creator.publicKey,

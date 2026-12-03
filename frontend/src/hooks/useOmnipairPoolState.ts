@@ -81,8 +81,8 @@ export function useOmnipairPoolState(params: {
   useEffect(() => {
     const onTrade = () => void refresh();
     if (typeof window === "undefined") return;
-    window.addEventListener("higher:trade-complete", onTrade);
-    return () => window.removeEventListener("higher:trade-complete", onTrade);
+    window.addEventListener("tales:trade-complete", onTrade);
+    return () => window.removeEventListener("tales:trade-complete", onTrade);
   }, [refresh]);
 
   return { snapshot, loading, error, refresh };

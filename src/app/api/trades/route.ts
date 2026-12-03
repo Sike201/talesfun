@@ -14,10 +14,10 @@ type TradeBody = {
 
 // POST /api/trades — idempotent bonding-curve trade row (unique signature)
 export async function POST(request: NextRequest) {
-  console.log("[higher.run] /api/trades: request received");
+  console.log("[tales.fun] /api/trades: request received");
   try {
     const body = (await request.json()) as TradeBody;
-    console.log("[higher.run] /api/trades: raw payload keys:", Object.keys(body));
+    console.log("[tales.fun] /api/trades: raw payload keys:", Object.keys(body));
 
     const mint = typeof body.mint === "string" ? body.mint.trim() : "";
     const signature = typeof body.signature === "string" ? body.signature.trim() : "";
@@ -41,7 +41,7 @@ export async function POST(request: NextRequest) {
       !wallet ||
       !Number.isFinite(price_sol)
     ) {
-      console.warn("[higher.run] /api/trades: validation failed", {
+      console.warn("[tales.fun] /api/trades: validation failed", {
         mint: !!mint,
         signature: !!signature,
         side: !!side,
@@ -55,7 +55,7 @@ export async function POST(request: NextRequest) {
 
     const timestamp = body.timestamp || new Date().toISOString();
 
-    console.log("[higher.run] /api/trades: incoming payload:", JSON.stringify(body));
+    console.log("[tales.fun] /api/trades: incoming payload:", JSON.stringify(body));
 
     /** Canonical row only — do not write UI decimals into legacy bigint columns (sol_amount / token_amount). */
     const row = {
@@ -68,8 +68,8 @@ export async function POST(request: NextRequest) {
       wallet,
       price_sol,
     };
-    console.log("[higher.run] /api/trades: normalized row keys:", Object.keys(row));
-    console.log("[higher.run] /api/trades: normalized row (preview):", {
+    console.log("[tales.fun] /api/trades: normalized row keys:", Object.keys(row));
+    console.log("[tales.fun] /api/trades: normalized row (preview):", {
       ...row,
       signature: `${signature.slice(0, 8)}…`,
     });
@@ -82,7 +82,7 @@ export async function POST(request: NextRequest) {
 
     if (error) {
       console.error(
-        "[higher.run] /api/trades: Supabase error:",
+        "[tales.fun] /api/trades: Supabase error:",
         error.message,
         "code:",
         (error as { code?: string }).code,
@@ -101,10 +101,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    console.log("[higher.run] /api/trades: Supabase upsert ok, id:", data?.id ?? "(no id)");
+    console.log("[tales.fun] /api/trades: Supabase upsert ok, id:", data?.id ?? "(no id)");
     return Response.json(data, { status: 201 });
   } catch (error) {
-    console.error("[higher.run] /api/trades: handler error:", error);
+    console.error("[tales.fun] /api/trades: handler error:", error);
     return Response.json(
       { error: "Failed to persist trade", details: String(error) },
       { status: 500 }

@@ -726,7 +726,7 @@ async function releaseReserves(
     if (/InsufficientLiquidity|already been processed|GammPoolAlreadyLinked/i.test(message)) return;
     if (/Fallback functions are not supported|InstructionFallbackNotFound|invalid instruction/i.test(message)) {
       throw new Error(
-        "The launchpad program on this cluster does not have release_graduation_reserves yet. Redeploy higher-launchpad, then open the market again."
+        "The launchpad program on this cluster does not have release_graduation_reserves yet. Redeploy talesfun, then open the market again."
       );
     }
     throw error;
@@ -929,7 +929,7 @@ export async function graduateToDuskMarket(params: {
   const symbol = ticker.replace(/[^A-Za-z0-9]/g, "").slice(0, 8) || "TOKEN";
   // Deterministic label so resume after a failed seed finds the same market PDA.
   const paramsHash = await deriveMarketParamsHash({
-    namespace: "higher.run",
+    namespace: "tales.fun",
     label: `${symbol}-${mint.toBase58().slice(0, 8)}`,
     baseMint: mint,
     quoteMint: NATIVE_MINT,

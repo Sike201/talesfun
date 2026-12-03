@@ -225,7 +225,7 @@ async function createMintAndMarket(connection, payer) {
     maxDailyBorrowBps: 3_000,
   });
   const paramsHash = await deriveMarketParamsHash({
-    namespace: "higher.run",
+    namespace: "tales.fun",
     label: `e2e-${Date.now().toString(36)}`,
     baseMint: mint,
     quoteMint: NATIVE_MINT,
@@ -262,7 +262,7 @@ async function createMintAndMarket(connection, payer) {
   const meta = (suffix, sym) => ({
     name: `${symbol} ${suffix}`.slice(0, 32),
     symbol: sym.slice(0, 10),
-    uri: "https://higher.run/dusk-v2-e2e",
+    uri: "https://tales.fun/dusk-v2-e2e",
   });
   const initIx = await dusk.write.initializeMarketInstruction({
     payer: payer.publicKey,

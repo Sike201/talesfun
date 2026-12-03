@@ -23,8 +23,8 @@ type TradeBody = {
 // Bonding: primary writer is still the client. Omnipair: canonical rows come from
 // GET/POST /api/cron/omnipair-trades (chain indexer); client POST is optional dedupe.
 export async function POST(request: NextRequest) {
-  console.log("[higher.run] FRONTEND /api/trades POST handler invoked");
-  console.log("[higher.run] /api/trades: request received");
+  console.log("[tales.fun] FRONTEND /api/trades POST handler invoked");
+  console.log("[tales.fun] /api/trades: request received");
   try {
     const body = (await request.json()) as TradeBody;
     const mint = typeof body.mint === "string" ? body.mint.trim() : "";
@@ -57,12 +57,12 @@ export async function POST(request: NextRequest) {
       source,
     });
     if (!verified.ok) {
-      console.warn("[higher.run] /api/trades: rejected", verified.error);
+      console.warn("[tales.fun] /api/trades: rejected", verified.error);
       return Response.json({ error: verified.error }, { status: verified.status });
     }
 
     const row = verified.row;
-    console.log("[higher.run] /api/trades: verified row", {
+    console.log("[tales.fun] /api/trades: verified row", {
       mint: row.mint,
       side: row.side,
       signature: `${row.signature.slice(0, 8)}…`,
@@ -72,11 +72,11 @@ export async function POST(request: NextRequest) {
       ignoreDuplicates: !verified.overwrite,
     });
     if (!up.ok) {
-      console.error("[higher.run] /api/trades: Supabase upsert error:", up.error);
+      console.error("[tales.fun] /api/trades: Supabase upsert error:", up.error);
       return Response.json({ error: up.error }, { status: 500 });
     }
 
-    console.log("[higher.run] /api/trades: Supabase upsert ok, id:", up.id ?? "(no id)");
+    console.log("[tales.fun] /api/trades: Supabase upsert ok, id:", up.id ?? "(no id)");
     console.log(
       "[trade-history] write mint:",
       mint,
@@ -87,7 +87,7 @@ export async function POST(request: NextRequest) {
     );
     return Response.json({ id: up.id, ...row }, { status: 201 });
   } catch (error) {
-    console.error("[higher.run] /api/trades: handler error:", error);
+    console.error("[tales.fun] /api/trades: handler error:", error);
     return Response.json({ error: "Failed to persist trade" }, { status: 500 });
   }
 }

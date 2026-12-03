@@ -163,7 +163,7 @@ export function logBondingQuoteDebug(
   const remUi = Number(rem) / 1e9;
   const outUi = Number(q.tokensOutCappedRaw.toString()) / 1e9;
   const progress = calcBondingCurveProgress(token.solRaised, token.targetSOL);
-  console.log(`[higher:bonding-ui] ${label}`, {
+  console.log(`[tales:bonding-ui] ${label}`, {
     gross_sol_input: q.grossSolUi,
     creator_fee_lamports: q.creatorFeeLamports.toString(),
     net_lamports_quoted_from_input: q.netLamports.toString(),
@@ -206,7 +206,7 @@ export function logBondingPanelDebug(
     Number.isFinite(token.totalSupply)
       ? token.currentPrice * token.totalSupply * (solUsd ?? 140)
       : 0;
-  console.log("[higher:bonding-ui] stats panel", {
+  console.log("[tales:bonding-ui] stats panel", {
     mint: token.mint?.slice(0, 8) + "…",
     spot_sol_per_token: token.currentPrice,
     market_cap_usd_token_field: token.marketCap,

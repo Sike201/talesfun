@@ -65,9 +65,9 @@ process.env.DUSK_PROGRAM_ID =
 const LOGO_CANDIDATES = [
   path.join(
     process.env.HOME,
-    ".cursor/projects/Users-Bubble-Desktop-higherdotrun/assets/e0446fb3-f38d-4893-96b6-f690ef0e7e4f-aefc7734-1ad2-4e45-83a1-64324f5faf0c.png"
+    ".cursor/projects/Users-Bubble-Desktop-talesfun/assets/e0446fb3-f38d-4893-96b6-f690ef0e7e4f-aefc7734-1ad2-4e45-83a1-64324f5faf0c.png"
   ),
-  path.join(ROOT, "../.cursor/projects/Users-Bubble-Desktop-higherdotrun/assets/e0446fb3-f38d-4893-96b6-f690ef0e7e4f-aefc7734-1ad2-4e45-83a1-64324f5faf0c.png"),
+  path.join(ROOT, "../.cursor/projects/Users-Bubble-Desktop-talesfun/assets/e0446fb3-f38d-4893-96b6-f690ef0e7e4f-aefc7734-1ad2-4e45-83a1-64324f5faf0c.png"),
 ];
 
 function loadPayer() {
@@ -101,7 +101,7 @@ function walletOf(kp) {
 function loadIdl() {
   return JSON.parse(
     fs.readFileSync(
-      path.join(ROOT, "src/lib/idl/higher_launchpad.json"),
+      path.join(ROOT, "src/lib/idl/talesfun.json"),
       "utf8"
     )
   );
