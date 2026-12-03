@@ -15,7 +15,10 @@ import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import { fetchOmnipairPoolSnapshot, type OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { scanAndLiquidatePair } from "@/lib/omnipairLiquidationKeeper";
-import { scanAndLiquidateDuskMarkets } from "@/lib/duskLiquidationKeeper";
+import {
+  duskMarketsWithOpenCollateral,
+  scanAndLiquidateDuskMarkets,
+} from "@/lib/duskLiquidationKeeper";
 import { cronRequestAuthorized } from "@/lib/cronAuth";
 import { supabaseAdmin } from "@/lib/supabase-server";
 
@@ -72,7 +75,8 @@ export async function GET(req: Request) {
         .from("tokens")
         .select("mint, gamm_pool")
         .not("gamm_pool", "is", null)
-        .limit(50);
+        .order("created_at", { ascending: false })
+        .limit(200);
       for (const row of data ?? []) {
         if (
           row.mint &&
@@ -87,7 +91,32 @@ export async function GET(req: Request) {
 
   const results = [];
   const duskSnapshots: OmnipairPoolSnapshot[] = [];
-  for (const t of targets) {
+  let openMarkets: Set<string> | null = null;
+  if (!singlePair) {
+    try {
+      openMarkets = await duskMarketsWithOpenCollateral(connection, keeper);
+    } catch (e) {
+      console.warn(
+        "[keeper] open-leverage scan",
+        e instanceof Error ? e.message : e
+      );
+    }
+  }
+  // Liquidate live Dusk positions before walking every other graduated pool.
+  // A failed open-position read falls back to every pool so a seize is not skipped.
+  const urgent =
+    singlePair || !openMarkets
+      ? targets
+      : targets.filter((t) => openMarkets.has(t.pair));
+  const rest =
+    singlePair || !openMarkets
+      ? []
+      : targets.filter((t) => !openMarkets.has(t.pair));
+
+  async function takeSnapshot(
+    t: { pair: string; mint: string },
+    phase: "urgent" | "rest"
+  ) {
     const snapRes = await fetchOmnipairPoolSnapshot(
       connection,
       t.pair,
@@ -96,12 +125,11 @@ export async function GET(req: Request) {
     );
     if (!snapRes.ok) {
       results.push({ pair: t.pair, mint: t.mint, error: snapRes.message });
-      continue;
+      return;
     }
-    // Dusk leverage shorts/longs are not V1 userPosition accounts.
     if (snapRes.data.protocol === "dusk") {
-      duskSnapshots.push(snapRes.data);
-      continue;
+      if (phase === "urgent") duskSnapshots.push(snapRes.data);
+      return;
     }
     const pass = await scanAndLiquidatePair({
       connection,
@@ -111,6 +139,9 @@ export async function GET(req: Request) {
     });
     results.push({ mint: t.mint, ...pass });
   }
+
+  const started = Date.now();
+  await Promise.all(urgent.map((t) => takeSnapshot(t, "urgent")));
   if (duskSnapshots.length > 0) {
     try {
       const duskPasses = await scanAndLiquidateDuskMarkets({
@@ -119,13 +150,34 @@ export async function GET(req: Request) {
         snapshots: duskSnapshots,
         dryRun,
       });
+      const liquidated = duskPasses.reduce((n, p) => n + p.liquidated.length, 0);
+      const liquidatable = duskPasses.reduce((n, p) => n + p.liquidatable, 0);
+      const scanned = duskPasses.reduce((n, p) => n + p.scanned, 0);
+      console.info(
+        "[keeper] dusk",
+        JSON.stringify({
+          ms: Date.now() - started,
+          pools: duskSnapshots.length,
+          scanned,
+          liquidatable,
+          liquidated,
+          skipped: duskPasses.flatMap((p) => p.skipped).slice(0, 6),
+        })
+      );
       results.push(...duskPasses);
     } catch (e) {
+      console.error("[keeper] dusk", e instanceof Error ? e.message : e);
       results.push({
         protocol: "dusk",
         error: e instanceof Error ? e.message : String(e),
       });
     }
+  }
+  // V1 pairs have no Dusk leverage account, so they are not in the urgent set.
+  // Stop before the 60s limit so a Dusk seize is not killed mid-confirm.
+  for (const t of rest) {
+    if (Date.now() - started > 40_000) break;
+    await takeSnapshot(t, "rest");
   }
 
   return NextResponse.json({

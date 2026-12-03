@@ -74,6 +74,17 @@ function belowMaintenance(health: {
   return debt * BigInt(10_000) > coll * (BigInt(10_000) - mm);
 }
 
+/** Liquidation sims fail with these when a drained income book still needs archival. */
+function needsIncomeRoll(message: string): boolean {
+  const m = message.toLowerCase();
+  return (
+    m.includes("rollover") ||
+    m.includes("income") ||
+    m.includes("epoch") ||
+    m.includes("drained")
+  );
+}
+
 async function sendV0(
   connection: Connection,
   keeper: Keypair,
@@ -102,6 +113,31 @@ async function sendV0(
     "confirmed"
   );
   return signature;
+}
+
+/** Markets that still have leverage collateral. The cron snapshots only these. */
+export async function duskMarketsWithOpenCollateral(
+  connection: Connection,
+  keeper: Keypair
+): Promise<Set<string>> {
+  const dusk = new Dusk({
+    provider: new AnchorProvider(connection, keeperWallet(keeper), {
+      commitment: "confirmed",
+    }),
+    programId: new PublicKey(resolveDuskProgramId()),
+  });
+  const all = await dusk.program.account.leveragePosition.all();
+  const markets = new Set<string>();
+  for (const entry of all) {
+    const acct = entry.account as {
+      market?: PublicKey;
+      collateralAmount?: { toString(): string };
+    };
+    if (bn(acct.collateralAmount) <= BigInt(0)) continue;
+    const marketKey = acct.market?.toBase58?.();
+    if (marketKey) markets.add(marketKey);
+  }
+  return markets;
 }
 
 export async function scanAndLiquidateDuskMarkets(params: {
@@ -203,36 +239,30 @@ export async function scanAndLiquidateDuskMarkets(params: {
       continue;
     }
 
-    if (!rolled.has(marketKey)) {
-      rolled.add(marketKey);
-      try {
-        await ensureDuskIncomeEpochsRolled({
-          connection,
-          wallet,
-          market: snap.pair,
-        });
-      } catch (e) {
-        console.warn("[dusk-keeper] income roll", errText(e).slice(0, 160));
-      }
-    }
-
     const debtRaw = bn(health.debt);
-    let signature: string | null = null;
-    let path: "flash" | "emergency" = "flash";
-    let flashErr = "";
-    try {
-      const plan = await dusk.liquidations.buildFlash({
-        ...position,
-        buyer: keeper.publicKey,
-        maxRepayment: debtRaw > BigInt(0) ? debtRaw.toString() : "18446744073709551615",
-        full: true,
-        settlement: "duskAmm",
-        minBuyerCredit: "0",
-        minCollateralCredit: "0",
-      });
-      signature = await sendV0(connection, keeper, plan.instructions);
-    } catch (e) {
-      flashErr = errText(e).slice(0, 180);
+    const seizeOnce = async (): Promise<{
+      signature: string;
+      path: "flash" | "emergency";
+    }> => {
+      let flashErr = "";
+      try {
+        const plan = await dusk.liquidations.buildFlash({
+          ...position,
+          buyer: keeper.publicKey,
+          maxRepayment:
+            debtRaw > BigInt(0) ? debtRaw.toString() : "18446744073709551615",
+          full: true,
+          settlement: "duskAmm",
+          minBuyerCredit: "0",
+          minCollateralCredit: "0",
+        });
+        return {
+          signature: await sendV0(connection, keeper, plan.instructions),
+          path: "flash",
+        };
+      } catch (e) {
+        flashErr = errText(e).slice(0, 180);
+      }
       try {
         const built = await dusk.liquidations.buildEmergency({
           ...position,
@@ -242,17 +272,56 @@ export async function scanAndLiquidateDuskMarkets(params: {
           minRewardCredit: "0",
           minSwapOutput: "0",
         });
-        signature = await sendV0(connection, keeper, built.instructions);
-        path = "emergency";
+        return {
+          signature: await sendV0(connection, keeper, built.instructions),
+          path: "emergency",
+        };
       } catch (e2) {
+        throw new Error(
+          `flash: ${flashErr} | emergency: ${errText(e2).slice(0, 160)}`
+        );
+      }
+    };
+
+    // Send the liquidation before any income-book roll. Rolling first confirms
+    // up to five transactions and was using the whole minute, so the seize
+    // landed on the next cron tick.
+    let seizedOnce: { signature: string; path: "flash" | "emergency" };
+    try {
+      seizedOnce = await seizeOnce();
+    } catch (e) {
+      const reason = errText(e);
+      if (!rolled.has(marketKey) && needsIncomeRoll(reason)) {
+        rolled.add(marketKey);
+        try {
+          await ensureDuskIncomeEpochsRolled({
+            connection,
+            wallet,
+            market: snap.pair,
+          });
+        } catch (rollErr) {
+          console.warn("[dusk-keeper] income roll", errText(rollErr).slice(0, 160));
+        }
+        try {
+          seizedOnce = await seizeOnce();
+        } catch (e2) {
+          row.skipped.push({
+            owner: owner.toBase58(),
+            side,
+            reason: errText(e2).slice(0, 220),
+          });
+          continue;
+        }
+      } else {
         row.skipped.push({
           owner: owner.toBase58(),
           side,
-          reason: `flash: ${flashErr} | emergency: ${errText(e2).slice(0, 160)}`,
+          reason: reason.slice(0, 220),
         });
         continue;
       }
     }
+    const { signature, path } = seizedOnce;
 
     seized += 1;
     row.liquidated.push({
