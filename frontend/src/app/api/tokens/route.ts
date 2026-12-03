@@ -3,6 +3,7 @@ import { NextRequest } from "next/server";
 export const runtime = "nodejs";
 export const maxDuration = 30;
 import { mintsOnThisCluster } from "@/lib/clusterMints";
+import { walletCanLaunch } from "@/lib/launchAllowlist";
 import { supabase } from "@/lib/supabase";
 import { supabaseAdmin } from "@/lib/supabase-server";
 import { tokenIndexRowFromChain } from "@/lib/tokenIndexWrite";
@@ -50,7 +51,13 @@ export async function GET(request: NextRequest) {
       return Response.json([]);
     }
 
-    return Response.json(rows.filter((row) => onCluster.has(row.mint)));
+    return Response.json(
+      rows.filter(
+        (row) =>
+          onCluster.has(row.mint) &&
+          walletCanLaunch(typeof row.creator === "string" ? row.creator : "")
+      )
+    );
   } catch (error) {
     return Response.json({ error: "Failed to fetch tokens" }, { status: 500 });
   }
@@ -76,6 +83,12 @@ export async function POST(request: NextRequest) {
     }
 
     const { row } = built;
+    if (!walletCanLaunch(typeof row.creator === "string" ? row.creator : "")) {
+      return Response.json(
+        { error: "Wallet is not on the launch waitlist" },
+        { status: 403 }
+      );
+    }
     console.log("[tales.fun] /api/tokens POST: chain row mint:", row.mint);
 
     const { data, error } = await supabaseAdmin

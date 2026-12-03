@@ -18,6 +18,7 @@ import {
 import { setExploreListCache, takeExploreListCacheIfFresh } from "@/lib/exploreListCache";
 import { readLocalTradeActivity } from "@/lib/recentActivityLocal";
 import { isDemoMarketMint } from "@/lib/demoMarket";
+import { walletCanLaunch } from "@/lib/launchAllowlist";
 import {
   FIXED_SUPPLY,
   GRADUATION_SOL,
@@ -236,7 +237,7 @@ export function useTokensDirectory() {
 
         const sbRows = Array.isArray(sbJson) ? sbJson : [];
         const quick = supabaseRowsToTokens(sbRows, su).filter(
-          t => !isDemoMarketMint(t.mint)
+          t => !isDemoMarketMint(t.mint) && walletCanLaunch(t.creator)
         );
         const byMint = supabaseTokensByMint(sbRows);
 
@@ -309,7 +310,9 @@ export function useTokensDirectory() {
           chainFirst.length > 0 ? chainFirst : await fetchChainWithSu(su);
         if (cancelled) return;
 
-        const chainList = chainRaw.filter(t => !isDemoMarketMint(t.mint));
+        const chainList = chainRaw.filter(
+          t => !isDemoMarketMint(t.mint) && walletCanLaunch(t.creator)
+        );
         chainBacked = chainList.length > 0;
         const chainMints = new Set(chainList.map(t => t.mint));
 

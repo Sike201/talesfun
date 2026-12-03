@@ -48,6 +48,7 @@ import {
   type BondingBuyIxPreview,
 } from "@/lib/bondingSwap";
 import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
+import { walletCanLaunch } from "@/lib/launchAllowlist";
 
 interface FormData {
   name: string;
@@ -152,8 +153,14 @@ export default function CreatePage() {
     }
   }, [connected, publicKey]);
 
+  const launchAllowed = walletCanLaunch(publicKey?.toBase58());
+
   const handleInitializePlatform = async () => {
     if (!program || !publicKey) return;
+    if (!walletCanLaunch(publicKey.toBase58())) {
+      toast.error("This wallet is not on the launch waitlist");
+      return;
+    }
     setInitializingPlatform(true);
     try {
       console.log("[tales.fun] Calling initializePlatform...");
@@ -229,6 +236,10 @@ export default function CreatePage() {
     if (isLaunching) return;
     if (!connected || !publicKey || !program) {
       toast.error("Connect your wallet first");
+      return;
+    }
+    if (!walletCanLaunch(publicKey.toBase58())) {
+      toast.error("This wallet is not on the launch waitlist");
       return;
     }
     if (!platformReady) {
@@ -798,7 +809,19 @@ export default function CreatePage() {
               </div>
             </div>
 
-            {connected && platformReady === false && (
+            {connected && !launchAllowed && (
+              <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4">
+                <div className="flex items-center gap-2 text-xs font-semibold text-white/80">
+                  <AlertCircle size={14} /> Launch waitlist
+                </div>
+                <p className="mt-1.5 text-xs leading-relaxed text-white/45">
+                  Token launches are limited to a few wallets for now. This wallet
+                  cannot create a token yet.
+                </p>
+              </div>
+            )}
+
+            {connected && launchAllowed && platformReady === false && (
               <div className="space-y-2 rounded-xl border border-amber-500/20 bg-amber-500/10 p-4">
                 <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
                   <AlertCircle size={14} /> Platform not initialized
@@ -818,7 +841,7 @@ export default function CreatePage() {
               </div>
             )}
 
-            {connected ? (
+            {connected && launchAllowed ? (
               <button
                 type="button"
                 onClick={handleLaunch}
