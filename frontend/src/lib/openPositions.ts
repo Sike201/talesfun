@@ -139,14 +139,15 @@ export function effectiveLeverageFromParts(params: {
 }
 
 function rawToUi(raw: string | undefined, decimals: number): number {
-  let v = 0n;
+  let v = BigInt(0);
   try {
     v = BigInt(raw || "0");
   } catch {
     return 0;
   }
-  if (v <= 0n) return 0;
-  const scale = 10n ** BigInt(Math.max(0, decimals));
+  if (v <= BigInt(0)) return 0;
+  let scale = BigInt(1);
+  for (let i = 0; i < Math.max(0, decimals); i++) scale *= BigInt(10);
   return Number(v / scale) + Number(v % scale) / Number(scale);
 }
 
