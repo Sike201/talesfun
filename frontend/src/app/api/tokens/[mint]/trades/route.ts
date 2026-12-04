@@ -116,7 +116,7 @@ export async function GET(
       try {
         const connection = getIndexerRpcConnection();
         const indexed = await indexOmnipairSwapsForMint(connection, mint, {
-          limitPerPair: Math.min(80, Math.max(limit, 40)),
+          limitPerPair: Math.min(200, Math.max(limit, 40)),
           gammPool,
           // When DB is warm, only fill gaps; when cold, rebuild from chain.
           knownSignatures: warmEnough ? new Set(bySig.keys()) : new Set(),

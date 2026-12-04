@@ -20,6 +20,7 @@ import {
   upsertCanonicalTrade,
   type CanonicalTradeRow,
 } from "@/lib/persistCanonicalTrade";
+import { parseDuskActivityFromParsedTx } from "@/lib/duskActivity";
 
 /** Anchor `swap` discriminator from Omnipair IDL. */
 const SWAP_IX_DISC = Uint8Array.from([
@@ -260,32 +261,39 @@ export async function indexOmnipairSwapsForMint(
         OMNIPAIR_PROGRAM_ID,
         mintB58
       );
-      if (!swapMeta) {
+      let tradeRow: CanonicalTradeRow | null = null;
+      if (swapMeta) {
+        const fill = omnipairSwapFillFromParsedTx(
+          parsed,
+          new PublicKey(swapMeta.userB58),
+          projectMint
+        );
+        if (!fill) {
+          result.skippedNoFill += 1;
+          continue;
+        }
+        tradeRow = {
+          mint: mintB58,
+          signature,
+          side: swapMeta.side,
+          sol_amount_raw: fill.sol_amount_raw,
+          token_amount_raw: fill.token_amount_raw,
+          timestamp: fill.timestamp,
+          wallet: swapMeta.userB58,
+          price_sol: fill.price_sol,
+          source: "omnipair",
+        };
+      } else {
+        tradeRow = parseDuskActivityFromParsedTx(parsed, {
+          mint: mintB58,
+          market: pairB58,
+        });
+        if (tradeRow) tradeRow.signature = signature;
+      }
+      if (!tradeRow) {
         result.skippedNonSwap += 1;
         continue;
       }
-
-      const fill = omnipairSwapFillFromParsedTx(
-        parsed,
-        new PublicKey(swapMeta.userB58),
-        projectMint
-      );
-      if (!fill) {
-        result.skippedNoFill += 1;
-        continue;
-      }
-
-      const tradeRow: CanonicalTradeRow = {
-        mint: mintB58,
-        signature,
-        side: swapMeta.side,
-        sol_amount_raw: fill.sol_amount_raw,
-        token_amount_raw: fill.token_amount_raw,
-        timestamp: fill.timestamp,
-        wallet: swapMeta.userB58,
-        price_sol: fill.price_sol,
-        source: "omnipair",
-      };
 
       result.trades.push(tradeRow);
       result.swapsIndexed += 1;
