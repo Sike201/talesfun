@@ -7,6 +7,7 @@
 import { AnchorProvider, BN } from "@coral-xyz/anchor";
 import { ComputeBudgetProgram } from "@solana/web3.js";
 import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
   NATIVE_MINT,
   TOKEN_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
@@ -23,18 +24,19 @@ import {
   SystemProgram,
   Transaction,
   VersionedTransaction,
-  type TransactionInstruction,
+  TransactionInstruction,
 } from "@solana/web3.js";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import {
   Dusk,
-  createHookedLpMintInstructions,
+  createHookedLpMintWithSeedInstructions,
   defaultMarketLaunchConfig,
   deriveBorrowPositionAddress,
   deriveLeveragePositionAddress,
   deriveMarketAddress,
-  deriveMarketParamsHash,
   deriveMarketReserveVaultAddress,
+  grindMarketLpMintSeeds,
+  oraclePolicy,
   deriveYieldAccountAddress,
   lpMintRent,
   marketCreationLookupTablePlan,
@@ -262,45 +264,12 @@ export async function ensureDuskIncomeEpochsRolled(params: {
   market: PublicKey;
 }): Promise<string[]> {
   const { connection, wallet, market } = params;
-  const dusk = duskFor(connection, wallet);
   const sigs: string[] = [];
-  try {
-    const { transactions } = await dusk.tranches.prepareDrainedIncomeBooks({
-      market,
-      payer: wallet.publicKey,
-    });
-    for (const tx of transactions) {
-      const sig = await sendLegacy(connection, wallet, tx.instructions, [], 400_000);
-      sigs.push(sig);
-      console.info("[dusk] rolled drained income book", sig);
-    }
-  } catch (e) {
-    console.warn(
-      "[dusk] prepareDrainedIncomeBooks",
-      e instanceof Error ? e.message : e
-    );
-  }
-  // Partially-paid books that still need archival (NeedsRollover).
-  for (let bookIndex = 0; bookIndex < 4; bookIndex++) {
-    try {
-      const { transaction } = await dusk.tranches.rollIncome({
-        market,
-        payer: wallet.publicKey,
-        bookIndex,
-      });
-      const sig = await sendLegacy(
-        connection,
-        wallet,
-        transaction.instructions,
-        [],
-        400_000
-      );
-      sigs.push(sig);
-      console.info("[dusk] rollIncome", { bookIndex, sig });
-    } catch {
-      /* nothing to roll on this book */
-    }
-  }
+  // Layout 19 has no separate income-book roll. The market account settles
+  // income inside the trade instructions.
+  void connection;
+  void wallet;
+  void market;
   return sigs;
 }
 
@@ -706,6 +675,25 @@ async function releaseReserves(
   const [solVault] = getSolVaultPDA(mint);
   const [platform] = getPlatformPDA();
   const tokenVault = getAssociatedTokenAddressSync(mint, solVault, true, TOKEN_PROGRAM_ID);
+  const deployer = wallet.publicKey;
+  const deployerWsol = getAssociatedTokenAddressSync(NATIVE_MINT, deployer, false, TOKEN_PROGRAM_ID);
+  const deployerToken = getAssociatedTokenAddressSync(mint, deployer, false, TOKEN_PROGRAM_ID);
+  // ATAs must exist before the program runs. Creating them inside the
+  // instruction overflowed the BPF stack and aborted graduation.
+  const setup = [
+    createAssociatedTokenAccountIdempotentInstruction(
+      deployer,
+      deployerWsol,
+      deployer,
+      NATIVE_MINT
+    ),
+    createAssociatedTokenAccountIdempotentInstruction(
+      deployer,
+      deployerToken,
+      deployer,
+      mint
+    ),
+  ];
   try {
     await (program.methods as any)
       .releaseGraduationReserves()
@@ -714,12 +702,16 @@ async function releaseReserves(
         mint,
         solVault,
         tokenVault,
-        deployer: wallet.publicKey,
+        deployer,
         wsolMint: NATIVE_MINT,
+        deployerWsol,
+        deployerToken,
         platform,
         systemProgram: SystemProgram.programId,
         tokenProgram: TOKEN_PROGRAM_ID,
+        associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
       })
+      .preInstructions(setup)
       .rpc();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -875,6 +867,53 @@ async function lockBootstrapSrlpAtIncinerator(params: {
 }
 
 /**
+ * Market address seed. SDK 3 hashes the creator and the economic config, which
+ * is what the deployed program checks. The previous SDK hashed a label and
+ * also inserted interest-vault accounts the live program does not have, so
+ * initialize_market read an empty PDA as the treasury wSOL account.
+ */
+function liveMarketParamsHash(
+  dusk: Dusk,
+  owner: PublicKey,
+  config: ReturnType<typeof defaultMarketLaunchConfig>,
+  bootstrapPriceNad: bigint
+): Promise<Uint8Array> {
+  return dusk.write.marketParamsHashFor({
+    payer: owner,
+    config,
+    operatorInterestShareBps: 0,
+    oracle: null,
+    bootstrapPriceNad: bootstrapPriceNad.toString(),
+    launchFeeProgressOffset: 0,
+  });
+}
+
+/** LP mints from a deployed Dusk market the current SDK decoder cannot read. */
+function readLiveMarketMints(data: Buffer, baseMint: PublicKey): {
+  srlpMint: PublicKey;
+  baseHlpMint: PublicKey;
+  quoteHlpMint: PublicKey;
+} {
+  const find = (needle: Buffer, from: number) => {
+    for (let offset = from; offset + 32 <= data.length; offset++) {
+      if (data.subarray(offset, offset + 32).equals(needle)) return offset;
+    }
+    return -1;
+  };
+  const baseAt = find(baseMint.toBuffer(), 0);
+  const quoteAt = find(NATIVE_MINT.toBuffer(), baseAt + 32);
+  if (baseAt < 32 || quoteAt < 0) {
+    throw new Error("Dusk market account is not the deployed layout");
+  }
+  const pubkeyAt = (offset: number) => new PublicKey(data.subarray(offset, offset + 32));
+  return {
+    srlpMint: pubkeyAt(baseAt - 32),
+    baseHlpMint: pubkeyAt(baseAt + 33),
+    quoteHlpMint: pubkeyAt(quoteAt + 33),
+  };
+}
+
+/**
  * Release bonding-curve reserves, open a Dusk market (base = token, quote = SOL),
  * seed it, lock claimable srLP at the incinerator, and store the market on the launchpad.
  *
@@ -904,8 +943,6 @@ export async function graduateToDuskMarket(params: {
     );
   }
 
-  await releaseReserves(connection, wallet, mint);
-
   const read = getReadOnlyProgram(connection);
   const [tokenState] = getTokenStatePDA(mint);
   const state = await (read.account as any).tokenState.fetch(tokenState);
@@ -927,16 +964,13 @@ export async function graduateToDuskMarket(params: {
     maxDailyBorrowBps: 3_000,
   });
   const symbol = ticker.replace(/[^A-Za-z0-9]/g, "").slice(0, 8) || "TOKEN";
-  // Deterministic label so resume after a failed seed finds the same market PDA.
-  const paramsHash = await deriveMarketParamsHash({
-    namespace: "tales.fun",
-    label: `${symbol}-${mint.toBase58().slice(0, 8)}`,
-    baseMint: mint,
-    quoteMint: NATIVE_MINT,
-  });
-  const [market] = deriveMarketAddress(mint, NATIVE_MINT, paramsHash);
+  // The live program hashes the creator and the economic config. The same
+  // config and terminal price resume onto the same market PDA.
+  const paramsHash = await liveMarketParamsHash(dusk, owner, config, priceNad);
+  const [market] = deriveMarketAddress(mint, NATIVE_MINT, paramsHash, programId);
 
   const existing = await connection.getAccountInfo(market, "confirmed");
+  console.info("[dusk] market", market.toBase58(), existing ? existing.data.length : 0);
   let lastSig = "";
   if (!existing) {
     const futarchy = await dusk.get.futarchyAuthority();
@@ -955,20 +989,27 @@ export async function graduateToDuskMarket(params: {
       );
     }
     const lpDecimals = baseDecimals;
-    const hooked = (["srlp", "baseHlp", "quoteHlp"] as const).map(() =>
-      createHookedLpMintInstructions({
-        payer: owner,
-        decimals: lpDecimals,
-        mintAuthority: market,
-        transferHookProgramId: programId,
-        lamports: rent,
-      })
+    // Mainnet initialize_market rejects LP mints that do not end in srLP / hLP.
+    console.info("[dusk] grinding LP mint addresses");
+    const vanity = await grindMarketLpMintSeeds({ base: owner });
+    const hooked = await Promise.all(
+      (["srlp", "baseHlp", "quoteHlp"] as const).map((kind) =>
+        createHookedLpMintWithSeedInstructions({
+          payer: owner,
+          base: owner,
+          seed: vanity[kind].seed,
+          mint: vanity[kind].mint,
+          decimals: lpDecimals,
+          mintAuthority: market,
+          transferHookProgramId: programId,
+          lamports: rent,
+        })
+      )
     );
     lastSig = await sendLegacy(
       connection,
       wallet,
-      hooked.flatMap((mintIx) => [...mintIx.instructions]),
-      hooked.map((mintIx) => mintIx.keypair)
+      hooked.flatMap((mintIx) => [...mintIx.instructions])
     );
 
     const meta = (suffix: string, sym: string) => ({
@@ -997,25 +1038,58 @@ export async function graduateToDuskMarket(params: {
         quoteHlp: meta("quote hLP", `${symbol}Q`),
       },
     });
-    const slot = await connection.getSlot("finalized");
-    const plan = marketCreationLookupTablePlan({
-      payer: owner,
-      recentSlot: Math.max(0, slot - 1),
-      initializeMarketInstruction: initIx,
-    });
-    await sendLegacy(connection, wallet, [plan.createInstruction, ...plan.extendInstructions]);
+    console.info("[dusk] initialize instruction bytes", initIx.data.length);
+    const slot = await connection.getSlot("confirmed");
+    // SlotHashes only contains slots a leader actually produced. `slot - 1`
+    // is often skipped, and the lookup-table program rejects it as "not recent".
+    let plan: ReturnType<typeof marketCreationLookupTablePlan> | null = null;
+    let lookupError: unknown;
+    for (const back of [1, 2, 4, 8, 16, 32, 64, 128]) {
+      const recentSlot = Math.max(0, slot - back);
+      const candidate = marketCreationLookupTablePlan({
+        payer: owner,
+        recentSlot,
+        initializeMarketInstruction: initIx,
+      });
+      try {
+        await sendLegacy(connection, wallet, [
+          candidate.createInstruction,
+          ...candidate.extendInstructions,
+        ]);
+        plan = candidate;
+        break;
+      } catch (error) {
+        lookupError = error;
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/not a recent slot/i.test(message)) throw error;
+        console.warn("[dusk] lookup table slot was not recent, retrying", {
+          recentSlot,
+        });
+      }
+    }
+    if (!plan) {
+      throw lookupError instanceof Error
+        ? lookupError
+        : new Error("Could not create the market lookup table");
+    }
     const lookupTable = await waitForLookupTable(
       connection,
       plan.address,
       plan.addresses.length
     );
     const { blockhash } = await connection.getLatestBlockhash("confirmed");
-    const treasurySetup: TransactionInstruction[] = [];
-    if (!(await connection.getAccountInfo(teamWsol))) {
-      treasurySetup.push(
-        createAssociatedTokenAccountIdempotentInstruction(owner, teamWsol, teamTreasury, NATIVE_MINT)
-      );
-    }
+    // Always create idempotently. A non-token account at this address, or a
+    // lookup-table entry that resolves before the ATA exists, makes
+    // InitializeMarket fail with AccountNotInitialized.
+    const treasurySetup: TransactionInstruction[] = [
+      createAssociatedTokenAccountIdempotentInstruction(
+        owner,
+        teamWsol,
+        teamTreasury,
+        NATIVE_MINT
+      ),
+    ];
+    await sendLegacy(connection, wallet, treasurySetup);
     const createTx = marketCreationV0Transaction({
       payer: owner,
       recentBlockhash: blockhash,
@@ -1024,27 +1098,72 @@ export async function graduateToDuskMarket(params: {
       lookupTable,
     });
     lastSig = await sendVersioned(connection, wallet, createTx);
-
-    const kinds = ["srlp", "hlp", "hlp"] as const;
-    for (let i = 0; i < hooked.length; i++) {
-      const hookTx = await dusk.write.initializeLpTransferHookTransaction({
-        payer: owner,
-        market,
-        lpMint: hooked[i]!.mint,
-        tokenKind: kinds[i],
-      });
-      lastSig = await sendLegacy(connection, wallet, hookTx.instructions);
-    }
   }
 
-  const marketAccount = await dusk.get.market(market);
-  const baseReserve = bn(marketAccount.baseSide.reserves.liveReserve);
-  const quoteReserve = bn(marketAccount.quoteSide.reserves.liveReserve);
+  // Open the market before the curve vault is emptied. A failed initialize
+  // used to leave the SOL on the keeper with nowhere to sell.
+  await releaseReserves(connection, wallet, mint);
+
+  // dusk-sdk's Market decoder is newer than the deployed account, so read the
+  // LP mints from the live layout: each side is asset mint, one decimal byte,
+  // then the hLP mint. srLP sits immediately before the base mint.
+  const marketInfo = existing ?? (await connection.getAccountInfo(market, "confirmed"));
+  if (!marketInfo) throw new Error("Dusk market was not created");
+  const liveMarket = readLiveMarketMints(marketInfo.data, mint);
+  const srlpMint = liveMarket.srlpMint;
+  const [baseReserveVault] = deriveMarketReserveVaultAddress(market, mint);
+  const [quoteReserveVault] = deriveMarketReserveVaultAddress(market, NATIVE_MINT);
+  const [baseVaultBal, quoteVaultBal] = await Promise.all([
+    connection.getTokenAccountBalance(baseReserveVault, "confirmed").catch(() => null),
+    connection.getTokenAccountBalance(quoteReserveVault, "confirmed").catch(() => null),
+  ]);
+  const baseReserve = BigInt(baseVaultBal?.value.amount ?? "0");
+  const quoteReserve = BigInt(quoteVaultBal?.value.amount ?? "0");
   if (baseReserve === BigInt(0) && quoteReserve === BigInt(0)) {
+    const hookMints = [srlpMint, liveMarket.baseHlpMint, liveMarket.quoteHlpMint];
+    const hookKinds = ["srlp", "hlp", "hlp"] as const;
+    for (let i = 0; i < hookMints.length; i++) {
+      try {
+        const hookTx = await dusk.write.initializeLpTransferHookTransaction({
+          payer: owner,
+          market,
+          lpMint: hookMints[i]!,
+          tokenKind: hookKinds[i],
+        });
+        lastSig = await sendLegacy(connection, wallet, hookTx.instructions);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/already in use|already initialized/i.test(message)) throw error;
+      }
+    }
     const ownerBase = getAssociatedTokenAddressSync(mint, owner, false, TOKEN_PROGRAM_ID);
     const ownerQuote = getAssociatedTokenAddressSync(NATIVE_MINT, owner, false, TOKEN_PROGRAM_ID);
-    const srlpMint = asPubkey(marketAccount.srlpMint);
     const ownerSrlp = getAssociatedTokenAddressSync(srlpMint, owner, false, TOKEN_2022_PROGRAM_ID);
+    const quoteNeeded = (BigInt(
+      (await connection.getTokenAccountBalance(ownerBase, "confirmed")).value.amount
+    ) * priceNad) / BigInt(1_000_000_000);
+    const wrappedNow = BigInt(
+      (await connection.getTokenAccountBalance(ownerQuote, "confirmed").catch(() => null))?.value.amount ?? "0"
+    );
+    if (wrappedNow < quoteNeeded) {
+      const native = BigInt(await connection.getBalance(owner, "confirmed"));
+      const feeReserve = BigInt(80_000_000);
+      const wrap = quoteNeeded - wrappedNow;
+      if (native <= feeReserve || native - feeReserve < wrap) {
+        throw new Error(
+          `Keeper needs ${Number(wrap) / 1e9} SOL wrapped to seed the market and only has ${Number(native) / 1e9} SOL`
+        );
+      }
+      lastSig = await sendLegacy(connection, wallet, [
+        createAssociatedTokenAccountIdempotentInstruction(owner, ownerQuote, owner, NATIVE_MINT),
+        SystemProgram.transfer({
+          fromPubkey: owner,
+          toPubkey: ownerQuote,
+          lamports: wrap,
+        }),
+        createSyncNativeInstruction(ownerQuote),
+      ]);
+    }
     const [baseBal, quoteBal] = await Promise.all([
       connection.getTokenAccountBalance(ownerBase, "confirmed"),
       connection.getTokenAccountBalance(ownerQuote, "confirmed"),
@@ -1052,15 +1171,7 @@ export async function graduateToDuskMarket(params: {
     // Deployer often still holds bonding-curve buy inventory. Seeding the full
     // balances skews quote/base vs the market's launch settlement price
     // (InvalidSettlementPrice). Size the deposit to match launchReferencePriceNad.
-    const amm = marketAccount.amm as {
-      launchReferencePriceNad?: { toString(): string };
-      centerPriceNad?: { toString(): string };
-    };
-    const settlementNad = BigInt(
-      amm.launchReferencePriceNad?.toString?.() ||
-        amm.centerPriceNad?.toString?.() ||
-        priceNad.toString()
-    );
+    const settlementNad = priceNad;
     if (settlementNad <= BigInt(0)) {
       throw new Error("Dusk market has no launch settlement price for seeding");
     }
@@ -1085,15 +1196,21 @@ export async function graduateToDuskMarket(params: {
       baseAvail: baseAvail.toString(),
       quoteAvail: quoteAvail.toString(),
     });
-    const [baseReserveVault] = deriveMarketReserveVaultAddress(market, mint);
-    const [quoteReserveVault] = deriveMarketReserveVaultAddress(market, NATIVE_MINT);
-    const [baseYield] = deriveYieldAccountAddress(market, owner, srlpMint, mint, "srlp");
+    const [baseYield] = deriveYieldAccountAddress(
+      market,
+      owner,
+      srlpMint,
+      mint,
+      "srlp",
+      programId
+    );
     const [quoteYield] = deriveYieldAccountAddress(
       market,
       owner,
       srlpMint,
       NATIVE_MINT,
-      "srlp"
+      "srlp",
+      programId
     );
     // Token-2022 srLP ATA must exist before OpenLiquidityGates (AccountNotInitialized otherwise).
     lastSig = await sendLegacy(connection, wallet, [
@@ -1113,6 +1230,22 @@ export async function graduateToDuskMarket(params: {
         minSrlpAmount: "1",
       },
       {
+        // A truthy native policy skips the SDK's market fetch. The deployed
+        // account is a newer layout than this package can decode.
+        oraclePolicy: oraclePolicy({
+          format: 0,
+          provider: PublicKey.default,
+          baseAccount: PublicKey.default,
+          quoteAccount: PublicKey.default,
+          baseFeedId: new Uint8Array(32),
+          quoteFeedId: new Uint8Array(32),
+          lambdaBps: 0,
+          adjustmentCapNad: 0,
+          maxAgeSeconds: 0,
+          maxAgeSlots: 0,
+          maxConfidenceBps: 0,
+          maxPublishSkewSeconds: 0,
+        }),
         accounts: {
           market,
           owner,
@@ -1150,7 +1283,6 @@ export async function graduateToDuskMarket(params: {
     if (burnSig) lastSig = burnSig;
   } else {
     // Market already seeded earlier — still ensure platform holds no claimable srLP.
-    const srlpMint = asPubkey(marketAccount.srlpMint);
     const ownerSrlp = getAssociatedTokenAddressSync(
       srlpMint,
       owner,
