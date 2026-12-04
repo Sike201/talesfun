@@ -6,7 +6,6 @@ import {
   WalletProvider,
 } from "@solana/wallet-adapter-react";
 import { WalletModalProvider } from "@solana/wallet-adapter-react-ui";
-import { publicWsEndpoint } from "@/lib/publicRpcEndpoint";
 
 interface Props {
   children: ReactNode;
@@ -19,7 +18,9 @@ const WalletContextProvider: FC<Props> = ({ children, endpoint }) => {
   const config = useMemo(
     () => ({
       commitment: "confirmed" as const,
-      wsEndpoint: publicWsEndpoint(),
+      // A 429 must not immediately fire another request. The public cluster
+      // websocket is not used; log subscriptions cannot carry the server RPC key.
+      disableRetryOnRateLimit: true,
     }),
     []
   );

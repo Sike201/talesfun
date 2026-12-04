@@ -63,19 +63,30 @@ export async function fetchNewChainTrades(
   }
   if (fresh.size === 0) return [];
 
-  const parsed = await Promise.all(
-    [...fresh.keys()].map(async signature => {
-      try {
-        const tx = await connection.getParsedTransaction(signature, {
-          commitment: "confirmed",
-          maxSupportedTransactionVersion: 0,
-        });
-        return { signature, tx, blockTime: fresh.get(signature) ?? null };
-      } catch {
-        return { signature, tx: null, blockTime: fresh.get(signature) ?? null };
-      }
-    })
-  );
+  const signatures = [...fresh.keys()];
+  const parsed: {
+    signature: string;
+    tx: Awaited<ReturnType<Connection["getParsedTransaction"]>>;
+    blockTime: number | null;
+  }[] = [];
+  const concurrency = 3;
+  for (let i = 0; i < signatures.length; i += concurrency) {
+    const batch = signatures.slice(i, i + concurrency);
+    const rows = await Promise.all(
+      batch.map(async signature => {
+        try {
+          const tx = await connection.getParsedTransaction(signature, {
+            commitment: "confirmed",
+            maxSupportedTransactionVersion: 0,
+          });
+          return { signature, tx, blockTime: fresh.get(signature) ?? null };
+        } catch {
+          return { signature, tx: null, blockTime: fresh.get(signature) ?? null };
+        }
+      })
+    );
+    parsed.push(...rows);
+  }
 
   const rows: LiveChainTrade[] = [];
   for (const item of parsed) {

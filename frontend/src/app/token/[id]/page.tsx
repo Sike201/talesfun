@@ -16,7 +16,6 @@ import {
 import {
   applyTokenMarketCapUsd,
   getReadOnlyProgram,
-  getSolVaultPDA,
   getTokenStatePDA,
   tokenStateToToken,
   hasRealOmnipairPoolOnChain,
@@ -540,7 +539,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     void pullChain().catch(() => {});
     const timer = window.setInterval(() => {
       void pullChain().catch(() => {});
-    }, 1000);
+    }, 8000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -999,7 +998,8 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
   }, [token?.mint, connection]);
 
   // Confirmed signatures on the curve vault (and the Dusk market, once linked).
-  // This is what makes other people's fills show up without waiting on the indexer.
+  // A few seconds is enough for the activity list. A 1s poll, plus a public
+  // websocket, is what produced the 429 retry loop.
   useEffect(() => {
     if (!token?.mint || isDemoMarketMint(token.mint)) return;
     const mint = token.mint;
@@ -1007,22 +1007,17 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     let cancelled = false;
     let busy = false;
     const known = new Set<string>();
-    const queued: string[] = [];
 
-    const tick = async (hint?: string) => {
-      if (cancelled) return;
-      if (hint) queued.push(hint);
-      if (busy) return;
+    const tick = async () => {
+      if (cancelled || busy) return;
       busy = true;
       try {
-        const hints = queued.splice(0, queued.length);
         const rows = await fetchNewChainTrades(
           connection,
           mint,
           market,
           known,
-          known.size === 0 ? 25 : 8,
-          hints
+          8
         );
         if (cancelled || rows.length === 0) return;
         for (const row of rows) known.add(row.signature);
@@ -1075,48 +1070,17 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         /* the next tick retries */
       } finally {
         busy = false;
-        if (!cancelled && queued.length > 0) void tick();
       }
     };
 
     void tick();
     const timer = window.setInterval(() => {
       void tick();
-    }, 1000);
-
-    const logsSubs: number[] = [];
-    const watch = (address: PublicKey) => {
-      try {
-        logsSubs.push(
-          connection.onLogs(
-            address,
-            (info) => {
-              if (info.err) return;
-              void tick(info.signature);
-            },
-            "confirmed"
-          )
-        );
-      } catch {
-        /* HTTP poll above still runs if the websocket is down */
-      }
-    };
-    const [vault] = getSolVaultPDA(new PublicKey(mint));
-    watch(vault);
-    if (market && market !== PublicKey.default.toBase58()) {
-      try {
-        watch(new PublicKey(market));
-      } catch {
-        /* a bad pool id still leaves the vault subscription and the poll */
-      }
-    }
+    }, 8000);
 
     return () => {
       cancelled = true;
       window.clearInterval(timer);
-      for (const sub of logsSubs) {
-        void connection.removeOnLogsListener(sub);
-      }
     };
   }, [connection, token?.mint, token?.gammPool]);
 
