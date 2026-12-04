@@ -27,6 +27,7 @@ const nextConfig: NextConfig = {
       { protocol: "https", hostname: "**.ipfs.nftstorage.link" },
       { protocol: "https", hostname: "cloudflare-ipfs.com" },
       { protocol: "https", hostname: "**.pinata.cloud" },
+      { protocol: "https", hostname: "**.mypinata.cloud" },
     ],
   },
   // Silence Turbopack warning — no custom webpack config needed

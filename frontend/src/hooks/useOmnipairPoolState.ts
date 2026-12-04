@@ -1,11 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import {
   fetchOmnipairPoolSnapshotCached,
   type OmnipairPoolSnapshot,
 } from "@/lib/omnipairPoolState";
+import { readCachedPool, writeCachedPool } from "@/lib/viewCache";
 
 const POLL_MS = 20_000;
 
@@ -30,6 +31,8 @@ export function useOmnipairPoolState(params: {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const mounted = useRef(true);
+  const snapshotRef = useRef<OmnipairPoolSnapshot | null>(null);
+  snapshotRef.current = snapshot;
 
   const pairAddress = params.pairAddress?.trim() || null;
   const projectMint = params.projectMint?.trim() || null;
@@ -42,7 +45,7 @@ export function useOmnipairPoolState(params: {
       setLoading(false);
       return;
     }
-    setLoading(true);
+    if (!snapshotRef.current) setLoading(true);
     setError(null);
     const res = await fetchOmnipairPoolSnapshotCached(
       connection,
@@ -53,9 +56,12 @@ export function useOmnipairPoolState(params: {
     if (!mounted.current) return;
     if (res.ok) {
       setSnapshot(res.data);
+      writeCachedPool(res.data);
       setError(null);
-    } else {
+    } else if (!snapshotRef.current) {
       setSnapshot(null);
+      setError(res.message);
+    } else {
       setError(res.message);
     }
     setLoading(false);
@@ -67,6 +73,15 @@ export function useOmnipairPoolState(params: {
       mounted.current = false;
     };
   }, []);
+
+  useLayoutEffect(() => {
+    if (!pairAddress || !projectMint) return;
+    const cached = readCachedPool(pairAddress, projectMint);
+    if (cached) {
+      snapshotRef.current = cached;
+      setSnapshot(cached);
+    }
+  }, [pairAddress, projectMint]);
 
   useEffect(() => {
     void refresh();

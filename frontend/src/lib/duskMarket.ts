@@ -118,7 +118,12 @@ export async function fetchOwnerDuskLeveragePositions(params: {
     (market.debt as { baseBorrowIndexNad?: { toString(): string } })
       .baseBorrowIndexNad?.toString?.() ?? "1000000000"
   );
-  const all = await dusk.program.account.leveragePosition.all();
+  // Owner is the first field (offset 8) and market is the next pubkey (offset 40).
+  // A full program scan waits on every leverage account on Dusk.
+  const all = await dusk.program.account.leveragePosition.all([
+    { memcmp: { offset: 8, bytes: owner.toBase58() } },
+    { memcmp: { offset: 40, bytes: snapshot.pair.toBase58() } },
+  ]);
   const rows: OwnerDuskLeverageRow[] = [];
   const seizedPositionIds: string[] = [];
   for (const p of all) {
@@ -326,9 +331,9 @@ export async function fetchDuskPoolSnapshot(
     }
 
     const [baseBal, quoteBal, lpSupply] = await Promise.all([
-      connection.getTokenAccountBalance(baseVault, "confirmed"),
-      connection.getTokenAccountBalance(quoteVault, "confirmed"),
-      connection.getTokenSupply(srlpMint, "confirmed"),
+      connection.getTokenAccountBalance(baseVault, "processed"),
+      connection.getTokenAccountBalance(quoteVault, "processed"),
+      connection.getTokenSupply(srlpMint, "processed"),
     ]);
 
     const reserveProjectRaw = projectIsBase ? baseBal.value.amount : quoteBal.value.amount;

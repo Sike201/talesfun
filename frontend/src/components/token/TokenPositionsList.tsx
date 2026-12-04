@@ -13,7 +13,7 @@ import { NATIVE_MINT } from "@solana/spl-token";
 import { ChevronDown } from "lucide-react";
 import toast from "react-hot-toast";
 import type { Trade } from "@/types";
-import { cn, formatNumber, formatUSD, shortenAddress } from "@/lib/utils";
+import { cn, formatNumber, formatUSD, shortenAddress, solscanTxUrl } from "@/lib/utils";
 import { OmnipairSideCoin } from "@/components/ui/OmnipairSideIcons";
 import {
   dismissOpenPosition,
@@ -805,26 +805,40 @@ export default function TokenPositionsList({
       const duskRow = duskMarket || p.protocol === "dusk";
       const card = duskQuotes[p.id];
       if (duskRow) {
-        // Stored margin/leverage is not the position. Wait for the PDA quote.
         if (!p.positionId) continue;
-        if (card == null) {
+        if (card != null && card.quotedFrom === "pda") {
+          const liveValueUsd = Math.max(
+            0,
+            card.receiveSymbol === "SOL"
+              ? card.receiveUi * usd
+              : card.receiveUi * spotSol * usd
+          );
+          const liveSizeUsd =
+            card.collateralSymbol === "SOL"
+              ? card.collateralUi * usd
+              : card.collateralUi * spotSol * usd;
+          value += liveValueUsd;
+          pnl += card.realizedPnlUsd;
+          exposure += liveSizeUsd > 0 ? liveSizeUsd : liveValueUsd;
+          priced += 1;
+          continue;
+        }
+        // Mark from collateral and debt now. The PDA quote replaces this.
+        if (!(spotSol > 0) || !(p.collateralRaw || p.marginUi > 0)) {
           waiting += 1;
           continue;
         }
-        if (card.quotedFrom !== "pda") continue;
-        const liveValueUsd = Math.max(
-          0,
-          card.receiveSymbol === "SOL"
-            ? card.receiveUi * usd
-            : card.receiveUi * spotSol * usd
-        );
-        const liveSizeUsd =
-          card.collateralSymbol === "SOL"
-            ? card.collateralUi * usd
-            : card.collateralUi * spotSol * usd;
-        value += liveValueUsd;
-        pnl += card.realizedPnlUsd;
-        exposure += liveSizeUsd > 0 ? liveSizeUsd : liveValueUsd;
+        const marked = executableTradePnlUsd({
+          pos: p,
+          onChain: null,
+          snapshot: omnipairPoolSnapshot,
+          spotSol,
+          solUsd: usd,
+          totalSupply: supply,
+        });
+        value += marked.markUsd;
+        pnl += marked.pnlUsd;
+        exposure += Math.max(marked.markUsd, tradeExposureUsd(p));
         priced += 1;
         continue;
       }
@@ -1253,7 +1267,11 @@ export default function TokenPositionsList({
     const quoteCard = duskQuotes[p.id];
     const live =
       duskRow && quoteCard?.quotedFrom === "pda" ? quoteCard : undefined;
-    const duskPending = duskRow && Boolean(p.positionId) && quoteCard == null;
+    const duskPending =
+      duskRow &&
+      Boolean(p.positionId) &&
+      quoteCard == null &&
+      !(spotSol > 0 && Boolean(p.collateralRaw || p.marginUi > 0));
     const duskQuote = live ?? null;
     const clearMargin = marginToClear(p, duskQuote);
     const clearUnit = p.direction === "long" ? "SOL" : ticker;
@@ -2014,7 +2032,7 @@ export default function TokenPositionsList({
                     </button>
                   ) : t.txSignature ? (
                     <a
-                      href={`https://solscan.io/tx/${t.txSignature}?cluster=devnet`}
+                      href={solscanTxUrl(t.txSignature)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="hidden justify-self-end font-mono text-[10px] text-white/30 hover:text-white/60 sm:block"

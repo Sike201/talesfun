@@ -309,7 +309,7 @@ export default function TokenCandlestickChart({
 
     const chart = createChart(el, {
       layout: {
-        background: { type: ColorType.Solid, color: "transparent" },
+        background: { type: ColorType.Solid, color: "#0a0a0a" },
         textColor: "rgba(255,255,255,0.38)",
         fontFamily:
           'var(--font-geist), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',

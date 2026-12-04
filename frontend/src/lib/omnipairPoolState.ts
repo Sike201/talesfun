@@ -324,22 +324,24 @@ export async function fetchOmnipairPoolSnapshot(
     return { ok: false, message: "Invalid pair or mint address" };
   }
 
-  const { resolveDuskProgramId } = await import("./duskProgramId");
-  const duskProgramId = new PublicKey(resolveDuskProgramId());
-  const duskDeployed = await connection.getAccountInfo(duskProgramId, "confirmed");
-  if (duskDeployed?.executable) {
-    try {
-      const { fetchDuskPoolSnapshot } = await import("./duskMarket");
-      const duskRes = await fetchDuskPoolSnapshot(
-        connection,
-        pairAddress,
-        projectMintAddress,
-        walletPubkey
-      );
-      if (duskRes.ok) return duskRes;
-      // Dusk program may be deployed while this pair is still Omnipair V1.
-    } catch {
-      // Fall through to V1.
+  // The old path asked the RPC whether the Dusk program exists before reading
+  // the market. On this deployment Dusk is the market, so that round trip
+  // only delayed the first paint.
+  const requireDusk = process.env.NEXT_PUBLIC_REQUIRE_DUSK === "1";
+  try {
+    const { fetchDuskPoolSnapshot } = await import("./duskMarket");
+    const duskRes = await fetchDuskPoolSnapshot(
+      connection,
+      pairAddress,
+      projectMintAddress,
+      walletPubkey
+    );
+    if (duskRes.ok) return duskRes;
+    if (requireDusk) return duskRes;
+  } catch (e) {
+    if (requireDusk) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return { ok: false, message: msg || "Failed to load Dusk market" };
     }
   }
 

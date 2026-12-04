@@ -39,18 +39,16 @@ export function extractIpfsPath(uri: string): string | null {
 
 export function pinataDedicatedGatewayHost(): string {
   const domain =
-    process.env.PINATA_GATEWAY_DOMAIN?.trim() || "gray-electric-tarsier-54";
+    process.env.NEXT_PUBLIC_PINATA_GATEWAY_DOMAIN?.trim() ||
+    process.env.PINATA_GATEWAY_DOMAIN?.trim() ||
+    "gray-electric-tarsier-54";
   return `${domain}.mypinata.cloud`;
 }
 
-/** Preferred public URL for a CID (dedicated Pinata gateway when available). */
+/** Dedicated Pinata CDN. The browser loads this directly; /api/media only proxies as a fallback. */
 export function ipfsHttpsUrl(cidOrPath: string): string {
   const path = cidOrPath.replace(/^\//, "");
-  if (typeof window === "undefined") {
-    return `https://${pinataDedicatedGatewayHost()}/ipfs/${path}`;
-  }
-  // Browser: go through our proxy so restricted gateways stay authenticated
-  return `/api/media?cid=${encodeURIComponent(path)}`;
+  return `https://${pinataDedicatedGatewayHost()}/ipfs/${path}`;
 }
 
 /** Turn ipfs:// or gateway URLs into a displayable https / proxy URL. */

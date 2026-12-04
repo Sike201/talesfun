@@ -967,6 +967,8 @@ html body:has([data-tales-page]) .wallet-adapter-button-trigger {
   padding: 0.7rem 0.25rem;
   border-top: none;
   font-size: 0.8rem;
+  /* New rows otherwise composite on the browser's white canvas for a frame. */
+  background-color: #0a0a0a;
 }
 
 [data-tales-page] .token-trade-row + .token-trade-row {

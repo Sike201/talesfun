@@ -52,20 +52,20 @@ function activityLabel(trade: Trade): string {
   }
 }
 
-function activityIconSrc(type: TradeActivityType): string {
+function activityIconKind(type: TradeActivityType): "borrow" | "leverage" | "swap" {
   switch (type) {
     case "borrow":
     case "close_borrow":
     case "repay":
-      return "/icons/omnipair/tab-borrow.svg";
+      return "borrow";
     case "long":
     case "short":
     case "close_long":
     case "close_short":
     case "liquidate":
-      return "/icons/omnipair/tab-leverage.svg";
+      return "leverage";
     default:
-      return "/icons/omnipair/tab-swap.svg";
+      return "swap";
   }
 }
 
@@ -91,22 +91,23 @@ function activityTone(type: TradeActivityType): string {
 }
 
 function ActivityIcon({ type }: { type: TradeActivityType }) {
-  const src = activityIconSrc(type);
+  const kind = activityIconKind(type);
+  // Inline so the glyph paints with the row. A masked image first draws as a
+  // solid light square, which reads as a white flash on a new fill.
   return (
-    <span
+    <svg
+      viewBox="0 0 24 24"
       aria-hidden
-      className="inline-block size-[11px] shrink-0 bg-current"
-      style={{
-        WebkitMaskImage: `url(${src})`,
-        maskImage: `url(${src})`,
-        WebkitMaskSize: "contain",
-        maskSize: "contain",
-        WebkitMaskRepeat: "no-repeat",
-        maskRepeat: "no-repeat",
-        WebkitMaskPosition: "center",
-        maskPosition: "center",
-      }}
-    />
+      className="size-[11px] shrink-0 fill-current"
+    >
+      {kind === "borrow" ? (
+        <path d="M12,2c1.105,0 2,0.895 2,2v2.263l2.891,-1.927c0.918,-0.589 2.139,-0.334 2.744,0.574c0.605,0.908 0.371,2.133 -0.526,2.754l-5.963,3.976c-0.324,0.227 -0.719,0.36 -1.146,0.36c-0.426,0 -0.821,-0.133 -1.146,-0.36l-5.963,-3.976c-0.897,-0.621 -1.131,-1.846 -0.526,-2.754c0.605,-0.908 1.826,-1.163 2.744,-0.574l2.891,1.927v-2.263c0,-1.105 0.895,-2 2,-2zM4.365,21.09c-0.605,-0.908 -0.371,-2.133 0.526,-2.754l6,-4c0.343,-0.22 0.729,-0.322 1.109,-0.317c0.38,-0.006 0.766,0.096 1.109,0.317l6,4c0.897,0.621 1.131,1.846 0.526,2.754c-0.605,0.908 -1.826,1.163 -2.744,0.574l-4.337,-2.891l0.001,0.001c-0.336,-0.224 -0.774,-0.224 -1.11,0l0.001,-0.001l-4.337,2.891c-0.918,0.589 -2.139,0.334 -2.744,-0.574z" />
+      ) : kind === "leverage" ? (
+        <path d="M2.512,13.303c-0.722,-0.825 -0.645,-2.077 0.172,-2.808l8,-7c0.382,-0.327 0.851,-0.484 1.317,-0.48c0.466,-0.004 0.935,0.154 1.317,0.48l8,7c0.817,0.731 0.893,1.983 0.172,2.808c-0.722,0.825 -1.973,0.915 -2.805,0.202l-6.025,-5.272c-0.377,-0.329 -0.939,-0.329 -1.316,0l-6.025,5.272c-0.833,0.713 -2.084,0.622 -2.805,-0.202zM8,17c0,-2.209 1.791,-4 4,-4c2.209,0 4,1.791 4,4c0,2.209 -1.791,4 -4,4c-2.209,0 -4,-1.791 -4,-4z" />
+      ) : (
+        <path d="M2.75,4.5c0.834,-0.695 2.071,-0.598 2.786,0.22l5,6c0.3,0.378 0.441,0.832 0.433,1.28c0.008,0.448 -0.133,0.902 -0.433,1.28l-5,6c-0.715,0.817 -1.951,0.915 -2.786,0.22c-0.834,-0.695 -0.961,-1.929 -0.286,-2.78l3.401,-4.082l-0.002,0.002c0.309,-0.371 0.309,-0.909 0,-1.28l0.002,0.002l-3.401,-4.082c-0.675,-0.851 -0.548,-2.084 0.286,-2.78zM21.25,4.5c0.834,0.695 0.961,1.929 0.286,2.78l-3.401,4.082l0.002,-0.002c-0.309,0.371 -0.309,0.909 0,1.28l-0.002,-0.002l3.401,4.082c0.675,0.851 0.548,2.084 -0.286,2.78c-0.834,0.695 -2.071,0.598 -2.786,-0.22l-5,-6c-0.3,-0.378 -0.441,-0.832 -0.433,-1.28c-0.008,-0.448 0.133,-0.902 0.433,-1.28l5,-6c0.715,-0.817 1.951,-0.915 2.786,-0.22z" />
+      )}
+    </svg>
   );
 }
 
@@ -238,7 +239,7 @@ export default function TokenGraduatedActivity({
                 ? matchOpenPosition(trade, myOpen)
                 : null;
             return (
-              <div key={trade.id} className="token-trade-row">
+              <div key={trade.txSignature || trade.id} className="token-trade-row">
                 <span className="tabular-nums text-white/45">
                   {formatActivityTime(trade.timestamp)}
                 </span>

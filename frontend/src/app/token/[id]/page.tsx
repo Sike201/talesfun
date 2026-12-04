@@ -1,11 +1,13 @@
 "use client";
 
-import { use, useState, useEffect, useMemo, useRef } from "react";
+import { use, useState, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useSearchParams } from "next/navigation";
 import Image from "next/image";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { PublicKey } from "@solana/web3.js";
 import { DEMO_TOKEN, isDemoMarketMint } from "@/lib/demoMarket";
+import { tokenMediaSrc } from "@/lib/tokenMedia";
+import { readCachedToken, writeCachedToken } from "@/lib/viewCache";
 import {
   formatUSD, formatNumber, shortenAddress, calcBondingCurveProgress,
   formatSolPerTokenPrice,
@@ -302,6 +304,15 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
   walletLogRef.current = connectedWallet?.toBase58() ?? null;
   const [token, setToken] = useState<Token | null>(null);
 
+  useLayoutEffect(() => {
+    const cached = readCachedToken(id);
+    if (cached) setToken(cached);
+  }, [id]);
+
+  useEffect(() => {
+    if (token) writeCachedToken(token);
+  }, [token]);
+
   useEffect(() => {
     const onRequestClose = (ev: Event) => {
       const detail = (ev as CustomEvent<{ mint?: string; positionId?: string }>)
@@ -555,7 +566,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
   );
   const {
     snapshot: omnipairSnapshot,
-    loading: omnipairPoolLoading,
     error: omnipairPoolError,
   } = useOmnipairPoolState({
     pairAddress: token?.gammPool,
@@ -1228,10 +1238,10 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         <header className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex gap-3.5">
             <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-full bg-white/[0.06]">
-              {metadataPending && !token.imageUrl?.trim() ? (
+              {metadataPending && !tokenMediaSrc(token.imageUrl) ? (
                 <div className="absolute inset-0 animate-pulse bg-zinc-800/80" aria-hidden />
-              ) : token.imageUrl?.trim() ? (
-                <Image src={token.imageUrl} alt={token.name} fill className="object-cover" unoptimized />
+              ) : tokenMediaSrc(token.imageUrl) ? (
+                <Image src={tokenMediaSrc(token.imageUrl)!} alt={token.name} fill className="object-cover" unoptimized />
               ) : (
                 <div className="absolute inset-0 flex items-center justify-center text-lg font-semibold text-white/45">
                   {token.ticker.slice(0, 2).toUpperCase()}
@@ -1252,7 +1262,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                   <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-white/45">
                     Demo
                   </span>
-                ) : omnipairSpotLive ? (
+                ) : omnipairPoolLive ? (
                   <span className="inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-white/55">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
@@ -1261,10 +1271,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                       className="h-3.5 w-3.5"
                     />
                     Omnipair
-                  </span>
-                ) : omnipairPoolLive && omnipairPoolLoading ? (
-                  <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-white/45">
-                    Loading pool…
                   </span>
                 ) : (
                   <span className="rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-200/80">
@@ -1418,7 +1424,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
               </div>
             </div>
 
-            {railView === "trade" ? (
+            <div className={railView === "trade" ? undefined : "hidden"}>
               <TradingInterface
                 token={token}
                 spotPriceSol={
@@ -1431,39 +1437,41 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                 omnipairPoolSnapshot={
                   omnipairPoolLive ? omnipairSnapshot ?? null : null
                 }
-                poolResolving={
-                  omnipairPoolLive &&
-                  (omnipairPoolLoading || !omnipairSpotLive)
-                }
+                poolResolving={omnipairPoolLive && !omnipairSpotLive}
                 initialMode={tradingInitialMode}
                 initialLeverageDirection={tradingLeverageDir}
               />
-            ) : (
-              <div className="rounded-2xl border border-white/[0.08] bg-[#111111] p-3.5">
-                <TokenPositionsList
-                  mint={token.mint}
-                  ticker={token.ticker}
-                  imageUrl={token.imageUrl}
-                  totalSupply={displaySupplyUi}
-                  trades={trades}
-                  spotSol={
-                    omnipairPoolLive &&
-                    omnipairSnapshot &&
-                    omnipairSnapshot.spotPriceSol > 0
-                      ? omnipairSnapshot.spotPriceSol
-                      : displayPriceSol
-                  }
-                  solUsd={solUsd}
-                  connectedWallet={connectedWallet?.toBase58() ?? null}
-                  omnipairPoolSnapshot={
-                    omnipairPoolLive ? omnipairSnapshot ?? null : null
-                  }
-                  onCountChange={setOpenPositionsCount}
-                  pendingClosePositionId={pendingClosePositionId}
-                  onPendingCloseConsumed={() => setPendingClosePositionId(null)}
-                />
-              </div>
-            )}
+            </div>
+            <div
+              className={
+                railView === "positions"
+                  ? "rounded-2xl border border-white/[0.08] bg-[#111111] p-3.5"
+                  : "hidden"
+              }
+            >
+              <TokenPositionsList
+                mint={token.mint}
+                ticker={token.ticker}
+                imageUrl={tokenMediaSrc(token.imageUrl) ?? token.imageUrl}
+                totalSupply={displaySupplyUi}
+                trades={trades}
+                spotSol={
+                  omnipairPoolLive &&
+                  omnipairSnapshot &&
+                  omnipairSnapshot.spotPriceSol > 0
+                    ? omnipairSnapshot.spotPriceSol
+                    : displayPriceSol
+                }
+                solUsd={solUsd}
+                connectedWallet={connectedWallet?.toBase58() ?? null}
+                omnipairPoolSnapshot={
+                  omnipairPoolLive ? omnipairSnapshot ?? null : null
+                }
+                onCountChange={setOpenPositionsCount}
+                pendingClosePositionId={pendingClosePositionId}
+                onPendingCloseConsumed={() => setPendingClosePositionId(null)}
+              />
+            </div>
 
             {/* Wallet balance strip removed — balances are shown inline inside Swap/Borrow/Leverage */}
 
@@ -1574,10 +1582,10 @@ function BondingPhasePage({
         <header className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex gap-3.5">
             <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-full bg-white/[0.06]">
-              {metadataPending && !token.imageUrl?.trim() ? (
+              {metadataPending && !tokenMediaSrc(token.imageUrl) ? (
                 <div className="absolute inset-0 animate-pulse bg-zinc-800/80" aria-hidden />
-              ) : token.imageUrl?.trim() ? (
-                <Image src={token.imageUrl} alt={token.name} fill className="object-cover" unoptimized />
+              ) : tokenMediaSrc(token.imageUrl) ? (
+                <Image src={tokenMediaSrc(token.imageUrl)!} alt={token.name} fill className="object-cover" unoptimized />
               ) : (
                 <div className="absolute inset-0 flex items-center justify-center text-lg font-semibold text-white/45">
                   {token.ticker.slice(0, 2).toUpperCase()}
