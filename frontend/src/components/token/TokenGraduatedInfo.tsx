@@ -1,16 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { Copy, CheckCircle2, ArrowUpRight, ExternalLink } from "lucide-react";
 import Link from "next/link";
-import { useConnection } from "@solana/wallet-adapter-react";
-import { PublicKey } from "@solana/web3.js";
 import type { Token } from "@/types";
 import type { OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import {
   formatPairAge,
   formatUSD,
   shortenAddress,
+  solscanAccountUrl,
 } from "@/lib/utils";
 import { websiteHref, websiteLabel, xHandle, xProfileUrl } from "@/lib/socialLinks";
 
@@ -47,13 +46,11 @@ export default function TokenGraduatedInfo({
   showCreatorFees = false,
   metadataPending,
 }: Props) {
-  const { connection } = useConnection();
   const about = String(token.about || token.description || "").trim();
   const xUrl = xProfileUrl(token.twitter);
   const handle = xHandle(token.twitter);
   const siteUrl = websiteHref(token.website);
   const pair = omnipairSnapshot?.pair.toBase58();
-  const [pairCreatedAt, setPairCreatedAt] = useState<Date | null>(null);
 
   const pooled = useMemo(() => {
     if (!omnipairSnapshot) return null;
@@ -72,45 +69,6 @@ export default function TokenGraduatedInfo({
       solUsd != null && Number.isFinite(solUi) ? solUi * solUsd : null;
     return { tokenUi, solUi, tokenUsd, solUsdVal };
   }, [omnipairSnapshot, solUsd]);
-
-  useEffect(() => {
-    if (!pair) {
-      setPairCreatedAt(null);
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      try {
-        const pairPk = new PublicKey(pair);
-        let before: string | undefined;
-        let oldestBlockTime: number | null = null;
-        // Walk back a few pages; new demo pools are tiny.
-        for (let page = 0; page < 6; page++) {
-          const sigs = await connection.getSignaturesForAddress(pairPk, {
-            limit: 1000,
-            ...(before ? { before } : {}),
-          });
-          if (cancelled || sigs.length === 0) break;
-          const last = sigs[sigs.length - 1]!;
-          if (typeof last.blockTime === "number") {
-            oldestBlockTime = last.blockTime;
-          }
-          if (sigs.length < 1000) break;
-          before = last.signature;
-        }
-        if (!cancelled && oldestBlockTime != null) {
-          setPairCreatedAt(new Date(oldestBlockTime * 1000));
-        } else if (!cancelled) {
-          setPairCreatedAt(token.createdAt);
-        }
-      } catch {
-        if (!cancelled) setPairCreatedAt(token.createdAt);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [pair, connection, token.createdAt]);
 
   return (
     <section className="token-info">
@@ -142,7 +100,7 @@ export default function TokenGraduatedInfo({
             <div className="token-info-row">
               <dt>Pair created</dt>
               <dd className="text-sm font-semibold tabular-nums text-white">
-                {pairCreatedAt ? formatPairAge(pairCreatedAt) : "…"}
+                {formatPairAge(token.createdAt)}
               </dd>
             </div>
             <div className="token-info-row token-info-row--pool">
@@ -171,7 +129,7 @@ export default function TokenGraduatedInfo({
               <dt>Pool</dt>
               <dd>
                 <a
-                  href={`https://solscan.io/account/${pair}?cluster=devnet`}
+                  href={solscanAccountUrl(pair)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 text-sm font-medium text-[#c8e6ff] hover:text-white"

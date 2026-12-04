@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { serverRpcUrl } from "@/lib/serverRpc";
+import { rpcGateway } from "@/lib/rpcGateway";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -25,7 +25,9 @@ function allowedBrowserOrigin(req: NextRequest): boolean {
 }
 
 /**
- * Browser RPC proxy. The upstream URL (and any API key) stays in `SOLANA_RPC_URL`.
+ * Browser RPC gateway. The upstream URL (and any API key) stays in `SOLANA_RPC_URL`.
+ * Identical reads are coalesced and cached here so every visitor does not open
+ * their own Helius connection.
  */
 export async function POST(req: NextRequest) {
   if (!allowedBrowserOrigin(req)) {
@@ -46,28 +48,17 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Expected JSON-RPC" }, { status: 400 });
   }
 
-  const upstream = serverRpcUrl();
-  let res: Response;
+  let handled: { status: number; body: string };
   try {
-    res = await fetch(upstream, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body,
-      cache: "no-store",
-      redirect: "manual",
-    });
+    handled = await rpcGateway().handle(body);
   } catch {
     return NextResponse.json({ error: "RPC upstream failed" }, { status: 502 });
   }
 
-  if (res.status >= 300 && res.status < 400) {
-    return NextResponse.json({ error: "RPC upstream redirect" }, { status: 502 });
-  }
-
-  return new NextResponse(res.body, {
-    status: res.status,
+  return new NextResponse(handled.body, {
+    status: handled.status,
     headers: {
-      "content-type": res.headers.get("content-type") || "application/json",
+      "content-type": "application/json",
       "cache-control": "no-store",
     },
   });

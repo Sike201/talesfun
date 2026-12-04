@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
-import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { cronRequestAuthorized } from "@/lib/cronAuth";
-import { serverRpcUrl } from "@/lib/serverRpc";
+import { getServerConnection } from "@/lib/serverConnection";
 import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { sendOmnipairSwapTx } from "@/lib/omnipairSwap";
 import {
@@ -41,7 +41,7 @@ export async function GET(request: NextRequest) {
   }
 
   const mint = new PublicKey(mintStr);
-  const connection = new Connection(serverRpcUrl(), "confirmed");
+  const connection = getServerConnection();
   const program = getReadOnlyProgram(connection);
   const [pda] = getTokenStatePDA(mint);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

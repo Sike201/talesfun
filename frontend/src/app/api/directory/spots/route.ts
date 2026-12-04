@@ -1,19 +1,23 @@
-import { Connection, PublicKey } from "@solana/web3.js";
+import { PublicKey } from "@solana/web3.js";
 import { mintsOnThisCluster } from "@/lib/clusterMints";
 import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { supabase } from "@/lib/supabase";
-import { serverRpcUrl } from "@/lib/serverRpc";
+import { getServerConnection } from "@/lib/serverConnection";
 
 export const dynamic = "force-dynamic";
 
-/** Higher concurrency — each snapshot is independent RPC. */
-const SPOT_CONCURRENCY = 12;
+/** A few at a time. The RPC gateway still serializes the upstream calls. */
+const SPOT_CONCURRENCY = 3;
 const DEFAULT_PK = PublicKey.default.toBase58();
 /** Cap priced markets so cold starts stay under ~1s. */
 const MAX_SPOTS = 40;
+const SPOTS_TTL_MS = 60_000;
 
-function rpcConnection(): Connection {
-  return new Connection(serverRpcUrl(), "confirmed");
+let spotsCache: { at: number; body: unknown } | null = null;
+let spotsFlight: Promise<unknown> | null = null;
+
+function rpcConnection() {
+  return getServerConnection();
 }
 
 /**
@@ -21,7 +25,7 @@ function rpcConnection(): Connection {
  * Live Omnipair/Dusk mid for graduated Supabase rows with a real gamm_pool.
  * Skips chain GPA (slow) — indexer already stores linked pool addresses.
  */
-export async function GET() {
+async function loadSpots() {
   try {
     const connection = rpcConnection();
     const sbRes = await supabase
@@ -83,19 +87,32 @@ export async function GET() {
       )
     );
 
-    return Response.json({
+    return {
       byMint,
       graduated: targets.length,
       priced: Object.keys(byMint).length,
-    });
+    };
   } catch (error) {
-    return Response.json(
-      {
-        error: "Failed to load directory spots",
-        details: String(error),
-        byMint: {},
-      },
-      { status: 500 }
-    );
+    return {
+      error: "Failed to load directory spots",
+      details: String(error),
+      byMint: {},
+    };
   }
+}
+
+export async function GET() {
+  if (spotsCache && Date.now() - spotsCache.at < SPOTS_TTL_MS) {
+    return Response.json(spotsCache.body);
+  }
+  if (!spotsFlight) {
+    spotsFlight = loadSpots().finally(() => {
+      spotsFlight = null;
+    });
+  }
+  const body = await spotsFlight;
+  if (body && typeof body === "object" && !("error" in body)) {
+    spotsCache = { at: Date.now(), body };
+  }
+  return Response.json(body);
 }

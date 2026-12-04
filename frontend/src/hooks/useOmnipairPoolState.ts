@@ -8,8 +8,6 @@ import {
 } from "@/lib/omnipairPoolState";
 import { readCachedPool, writeCachedPool } from "@/lib/viewCache";
 
-const POLL_MS = 20_000;
-
 export type UseOmnipairPoolStateResult = {
   snapshot: OmnipairPoolSnapshot | null;
   loading: boolean;
@@ -86,12 +84,6 @@ export function useOmnipairPoolState(params: {
   useEffect(() => {
     void refresh();
   }, [refresh]);
-
-  useEffect(() => {
-    if (!enabled) return;
-    const t = setInterval(() => void refresh(), POLL_MS);
-    return () => clearInterval(t);
-  }, [enabled, refresh]);
 
   useEffect(() => {
     const onTrade = () => void refresh();

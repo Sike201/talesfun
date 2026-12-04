@@ -1,15 +1,13 @@
 "use client";
 
-import { useConnection } from "@solana/wallet-adapter-react";
 import { useEffect, useState } from "react";
-import { getCachedSplMintHolderCount } from "@/lib/tokenHolderCount";
+import { fetchHolderSnapshot } from "@/lib/holderApi";
 
 export function useMintHolderCount(
   mint: string | undefined,
   enabled = true,
   excludeOwners: string[] = []
 ) {
-  const { connection } = useConnection();
   const [count, setCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const excludeKey = excludeOwners.join(",");
@@ -25,11 +23,9 @@ export function useMintHolderCount(
     setLoading(true);
     setCount(null);
 
-    void getCachedSplMintHolderCount(connection, mint.trim(), {
-      excludeOwners,
-    })
-      .then((n) => {
-        if (!cancelled) setCount(n);
+    void fetchHolderSnapshot(mint.trim(), excludeOwners)
+      .then((snap) => {
+        if (!cancelled) setCount(snap.totalCount);
       })
       .catch(() => {
         if (!cancelled) setCount(null);
@@ -43,7 +39,7 @@ export function useMintHolderCount(
     };
     // excludeKey captures excludeOwners content without referential churn
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connection, mint, enabled, excludeKey]);
+  }, [mint, enabled, excludeKey]);
 
   return { count, loading };
 }

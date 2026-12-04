@@ -3,7 +3,7 @@
 import { use, useState, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useSearchParams } from "next/navigation";
 import Image from "next/image";
-import { useConnection, useWallet } from "@solana/wallet-adapter-react";
+import { useWallet } from "@solana/wallet-adapter-react";
 import { PublicKey } from "@solana/web3.js";
 import { DEMO_TOKEN, isDemoMarketMint } from "@/lib/demoMarket";
 import { tokenMediaSrc } from "@/lib/tokenMedia";
@@ -15,11 +15,9 @@ import {
 } from "@/lib/utils";
 import {
   applyTokenMarketCapUsd,
-  getReadOnlyProgram,
-  getTokenStatePDA,
-  tokenStateToToken,
   hasRealOmnipairPoolOnChain,
 } from "@/lib/program";
+import { fetchTokenView } from "@/lib/tokenView";
 import {
   enrichTokenWithFetchedMetadata,
   mergeTokenMetadataFromSupabaseRow,
@@ -53,10 +51,7 @@ import {
   launchpadMarketCapUsd,
   launchpadMcapSupplyUi,
 } from "@/lib/marketStats";
-import { getTokenSupplyCached } from "@/lib/rpcClientCache";
 import { readLocalTradeHistory } from "@/lib/recentActivityLocal";
-import { fetchNewChainTrades } from "@/lib/liveChainTrades";
-import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
 
 /** Row shape from Supabase / GET /api/tokens/[mint]/trades */
 type TradeHistoryRow = {
@@ -235,15 +230,6 @@ function mapTradeHistoryRow(row: TradeHistoryRow): Trade {
   };
 }
 
-/** Prefer on-chain `tokenState.mint` so reads match POST /api/trades (canonical base58). */
-function canonicalMintFromTokenState(state: unknown, fallback: string): string {
-  const s = state as { mint?: { toBase58?: () => string } };
-  if (s?.mint && typeof s.mint.toBase58 === "function") {
-    return s.mint.toBase58();
-  }
-  return fallback;
-}
-
 function TokenWalletBalancesRow({ mint, ticker }: { mint: string; ticker: string }) {
   const { connected } = useWallet();
   const { solBalanceDisplay, tokenBalanceDisplay, loading } = useWalletBalances(mint);
@@ -291,7 +277,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     leverageParam === "long" || leverageParam === "short" ? ("leverage" as const) : undefined;
   const tradingLeverageDir =
     leverageParam === "long" || leverageParam === "short" ? leverageParam : undefined;
-  const { connection } = useConnection();
   const walletAdapter = useWallet();
   const connectedWallet = walletAdapter.publicKey;
   const { solUsd } = useSolUsd();
@@ -329,41 +314,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
       );
   }, [token?.mint]);
   useEffect(() => {
-    if (!token?.mint || token.phase !== "graduated") {
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      try {
-        const supply = await getTokenSupplyCached(
-          connection,
-          new PublicKey(token.mint)
-        );
-        if (cancelled) return;
-        const ui =
-          supply.value.uiAmount != null && Number.isFinite(supply.value.uiAmount)
-            ? supply.value.uiAmount
-            : Number(supply.value.amount) / 10 ** supply.value.decimals;
-        if (ui > 0) {
-          setToken(prev =>
-            prev && prev.mint === token.mint
-              ? {
-                  ...prev,
-                  totalSupply: ui,
-                }
-              : prev
-          );
-        }
-      } catch {
-        /* keep prior */
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [connection, token?.mint, token?.phase]);
-
-  useEffect(() => {
     const mintKey = token?.mint;
     const walletKey = connectedWallet?.toBase58();
     if (!mintKey || !walletKey) {
@@ -400,14 +350,10 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     const mint = token.mint;
     let cancelled = false;
 
-    const pullChain = async () => {
-      const program = getReadOnlyProgram(connection);
-      const [pda] = getTokenStatePDA(new PublicKey(mint));
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const stateRes = await (program.account as any).tokenState.fetch(pda);
+    const pullChain = async (fresh = false) => {
+      const next = await fetchTokenView(mint, { fresh });
       const su = solUsdRef.current;
-      const next = tokenStateToToken(stateRes, mint, { solUsd: su });
-      if (cancelled) return next;
+      if (!next || cancelled) return next;
       if (hasRealOmnipairPoolOnChain(next)) {
         requestTokenPhaseSync(mint);
         setToken(prev => {
@@ -429,9 +375,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     };
 
     setMarketOpen({ status: "opening", error: null });
-    const timer = window.setInterval(() => {
-      void pullChain().catch(() => {});
-    }, 4000);
 
     void (async () => {
       try {
@@ -444,7 +387,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
           bootstrapError?: string;
           bootstrap?: { failed?: { error?: string }[]; skipped?: string[] };
         };
-        const next = await pullChain().catch(() => null);
+        const next = await pullChain(true).catch(() => null);
         if (cancelled) return;
         if (next && hasRealOmnipairPoolOnChain(next)) {
           setMarketOpen({ status: "idle", error: null });
@@ -475,11 +418,10 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
     };
     // marketOpenAttempt retries the same mint. gammPool ends the loop once the pool exists.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connection, token?.mint, token?.phase, token?.gammPool, marketOpenAttempt]);
+  }, [token?.mint, token?.phase, token?.gammPool, marketOpenAttempt]);
 
   // Bonding pages otherwise stay frozen until a manual reload, so a curve that
   // fills while you are sitting on it never swaps the trade panel.
@@ -490,13 +432,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     let cancelled = false;
 
     const pullChain = async () => {
-      const program = getReadOnlyProgram(connection);
-      const [pda] = getTokenStatePDA(new PublicKey(mint));
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const stateRes = await (program.account as any).tokenState.fetch(pda);
-      if (cancelled) return;
+      const next = await fetchTokenView(mint);
+      if (cancelled || !next) return;
       const su = solUsdRef.current;
-      const next = tokenStateToToken(stateRes, mint, { solUsd: su });
       let becameGraduated = false;
       setToken(prev => {
         if (!prev || prev.mint !== mint) return prev;
@@ -536,15 +474,14 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
       }
     };
 
-    void pullChain().catch(() => {});
     const timer = window.setInterval(() => {
       void pullChain().catch(() => {});
-    }, 8000);
+    }, 20_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [connection, token?.mint, token?.phase, token?.gammPool]);
+  }, [token?.mint, token?.phase, token?.gammPool]);
 
   const [trades, setTrades] = useState<Trade[]>([]);
   /** True until first trades API response lands (avoids false "no activity" while volume was slow). */
@@ -607,24 +544,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
       try {
         const mint = new PublicKey(id);
         const mintFromUrl = mint.toBase58();
-        const program = getReadOnlyProgram(connection);
-        const [pda] = getTokenStatePDA(mint);
-
-        const stateRes = await timed(
-          "chain_tokenState",
-          (program.account as any).tokenState.fetch(pda)
-        );
-
-        const canonicalMint = canonicalMintFromTokenState(stateRes, mintFromUrl);
-        if (canonicalMint !== mintFromUrl) {
-          console.warn(
-            "[trade-history] route id mint !== on-chain tokenState.mint (using on-chain for reads)",
-            mintFromUrl,
-            canonicalMint
-          );
-        }
-
-        const early = tokenStateToToken(stateRes, canonicalMint);
+        const early = await timed("token_view", fetchTokenView(mintFromUrl));
+        if (!early) throw new Error("Token not found");
+        const canonicalMint = early.mint || mintFromUrl;
         if (!cancelled) {
           setToken(early);
           setTradesLoading(true);
@@ -684,18 +606,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
           })
         ).then(trWrap => {
           applyTradesBody(trWrap, "initial load OK");
-          // Background chain sync — do not await.
-          void fetch(
-            `/api/tokens/${encodeURIComponent(canonicalMint)}/trades?limit=200&sync=1${gammQ}`
-          )
-            .then(async r => {
-              const j = await r.json();
-              return { ok: r.ok, status: r.status, body: j };
-            })
-            .then(bg => applyTradesBody(bg, "background sync"))
-            .catch(e =>
-              console.warn("[trade-history] background sync failed", e)
-            );
           return trWrap;
         });
 
@@ -759,7 +669,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
           su = solUsdJson.solUsd;
         }
 
-        let next = tokenStateToToken(stateRes, canonicalMint, { solUsd: su });
+        let next = applyTokenMarketCapUsd(early, su);
         const sbRow =
           sbRes &&
           typeof sbRes === "object" &&
@@ -782,10 +692,6 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         }
 
         setToken(next);
-        requestTokenPhaseSync(canonicalMint);
-        if (next.phase === "graduated") {
-          requestTokenGraduationSync(canonicalMint);
-        }
 
         const slowest = timings.reduce(
           (a, b) => (a.ms >= b.ms ? a : b),
@@ -825,7 +731,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     return () => {
       cancelled = true;
     };
-  }, [id, connection]);
+  }, [id]);
 
   useEffect(() => {
     if (!token?.mint) return;
@@ -927,13 +833,12 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     async function refreshAfterTradeComplete() {
       setPostTradeSyncing(true);
       try {
-        const mintPk = new PublicKey(mintAddress);
-        const program = getReadOnlyProgram(connection);
-        const [pda] = getTokenStatePDA(mintPk);
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const stateRes = await (program.account as any).tokenState.fetch(pda);
-        if (cancelled) return;
-        const canonicalMint = canonicalMintFromTokenState(stateRes, mintAddress);
+        const view = await fetchTokenView(mintAddress, { fresh: true });
+        if (cancelled || !view) {
+          if (!cancelled) await refetchTradesAndVol(mintAddress);
+          return;
+        }
+        const canonicalMint = view.mint || mintAddress;
 
         await Promise.all([
           (async () => {
@@ -954,7 +859,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             });
             if (cancelled) return;
             const su = solUsdRef.current;
-            let next = tokenStateToToken(stateRes, canonicalMint, { solUsd: su });
+            let next = applyTokenMarketCapUsd(view, su);
             const sbRow =
               sbRes &&
               typeof sbRes === "object" &&
@@ -995,94 +900,40 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
       window.removeEventListener("tales:trade-complete", onTradeComplete);
     };
     // Trade History + listener: mint + RPC only — not `solUsd` or wallet (see `solUsdRef` / `walletLogRef`).
-  }, [token?.mint, connection]);
+  }, [token?.mint]);
 
-  // Confirmed signatures on the curve vault (and the Dusk market, once linked).
-  // A few seconds is enough for the activity list. A 1s poll, plus a public
-  // websocket, is what produced the 429 retry loop.
+  // Activity comes from Supabase. Trades this site submits are written there.
+  // Reading the chain on a timer is what burned the free RPC budget.
   useEffect(() => {
     if (!token?.mint || isDemoMarketMint(token.mint)) return;
     const mint = token.mint;
-    const market = token.gammPool;
     let cancelled = false;
-    let busy = false;
-    const known = new Set<string>();
-
     const tick = async () => {
-      if (cancelled || busy) return;
-      busy = true;
       try {
-        const rows = await fetchNewChainTrades(
-          connection,
-          mint,
-          market,
-          known,
-          8
+        const res = await fetch(
+          `/api/tokens/${encodeURIComponent(mint)}/trades?limit=50&skipChain=1`
         );
-        if (cancelled || rows.length === 0) return;
-        for (const row of rows) known.add(row.signature);
+        if (!res.ok || cancelled) return;
+        const body = await res.json();
+        if (!Array.isArray(body) || cancelled) return;
         setTrades(prev =>
           mergeTradeLists([
             prev,
-            rows.map(row =>
-              mapTradeHistoryRow({
-                mint,
-                signature: row.signature,
-                side: row.side,
-                wallet: row.wallet,
-                sol_amount_raw: row.sol_amount_raw,
-                token_amount_raw: row.token_amount_raw,
-                price_sol: row.price_sol,
-                timestamp: row.timestamp,
-                source: row.source,
-              })
-            ),
+            body.map(row => mapTradeHistoryRow(row as TradeHistoryRow)),
           ])
         );
-        setTradesLoading(false);
-        for (const row of rows) {
-          window.dispatchEvent(
-            new CustomEvent("tales:live-trade", { detail: row })
-          );
-          void persistLaunchpadTrade({
-            mint,
-            signature: row.signature,
-            side: row.side as
-              | "buy"
-              | "sell"
-              | "long"
-              | "short"
-              | "borrow"
-              | "close_long"
-              | "close_short"
-              | "close_borrow"
-              | "repay"
-              | "liquidate",
-            sol_amount_raw: row.sol_amount_raw,
-            token_amount_raw: row.token_amount_raw,
-            timestamp: row.timestamp,
-            wallet: row.wallet,
-            price_sol: row.price_sol ?? 0,
-            source: row.source,
-          });
-        }
       } catch {
         /* the next tick retries */
-      } finally {
-        busy = false;
       }
     };
-
-    void tick();
     const timer = window.setInterval(() => {
       void tick();
-    }, 8000);
-
+    }, 20_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [connection, token?.mint, token?.gammPool]);
+  }, [token?.mint]);
 
   useEffect(() => {
     if (!token?.mint) return;

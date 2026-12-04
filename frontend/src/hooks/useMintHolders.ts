@@ -1,20 +1,15 @@
 "use client";
 
-import { useConnection } from "@solana/wallet-adapter-react";
 import { useEffect, useState } from "react";
-import {
-  getCachedSplMintHolders,
-  type MintHolder,
-} from "@/lib/tokenHolders";
-import { TOKEN_DECIMALS } from "@/types";
+import { fetchHolderSnapshot, type MintHolder } from "@/lib/holderApi";
 
 export function useMintHolders(
   mint: string | undefined,
   enabled = true,
   excludeOwners: string[] = [],
-  decimals: number = TOKEN_DECIMALS
+  decimals: number = 9
 ) {
-  const { connection } = useConnection();
+  void decimals;
   const [holders, setHolders] = useState<MintHolder[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -31,11 +26,7 @@ export function useMintHolders(
     let cancelled = false;
     setLoading(true);
 
-    void getCachedSplMintHolders(connection, mint.trim(), {
-      decimals,
-      limit: 40,
-      excludeOwners,
-    })
+    void fetchHolderSnapshot(mint.trim(), excludeOwners)
       .then((result) => {
         if (!cancelled) {
           setHolders(result.holders);
@@ -57,7 +48,7 @@ export function useMintHolders(
     };
     // excludeKey captures excludeOwners content without referential churn
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connection, mint, enabled, excludeKey, decimals]);
+  }, [mint, enabled, excludeKey]);
 
   return { holders, loading, count: totalCount };
 }

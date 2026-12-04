@@ -11,10 +11,10 @@
  * when the secret is unset.
  */
 import { NextResponse } from "next/server";
-import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import { fetchOmnipairPoolSnapshot, type OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
-import { serverRpcUrl } from "@/lib/serverRpc";
+import { getServerConnection } from "@/lib/serverConnection";
 import { scanAndLiquidatePair } from "@/lib/omnipairLiquidationKeeper";
 import {
   duskMarketsWithOpenCollateral,
@@ -60,7 +60,7 @@ export async function GET(req: Request) {
   const singlePair = url.searchParams.get("pair")?.trim();
   const singleMint = url.searchParams.get("mint")?.trim();
 
-  const connection = new Connection(serverRpcUrl(), "confirmed");
+  const connection = getServerConnection();
   const keeper = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(keeperRaw)));
   const wallet = keypairToAnchorWallet(keeper);
 

@@ -18,7 +18,7 @@ import {
 } from "@/lib/program";
 import { sendBootstrapOmnipairPoolTx } from "@/lib/omnipairBootstrap";
 import { syncGraduationMetricsForMint } from "@/lib/graduationMetrics";
-import { serverRpcUrl } from "@/lib/serverRpc";
+import { getServerConnection } from "@/lib/serverConnection";
 
 /** JSON array of 64 secret key bytes (same format as Solana CLI keypair export). */
 export function loadBootstrapKeeperKeypair(): Keypair | null {
@@ -119,7 +119,7 @@ export async function runOmnipairBootstrapKeeperCycle(options?: {
     throw new Error("OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON is not set or invalid");
   }
 
-  const connection = new Connection(serverRpcUrl(), "confirmed");
+  const connection = getServerConnection();
   const wallet = keeperKeypairToAnchorWallet(kp);
   const maxMints = options?.maxMints ?? 5;
 

@@ -1,20 +1,9 @@
 "use client";
 
-import { useConnection } from "@solana/wallet-adapter-react";
 import { useEffect, useMemo, useState } from "react";
-import {
-  applyTokenMarketCapUsd,
-  fetchAllTokenStatesAsTokens,
-} from "@/lib/program";
-import {
-  enrichTokensWithMetadata,
-  supabaseTokensByMint,
-} from "@/lib/metadata";
-import {
-  applySpotMapToTokens,
-  fetchDirectoryOmnipairSpots,
-  unionDirectoryTokens,
-} from "@/lib/directoryTokens";
+import { applyTokenMarketCapUsd } from "@/lib/program";
+import { enrichTokensWithMetadata } from "@/lib/metadata";
+import { applySpotMapToTokens } from "@/lib/directoryTokens";
 import { setExploreListCache, takeExploreListCacheIfFresh } from "@/lib/exploreListCache";
 import { readLocalTradeActivity } from "@/lib/recentActivityLocal";
 import { isDemoMarketMint } from "@/lib/demoMarket";
@@ -156,7 +145,6 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
 }
 
 export function useTokensDirectory() {
-  const { connection } = useConnection();
   const [tokens, setTokens] = useState<Token[] | null>(null);
   const [solUsd, setSolUsd] = useState<number | null>(null);
   const [vol24hLamportsByMint, setVol24hLamportsByMint] = useState<
@@ -191,10 +179,7 @@ export function useTokensDirectory() {
 
     (async () => {
       try {
-        const fetchChainWithSu = (su: number | undefined) =>
-          fetchAllTokenStatesAsTokens(connection, su).catch(() => [] as Token[]);
-
-        // Paint Supabase first so new launches show up without waiting on GPA.
+        // Paint Supabase. The homepage does not scan every token account on chain.
         const sbPromise = fetch("/api/tokens?limit=200")
           .then(r => r.json())
           .catch(() => []);
@@ -214,9 +199,6 @@ export function useTokensDirectory() {
                 .then(r => (r.ok ? r.json() : {}))
                 .catch(() => ({}))
             : Promise.resolve({});
-        // Kick chain GPA in parallel — don't block first paint on it.
-        const chainPromise = fetchChainWithSu(undefined);
-
         // Fast path (~300–500ms): Supabase + ranking only.
         // Paint FDV from the stored spot immediately. Live Omnipair spots
         // replace that price in the background when they arrive.
@@ -239,7 +221,6 @@ export function useTokensDirectory() {
         const quick = supabaseRowsToTokens(sbRows, su).filter(
           t => !isDemoMarketMint(t.mint) && tokenListedForDirectory(t.creator)
         );
-        const byMint = supabaseTokensByMint(sbRows);
 
         const apiRecent =
           recentJson?.byMint && typeof recentJson.byMint === "object"
@@ -303,52 +284,6 @@ export function useTokensDirectory() {
             return merged;
           });
         });
-
-        const chainFirst = await chainPromise;
-        if (cancelled) return;
-        let chainRaw =
-          chainFirst.length > 0 ? chainFirst : await fetchChainWithSu(su);
-        if (cancelled) return;
-
-        const chainList = chainRaw.filter(
-          t => !isDemoMarketMint(t.mint) && tokenListedForDirectory(t.creator)
-        );
-        chainBacked = chainList.length > 0;
-        const chainMints = new Set(chainList.map(t => t.mint));
-
-        const unioned = chainList.length
-          ? unionDirectoryTokens({
-              chain: chainList,
-              supabase: quick.filter(t => chainMints.has(t.mint)),
-              previous: null,
-              byMintSb: byMint,
-              solUsd: su,
-            })
-          : quick;
-        merged = applySpotMapToTokens(unioned, serverSpotByMint, su);
-        setTokens(merged);
-        setRankingReady(true);
-        writeCache(merged);
-
-        // Client-side spot fill for any graduated mint the server missed
-        // (runs in parallel with metadata — never gated on IPFS).
-        void (async () => {
-          const clientSpots = await fetchDirectoryOmnipairSpots(
-            connection,
-            merged
-          ).catch(() => new Map<string, number>());
-          if (cancelled || !clientSpots.size) return;
-          const combined: Record<string, number> = { ...serverSpotByMint };
-          for (const [mint, spot] of clientSpots) {
-            if (spot > 0) combined[mint] = spot;
-          }
-          setTokens(prev => {
-            const base = prev?.length ? prev : merged;
-            merged = applySpotMapToTokens(base, combined, su);
-            writeCache(merged);
-            return merged;
-          });
-        })();
 
         void enrichTokensWithMetadata(merged, null)
           .then(withMeta => {
@@ -424,7 +359,7 @@ export function useTokensDirectory() {
       cancelled = true;
       window.removeEventListener("tales:recent-activity", onRecent);
     };
-  }, [connection]);
+  }, []);
 
   const volLamports = (mint: string) => BigInt(vol24hLamportsByMint[mint] ?? "0");
 

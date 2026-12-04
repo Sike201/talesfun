@@ -1,4 +1,4 @@
-import { Connection, PublicKey } from "@solana/web3.js";
+import { PublicKey } from "@solana/web3.js";
 import {
   chainPhaseLabelFromTokenState,
   getReadOnlyProgram,
@@ -11,12 +11,12 @@ import {
   safeIpfsPath,
 } from "@/lib/ipfs";
 import { websiteHref, xHandle } from "@/lib/socialLinks";
-import { serverRpcUrl } from "@/lib/serverRpc";
+import { getServerConnection } from "@/lib/serverConnection";
 
 export type TokenIndexRow = Record<string, unknown>;
 
-function rpcConnection(): Connection {
-  return new Connection(serverRpcUrl(), "confirmed");
+function rpcConnection() {
+  return getServerConnection();
 }
 
 function cleanText(raw: unknown, max: number): string | null {

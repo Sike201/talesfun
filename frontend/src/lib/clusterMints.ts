@@ -1,6 +1,6 @@
-import { Connection, PublicKey } from "@solana/web3.js";
+import { PublicKey } from "@solana/web3.js";
 import { getTokenStatePDA } from "@/lib/program";
-import { serverRpcUrl } from "@/lib/serverRpc";
+import { getServerConnection } from "@/lib/serverConnection";
 
 /** Mints whose launchpad token account exists on the RPC this deployment uses. */
 export async function mintsOnThisCluster(mints: string[]): Promise<Set<string>> {
@@ -17,7 +17,7 @@ export async function mintsOnThisCluster(mints: string[]): Promise<Set<string>> 
     }
   }
 
-  const connection = new Connection(serverRpcUrl(), "confirmed");
+  const connection = getServerConnection();
   for (let i = 0; i < pairs.length; i += 100) {
     const chunk = pairs.slice(i, i + 100);
     const infos = await connection.getMultipleAccountsInfo(

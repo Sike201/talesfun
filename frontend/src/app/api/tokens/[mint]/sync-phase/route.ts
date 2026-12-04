@@ -1,12 +1,12 @@
 import { NextRequest } from "next/server";
-import { Connection, PublicKey } from "@solana/web3.js";
+import { PublicKey } from "@solana/web3.js";
 import {
   chainPhaseLabelFromTokenState,
   getReadOnlyProgram,
   getTokenStatePDA,
 } from "@/lib/program";
 import { supabaseAdmin } from "@/lib/supabase-server";
-import { serverRpcUrl } from "@/lib/serverRpc";
+import { getServerConnection } from "@/lib/serverConnection";
 import { syncGraduationMetricsForMint } from "@/lib/graduationMetrics";
 import {
   loadBootstrapKeeperKeypair,
@@ -34,11 +34,9 @@ export async function POST(
     return Response.json({ error: "Missing mint" }, { status: 400 });
   }
 
-  const rpc = serverRpcUrl();
-
   try {
     const mintPk = new PublicKey(mint);
-    const connection = new Connection(rpc, "confirmed");
+    const connection = getServerConnection();
     const program = getReadOnlyProgram(connection);
     const [pda] = getTokenStatePDA(mintPk);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

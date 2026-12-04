@@ -21,7 +21,7 @@ import {
   type CanonicalTradeRow,
 } from "@/lib/persistCanonicalTrade";
 import { parseDuskActivityFromParsedTx } from "@/lib/duskActivity";
-import { serverRpcUrl } from "@/lib/serverRpc";
+import { getServerConnection } from "@/lib/serverConnection";
 
 /** Anchor `swap` discriminator from Omnipair IDL. */
 const SWAP_IX_DISC = Uint8Array.from([
@@ -359,5 +359,5 @@ export async function runOmnipairSwapIndexer(
 }
 
 export function getIndexerRpcConnection(): Connection {
-  return new Connection(serverRpcUrl(), "confirmed");
+  return getServerConnection();
 }
