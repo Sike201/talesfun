@@ -164,6 +164,52 @@ export async function GET(request: NextRequest) {
     return Response.json({ error: "mint is required" }, { status: 400 });
   }
 
+  if (request.nextUrl.searchParams.get("series") === "dusk") {
+    const market = await graduatedMarket(mint);
+    let interval = (auto ? "5m" : parseInterval(intervalParam)) as CandleInterval | null;
+    if (!auto && !interval) {
+      return Response.json({ error: INTERVAL_HELP }, { status: 400 });
+    }
+    interval = interval ?? "5m";
+    if (!market) {
+      return Response.json(
+        { mint, interval, candles: [], count: 0, empty: true, source: "dusk" },
+        { headers: { "Cache-Control": "private, no-store", "x-tales-candles-source": "dusk" } }
+      );
+    }
+    let spot = await fetchDuskProgramCandles({ market, mint, interval });
+    if (auto && spot && spot.candles.length > 0) {
+      const suggested = suggestCandleInterval(
+        spot.candles[0]!.time * 1000,
+        spot.candles[spot.candles.length - 1]!.time * 1000
+      );
+      if (suggested !== interval) {
+        const refined = await fetchDuskProgramCandles({
+          market,
+          mint,
+          interval: suggested,
+        });
+        if (refined && refined.candles.length > 0) {
+          interval = suggested;
+          spot = refined;
+        }
+      }
+    }
+    const candles = spot?.candles ?? [];
+    return Response.json(
+      {
+        mint,
+        interval,
+        autoSelected: auto,
+        count: candles.length,
+        candles,
+        source: "dusk",
+        empty: candles.length === 0,
+      },
+      { headers: { "Cache-Control": "private, no-store", "x-tales-candles-source": "dusk" } }
+    );
+  }
+
   if (isDemoMarketMint(mint)) {
     const interval = (auto ? "5m" : parseInterval(intervalParam) ?? "5m") as CandleInterval;
     const candles = generateDemoCandles(interval);

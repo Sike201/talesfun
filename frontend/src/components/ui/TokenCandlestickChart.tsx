@@ -25,7 +25,6 @@ import {
 import {
   nativeResolution,
   rollupCandles,
-  stitchCurveThenSpot,
   usableMarketAddress,
 } from "@/lib/duskQuoteCandles";
 import { formatUsdPumpChart } from "@/lib/chartUsdPriceFormat";
@@ -99,6 +98,8 @@ export default function TokenCandlestickChart({
     async () => {}
   );
   const candlesSolRef = useRef<CandleOHLC[]>([]);
+  const duskChartRef = useRef(false);
+  duskChartRef.current = usableMarketAddress(market) != null;
   const effectiveIntervalRef = useRef<CandleInterval>("5m");
   const autoActiveRef = useRef(false);
   const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -204,14 +205,12 @@ export default function TokenCandlestickChart({
     const last = raw[raw.length - 1]!;
     let lastScaled = scalePoint(last.close, metricMode, rate, supplyUi);
     const firstScaled = scalePoint(first.close, metricMode, rate, supplyUi);
-    // Pin tip to the same FDV as the token header (avoids stale candle tip ≠ mcap strip).
-    if (
+    const pinMcap =
+      !duskChartRef.current &&
       metricMode === "mcap" &&
       liveMarketCapUsd != null &&
-      liveMarketCapUsd > 0
-    ) {
-      lastScaled = liveMarketCapUsd;
-    }
+      liveMarketCapUsd > 0;
+    if (pinMcap) lastScaled = liveMarketCapUsd;
     setLastClose(lastScaled);
     if (firstScaled > 0) {
       setChangePct(((lastScaled - firstScaled) / firstScaled) * 100);
@@ -221,12 +220,57 @@ export default function TokenCandlestickChart({
     const points = raw.map(({ time, close }, i) => ({
       time: time as UTCTimestamp,
       value:
-        i === raw.length - 1 && metricMode === "mcap" && liveMarketCapUsd != null && liveMarketCapUsd > 0
-          ? liveMarketCapUsd
+        i === raw.length - 1 && pinMcap
+          ? liveMarketCapUsd!
           : scalePoint(close, metricMode, rate, supplyUi),
     }));
     areaRef.current.setData(points);
   }, [scalePoint, liveMarketCapUsd]);
+
+  const applyDuskFrame = useCallback(
+    (spot: CandleOHLC[]) => {
+      const { seconds } = nativeResolution(interval);
+      const rolled =
+        CANDLE_INTERVAL_MS[interval] === seconds * 1000
+          ? spot
+          : rollupCandles(spot, interval);
+      if (!rolled.length) return;
+      const series = areaRef.current;
+      const prev = candlesSolRef.current;
+      const lastPrev = prev[prev.length - 1];
+      if (!series || !lastPrev) {
+        candlesSolRef.current = rolled;
+        pushCandlesToSeries();
+        return;
+      }
+      const cut = rolled[0]!.time;
+      const head = prev.filter((candle) => candle.time < cut);
+      const next = [...head, ...rolled];
+      const tail = next.filter((candle) => candle.time >= lastPrev.time);
+      candlesSolRef.current = next;
+      const metricMode = metricRef.current;
+      const rate = solUsdRateRef.current;
+      const supplyUi = supplyRef.current;
+      for (const candle of tail) {
+        series.update({
+          time: candle.time as UTCTimestamp,
+          value: scalePoint(candle.close, metricMode, rate, supplyUi),
+        });
+      }
+      const firstScaled = scalePoint(next[0]!.close, metricMode, rate, supplyUi);
+      const lastScaled = scalePoint(
+        next[next.length - 1]!.close,
+        metricMode,
+        rate,
+        supplyUi
+      );
+      setLastClose(lastScaled);
+      if (firstScaled > 0) {
+        setChangePct(((lastScaled - firstScaled) / firstScaled) * 100);
+      }
+    },
+    [interval, pushCandlesToSeries, scalePoint]
+  );
 
   useEffect(() => {
     const pool = usableMarketAddress(market);
@@ -240,26 +284,14 @@ export default function TokenCandlestickChart({
         market: pool,
         mint,
         resolutionSeconds: String(seconds),
-        onCandles: (spot) => {
-          const rolled =
-            CANDLE_INTERVAL_MS[interval] === seconds * 1000
-              ? spot
-              : rollupCandles(spot, interval);
-          if (!rolled.length) return;
-          const cut = rolled[0]!.time;
-          const head = candlesSolRef.current.filter((candle) => candle.time < cut);
-          // Keep Dusk's own close. Pinning here used the page's last pool read,
-          // which hid a sell until the next full reload.
-          candlesSolRef.current = stitchCurveThenSpot(head, rolled);
-          pushCandlesToSeries();
-        },
+        onCandles: applyDuskFrame,
       });
     });
     return () => {
       cancelled = true;
       stop();
     };
-  }, [interval, market, mint, pushCandlesToSeries]);
+  }, [applyDuskFrame, interval, market, mint]);
 
   const load = useCallback(
     async (mode: "manual" | "auto", opts?: { silent?: boolean }) => {
@@ -271,8 +303,12 @@ export default function TokenCandlestickChart({
         setError(null);
       }
       try {
-        const url =
-          mode === "auto"
+        const dusk = usableMarketAddress(market) != null;
+        const url = dusk
+          ? mode === "auto"
+            ? `/api/candles?mint=${encodeURIComponent(mint)}&auto=1&series=dusk`
+            : `/api/candles?mint=${encodeURIComponent(mint)}&interval=${interval}&series=dusk`
+          : mode === "auto"
             ? `/api/candles?mint=${encodeURIComponent(mint)}&auto=1`
             : `/api/candles?mint=${encodeURIComponent(mint)}&interval=${interval}`;
         const res = await fetch(url);
@@ -307,7 +343,7 @@ export default function TokenCandlestickChart({
           volume_sol: c.volume_sol ?? 0,
         }));
         effectiveIntervalRef.current = effectiveInterval;
-        if (livePriceSol != null && livePriceSol > 0) {
+        if (!dusk && livePriceSol != null && livePriceSol > 0) {
           mapped = mergeLiveSpotIntoCandles(
             mapped,
             livePriceSol,
@@ -329,13 +365,14 @@ export default function TokenCandlestickChart({
         }
       }
     },
-    [mint, interval, livePriceSol, pushCandlesToSeries]
+    [mint, interval, livePriceSol, market, pushCandlesToSeries]
   );
 
   loadRef.current = load;
 
-  // Keep chart tip + headline on the live mid (not a stale last-trade candle).
+  // Bonding charts pin the tip to the curve quote. A graduated chart keeps Dusk's close.
   useEffect(() => {
+    if (duskChartRef.current) return;
     if (!(livePriceSol != null && livePriceSol > 0)) return;
     if (!chartRef.current) return;
     candlesSolRef.current = mergeLiveSpotIntoCandles(
@@ -442,10 +479,11 @@ export default function TokenCandlestickChart({
       return;
     }
     void loadRef.current("manual");
-  }, [mint, interval]);
+  }, [mint, interval, market]);
 
   useEffect(() => {
     const onTradeComplete = (e: Event) => {
+      if (duskChartRef.current) return;
       const detail = (e as CustomEvent<TradeCompleteEventDetail>).detail;
       if (detail?.mint !== mint) return;
 
@@ -510,8 +548,10 @@ export default function TokenCandlestickChart({
   // Prefer live figures for the headline so they match the token stat strip.
   // Historical mcap candles use current float × past spots (can spike pre-grad);
   // the tip must still equal header mcap.
-  const headlineValue =
-    metric === "mcap"
+  const duskChart = usableMarketAddress(market) != null;
+  const headlineValue = duskChart
+    ? lastClose
+    : metric === "mcap"
       ? liveMarketCapUsd != null && liveMarketCapUsd > 0
         ? liveMarketCapUsd
         : supply > 0 && livePriceSol != null && livePriceSol > 0
