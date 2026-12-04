@@ -8,7 +8,6 @@ import {
   parseSolRaisedSol,
   parseTokenUiAmount,
   spotFromStoredMcap,
-  spotFromVirtualReserves,
 } from "@/lib/directoryMcap";
 import { setExploreListCache, takeExploreListCacheIfFresh } from "@/lib/exploreListCache";
 import { readLocalTradeActivity } from "@/lib/recentActivityLocal";
@@ -65,10 +64,12 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
     const linkedPool =
       !!gammPool && gammPool !== "11111111111111111111111111111111";
 
-    const curveSpot = spotFromVirtualReserves(
-      r.virtual_sol_reserve,
-      r.virtual_token_reserve
-    );
+    const curvePrice =
+      typeof r.curve_price === "number" &&
+      Number.isFinite(r.curve_price) &&
+      r.curve_price > 0
+        ? r.curve_price
+        : 0;
     const storedPrice =
       typeof r.current_price === "number" &&
       Number.isFinite(r.current_price) &&
@@ -82,10 +83,11 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
 
     let currentPrice = 0;
     if (phase === "graduated" && linkedPool) {
-      // Prefer a previously persisted live spot. Never fall back to curve virtuals.
+      // Pool mid overwrites this. Do not use frozen bonding virtuals.
       currentPrice = storedPrice;
-    } else if (curveSpot > 0) {
-      currentPrice = curveSpot;
+    } else if (curvePrice > 0) {
+      // Live token-account virtuals. Same ratio as the token page.
+      currentPrice = curvePrice;
     } else if (storedPrice > 0) {
       currentPrice = storedPrice;
     } else if (storedMcap > 0 && su != null && su > 0) {

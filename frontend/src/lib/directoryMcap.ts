@@ -3,7 +3,11 @@ import { launchpadMarketCapUsd } from "@/lib/marketStats";
 
 /**
  * Spot (SOL per UI token) from bonding-curve virtual reserves.
- * Prefer this over a stale `current_price` column on the landing page.
+ * Same ratio the token page uses: both sides are 9-dec atoms, so
+ * lamports / raw = SOL per UI token.
+ *
+ * Schema defaults (30 SOL / 1.073e15) are NOT a live curve. Callers must
+ * pass reserves read from the token account, not an untouched DB row.
  */
 export function spotFromVirtualReserves(
   virtualSolReserve: unknown,

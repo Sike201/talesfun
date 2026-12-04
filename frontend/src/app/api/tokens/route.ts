@@ -8,6 +8,7 @@ import { tokenListedForDirectory, walletCanLaunch } from "@/lib/launchAllowlist"
 import { supabase } from "@/lib/supabase";
 import { supabaseAdmin } from "@/lib/supabase-server";
 import { tokenIndexRowFromChain } from "@/lib/tokenIndexWrite";
+import { curveSpotsForMints } from "@/lib/curveSpots";
 
 // GET /api/tokens — list all tokens, filterable by ?phase=bonding|graduated
 export async function GET(request: NextRequest) {
@@ -72,11 +73,27 @@ async function loadTokenList(
       return [];
     }
 
-    return rows.filter(
+    const listed = rows.filter(
       (row) =>
         onCluster.has(row.mint) &&
         tokenListedForDirectory(typeof row.creator === "string" ? row.creator : "")
     );
+    // Bonding market cap uses the live curve, same ratio as the token page.
+    // The DB virtual columns are still the schema defaults and price a 30 SOL book.
+    let spots = new Map<string, number>();
+    try {
+      spots = await curveSpotsForMints(
+        listed
+          .filter((row) => row.phase !== "graduated")
+          .map((row) => (typeof row.mint === "string" ? row.mint : ""))
+      );
+    } catch (chainError) {
+      console.error("[tokens] curve spots failed", chainError);
+    }
+    return listed.map((row) => {
+      const spot = typeof row.mint === "string" ? spots.get(row.mint) : undefined;
+      return spot != null && spot > 0 ? { ...row, curve_price: spot } : row;
+    });
   } catch (error) {
     console.error("[tokens] list failed", error);
     return [];
