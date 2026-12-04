@@ -1,13 +1,21 @@
 import { PublicKey } from "@solana/web3.js";
-import { getReadOnlyProgram, getTokenStatePDA, tokenStateToToken } from "@/lib/program";
+import {
+  applyTokenMarketCapUsd,
+  getReadOnlyProgram,
+  getTokenStatePDA,
+  hasRealOmnipairPoolOnChain,
+  tokenStateToToken,
+} from "@/lib/program";
 import { getServerConnection } from "@/lib/serverConnection";
 import { publicCache } from "@/lib/readCache";
+import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
+import { fetchSolUsdFromDexscreener } from "@/lib/dexscreener-sol-usd";
 import type { Token } from "@/types";
 
 export const dynamic = "force-dynamic";
 
 /** One chain read shared by every open tab. Browsers poll this, not Helius. */
-const TTL_MS = 20_000;
+const TTL_MS = 12_000;
 
 const fresh = new Map<string, { at: number; token: Token }>();
 const inflight = new Map<string, Promise<Token>>();
@@ -21,7 +29,33 @@ async function readChain(mint: string): Promise<Token> {
   const state = await (program.account as any).tokenState.fetch(pda);
   const canonical =
     typeof state.mint?.toBase58 === "function" ? state.mint.toBase58() : mint;
-  return tokenStateToToken(state, canonical);
+  let solUsd: number | null = null;
+  try {
+    solUsd = await fetchSolUsdFromDexscreener();
+  } catch {
+    solUsd = null;
+  }
+  let token = tokenStateToToken(state, canonical, { solUsd });
+  // Graduated markets: bonding virtuals are frozen. Use the live pool mid.
+  if (hasRealOmnipairPoolOnChain(token) && token.gammPool) {
+    try {
+      const pool = await fetchOmnipairPoolSnapshot(
+        connection,
+        token.gammPool,
+        token.mint,
+        null
+      );
+      if (pool.ok && pool.data.spotPriceSol > 0) {
+        token = applyTokenMarketCapUsd(
+          { ...token, currentPrice: pool.data.spotPriceSol },
+          solUsd
+        );
+      }
+    } catch {
+      /* keep curve fallback */
+    }
+  }
+  return token;
 }
 
 async function load(mint: string, bypass: boolean): Promise<Token> {

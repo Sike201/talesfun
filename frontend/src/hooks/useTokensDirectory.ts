@@ -1,19 +1,20 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { applyTokenMarketCapUsd } from "@/lib/program";
+import { applyTokenMarketCapUsd, hasRealOmnipairPoolOnChain } from "@/lib/program";
 import { enrichTokensWithMetadata } from "@/lib/metadata";
 import { applySpotMapToTokens } from "@/lib/directoryTokens";
+import {
+  parseSolRaisedSol,
+  parseTokenUiAmount,
+  spotFromStoredMcap,
+  spotFromVirtualReserves,
+} from "@/lib/directoryMcap";
 import { setExploreListCache, takeExploreListCacheIfFresh } from "@/lib/exploreListCache";
 import { readLocalTradeActivity } from "@/lib/recentActivityLocal";
 import { isDemoMarketMint } from "@/lib/demoMarket";
 import { tokenListedForDirectory } from "@/lib/launchAllowlist";
-import {
-  FIXED_SUPPLY,
-  GRADUATION_SOL,
-  TOKEN_RAW_PER_UI,
-  type Token,
-} from "@/types";
+import { FIXED_SUPPLY, GRADUATION_SOL, type Token } from "@/types";
 
 export type DirectoryTab =
   | "trending"
@@ -38,7 +39,11 @@ function lastTradeMs(
   return Number.isFinite(n) ? n : 0;
 }
 
-/** Best-effort Token stubs from Supabase `select *` for first paint. */
+/**
+ * Token stubs for the landing grid.
+ * Graduated rows with a linked pool do not trust `current_price` — that column
+ * often still holds the bonding-curve mid. Live Omnipair spots overwrite it.
+ */
 function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[] {
   const out: Token[] = [];
   for (const raw of sbRows) {
@@ -47,63 +52,44 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
     const mint = typeof r.mint === "string" ? r.mint : "";
     if (!mint || isDemoMarketMint(mint)) continue;
 
-    const solRaisedLamports = Number(r.sol_raised ?? 0);
-    const solRaised =
-      Number.isFinite(solRaisedLamports) && solRaisedLamports > 1e6
-        ? solRaisedLamports / 1e9
-        : Number.isFinite(solRaisedLamports)
-          ? solRaisedLamports
-          : 0;
+    const solRaised = parseSolRaisedSol(r.sol_raised);
     const phaseRaw = typeof r.phase === "string" ? r.phase : "bonding";
     const phase =
       phaseRaw === "graduated" || phaseRaw === "ready_to_graduate"
         ? phaseRaw
         : "bonding";
-    // Headline market cap is FDV (spot × 1B). Post-burn float is only used to
-    // recover a spot from a legacy circulating market_cap when price is missing.
-    const postGradRaw = Number(r.post_graduation_supply_raw ?? 0);
-    const totalSupplyRaw = Number(r.total_supply ?? 0);
-    const rawToUi = (raw: number) => {
-      if (!(Number.isFinite(raw) && raw > 0)) return null;
-      // 9-dec: 10M+ UI is >= 1e16 (1B = 1e18, post-burn ~2.8e17).
-      if (raw >= 1e16) return raw / TOKEN_RAW_PER_UI;
-      // 6-dec: full 1B = 1e15, post-burn ~2.8e14 (down to ~1e13).
-      // Dividing these by 1e9 showed ~$0.17 instead of ~$170.
-      if (raw >= 1e13) return raw / 1e6;
-      // Already UI (1B stored as 1_000_000_000).
-      if (raw >= FIXED_SUPPLY * 0.5 && raw < 1e12) return raw;
-      if (raw >= TOKEN_RAW_PER_UI) return raw / TOKEN_RAW_PER_UI;
-      if (raw >= 1e6) return raw / 1e6;
-      return raw;
-    };
-    const circulatingUi =
-      phase === "graduated"
-        ? rawToUi(postGradRaw) ?? rawToUi(totalSupplyRaw)
-        : null;
-    const totalSupply = FIXED_SUPPLY;
-    let currentPrice =
+    const gammPool =
+      typeof r.gamm_pool === "string" && r.gamm_pool.trim()
+        ? r.gamm_pool.trim()
+        : undefined;
+    const linkedPool =
+      !!gammPool && gammPool !== "11111111111111111111111111111111";
+
+    const curveSpot = spotFromVirtualReserves(
+      r.virtual_sol_reserve,
+      r.virtual_token_reserve
+    );
+    const storedPrice =
       typeof r.current_price === "number" &&
       Number.isFinite(r.current_price) &&
       r.current_price > 0
         ? r.current_price
         : 0;
-    // Derive spot from stored USD mcap when price is missing so first paint
-    // isn't $0 before chain / Omnipair enrichment lands.
     const storedMcap =
       typeof r.market_cap === "number" && Number.isFinite(r.market_cap)
         ? r.market_cap
         : 0;
-    if (
-      !(currentPrice > 0) &&
-      storedMcap > 0 &&
-      su != null &&
-      Number.isFinite(su) &&
-      su > 0 &&
-      totalSupply > 0
-    ) {
-      const basis =
-        circulatingUi != null && circulatingUi > 0 ? circulatingUi : totalSupply;
-      currentPrice = storedMcap / (basis * su);
+
+    let currentPrice = 0;
+    if (phase === "graduated" && linkedPool) {
+      // Prefer a previously persisted live spot. Never fall back to curve virtuals.
+      currentPrice = storedPrice;
+    } else if (curveSpot > 0) {
+      currentPrice = curveSpot;
+    } else if (storedPrice > 0) {
+      currentPrice = storedPrice;
+    } else if (storedMcap > 0 && su != null && su > 0) {
+      currentPrice = spotFromStoredMcap(storedMcap, su);
     }
 
     const stub: Token = {
@@ -130,14 +116,13 @@ function supabaseRowsToTokens(sbRows: unknown[], su: number | undefined): Token[
       phase,
       solRaised,
       targetSOL: GRADUATION_SOL,
-      tokensSold: rawToUi(Number(r.tokens_sold ?? 0)) ?? 0,
-      totalSupply,
+      tokensSold: parseTokenUiAmount(r.tokens_sold) ?? 0,
+      totalSupply: FIXED_SUPPLY,
       currentPrice,
-      marketCap: storedMcap,
+      marketCap: 0,
       launchPrice: 0,
       funders: typeof r.funders === "number" ? r.funders : 0,
-      gammPool:
-        typeof r.gamm_pool === "string" && r.gamm_pool ? r.gamm_pool : undefined,
+      gammPool,
     };
     out.push(applyTokenMarketCapUsd(stub, su));
   }
@@ -199,15 +184,12 @@ export function useTokensDirectory() {
                 .then(r => (r.ok ? r.json() : {}))
                 .catch(() => ({}))
             : Promise.resolve({});
-        // Fast path (~300–500ms): Supabase + ranking only.
-        // Paint FDV from the stored spot immediately. Live Omnipair spots
-        // replace that price in the background when they arrive.
-        // Paint the grid as soon as the token index is back. Ranking can
-        // arrive a moment later and reorder cards. Waiting on every request
-        // is what made the homepage feel like it was still fetching.
-        const [solUsdJson, sbJson] = await Promise.all([
+        // Wait for the token index, SOL/USD, and live graduated spots together
+        // so the first paint is not a stale bonding-curve market cap.
+        const [solUsdJson, sbJson, spotsJson] = await Promise.all([
           solUsdPromise,
           sbPromise,
+          spotsPromise,
         ]);
         if (cancelled) return;
 
@@ -215,11 +197,34 @@ export function useTokensDirectory() {
         if (typeof solUsdJson.solUsd === "number" && solUsdJson.solUsd > 0) {
           su = solUsdJson.solUsd;
         }
+        if (
+          !(su != null && su > 0) &&
+          typeof spotsJson?.solUsd === "number" &&
+          spotsJson.solUsd > 0
+        ) {
+          su = spotsJson.solUsd;
+        }
         setSolUsd(su ?? null);
 
         const sbRows = Array.isArray(sbJson) ? sbJson : [];
         const quick = supabaseRowsToTokens(sbRows, su).filter(
           t => !isDemoMarketMint(t.mint) && tokenListedForDirectory(t.creator)
+        );
+        const serverSpotByMint =
+          spotsJson?.byMint && typeof spotsJson.byMint === "object"
+            ? (spotsJson.byMint as Record<string, number>)
+            : {};
+        const priced = applySpotMapToTokens(quick, serverSpotByMint, su).map(
+          t => {
+            // Linked pool without a live spot: hide the wrong bonding FDV.
+            if (
+              hasRealOmnipairPoolOnChain(t) &&
+              !(serverSpotByMint[t.mint] > 0)
+            ) {
+              return applyTokenMarketCapUsd({ ...t, currentPrice: 0 }, su);
+            }
+            return t;
+          }
         );
 
         const localRecent = readLocalTradeActivity();
@@ -257,10 +262,8 @@ export function useTokensDirectory() {
           }
         );
 
-        const quickStripped = quick;
         let volCache: Record<string, string> = {};
-        let chainBacked = false;
-        let serverSpotByMint: Record<string, number> = {};
+        let chainBacked = Object.keys(serverSpotByMint).length > 0;
         const writeCache = (toks: Token[], vol?: Record<string, string>) => {
           if (vol) volCache = vol;
           setExploreListCache({
@@ -271,27 +274,10 @@ export function useTokensDirectory() {
             chainBacked,
           });
         };
-        let merged = quickStripped;
-        setTokens(quickStripped);
+        let merged = priced;
+        setTokens(priced);
         setRankingReady(true);
-        writeCache(quickStripped);
-
-        // Spots fill graduated mcaps without blocking first paint.
-        void spotsPromise.then(serverSpotsJson => {
-          if (cancelled) return;
-          serverSpotByMint =
-            serverSpotsJson?.byMint &&
-            typeof serverSpotsJson.byMint === "object"
-              ? (serverSpotsJson.byMint as Record<string, number>)
-              : {};
-          if (!Object.keys(serverSpotByMint).length) return;
-          setTokens(prev => {
-            const base = prev?.length ? prev : merged;
-            merged = applySpotMapToTokens(base, serverSpotByMint, su);
-            writeCache(merged);
-            return merged;
-          });
-        });
+        writeCache(priced);
 
         void enrichTokensWithMetadata(merged, null)
           .then(withMeta => {

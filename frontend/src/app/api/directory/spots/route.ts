@@ -2,8 +2,11 @@ import { PublicKey } from "@solana/web3.js";
 import { mintsOnThisCluster } from "@/lib/clusterMints";
 import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { supabase } from "@/lib/supabase";
+import { supabaseAdmin } from "@/lib/supabase-server";
 import { getServerConnection } from "@/lib/serverConnection";
 import { publicCache } from "@/lib/readCache";
+import { fetchSolUsdFromDexscreener } from "@/lib/dexscreener-sol-usd";
+import { fdvUsd } from "@/lib/directoryMcap";
 
 export const dynamic = "force-dynamic";
 
@@ -12,7 +15,8 @@ const SPOT_CONCURRENCY = 3;
 const DEFAULT_PK = PublicKey.default.toBase58();
 /** Cap priced markets so cold starts stay under ~1s. */
 const MAX_SPOTS = 40;
-const SPOTS_TTL_MS = 60_000;
+/** Keep spots fresh — stale bonding prices on the homepage came from a long TTL. */
+const SPOTS_TTL_MS = 15_000;
 
 let spotsCache: { at: number; body: unknown } | null = null;
 let spotsFlight: Promise<unknown> | null = null;
@@ -88,8 +92,41 @@ async function loadSpots() {
       )
     );
 
+    let solUsd: number | null = null;
+    try {
+      solUsd = await fetchSolUsdFromDexscreener();
+    } catch {
+      solUsd = null;
+    }
+    const mcapUsdByMint: Record<string, number> = {};
+    if (solUsd != null && solUsd > 0) {
+      for (const [mint, spot] of Object.entries(byMint)) {
+        mcapUsdByMint[mint] = fdvUsd(spot, solUsd);
+      }
+      // Persist so the next homepage paint is not stuck on bonding-curve prices.
+      void Promise.all(
+        Object.entries(byMint).map(([mint, spot]) =>
+          supabaseAdmin
+            .from("tokens")
+            .update({
+              current_price: spot,
+              market_cap: mcapUsdByMint[mint],
+              updated_at: new Date().toISOString(),
+            })
+            .eq("mint", mint)
+            .then(({ error }) => {
+              if (error) {
+                console.warn("[directory/spots] price persist failed", mint, error.message);
+              }
+            })
+        )
+      ).catch(() => {});
+    }
+
     return {
       byMint,
+      mcapUsdByMint,
+      solUsd,
       graduated: targets.length,
       priced: Object.keys(byMint).length,
     };
