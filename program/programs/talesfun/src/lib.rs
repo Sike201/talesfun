@@ -54,11 +54,25 @@ pub const TOKEN_DECIMALS: u8 = 9;
 
 /// Net SOL into the curve (after creator fee) cumulated in `token_state.sol_raised` before graduation.
 /// Production: **85 SOL** — exhausts ~793.1M bonding tokens (Pump-like completion).
+/// `demo-graduation`: **0.5 SOL**, with virtual SOL scaled so the curve shape matches production.
 /// Dev-only: enable Cargo feature `dev-graduation` for **5 SOL** (hackathon / demo E2E on scarce devnet SOL).
-#[cfg(feature = "dev-graduation")]
+#[cfg(all(feature = "demo-graduation", feature = "dev-graduation"))]
+compile_error!("demo-graduation and dev-graduation cannot be combined");
+
+#[cfg(feature = "demo-graduation")]
+pub const GRADUATION_THRESHOLD_LAMPORTS: u64 = 500_000_000;
+#[cfg(all(not(feature = "demo-graduation"), feature = "dev-graduation"))]
 pub const GRADUATION_THRESHOLD_LAMPORTS: u64 = 5_000_000_000;
-#[cfg(not(feature = "dev-graduation"))]
+#[cfg(all(not(feature = "demo-graduation"), not(feature = "dev-graduation")))]
 pub const GRADUATION_THRESHOLD_LAMPORTS: u64 = 85_000_000_000;
+
+/// Virtual SOL. Production and the 5 SOL dev curve use 30 SOL.
+/// The 0.5 SOL demo scales it by 0.5/85 (176_470_588 lamports) so a full curve
+/// still sells ~793.1M tokens and ends at the same 14.69x price multiple.
+#[cfg(feature = "demo-graduation")]
+pub const VIRTUAL_SOL_RESERVE_INITIAL: u64 = 176_470_588;
+#[cfg(not(feature = "demo-graduation"))]
+pub const VIRTUAL_SOL_RESERVE_INITIAL: u64 = 30_000_000_000;
 
 /// Creator fee removed — no escrow split on buys.
 pub const CREATOR_FEE_BPS: u16 = 0;
@@ -151,7 +165,7 @@ pub mod talesfun {
         token_state.sol_raised = 0;
         token_state.tokens_sold = 0;
         token_state.total_supply = FIXED_SUPPLY;
-        token_state.virtual_sol_reserve = 30_000_000_000; // 30 SOL virtual reserve for smooth curve
+        token_state.virtual_sol_reserve = VIRTUAL_SOL_RESERVE_INITIAL;
         token_state.virtual_token_reserve = VIRTUAL_TOKEN_RESERVE_INITIAL;
         // Tradable SOL only — rent cushion lives in `sol_vault` lamports but is not counted here.
         token_state.real_sol_reserve = 0;
@@ -344,10 +358,15 @@ pub mod talesfun {
     }
 
     /// Sell tokens back to the bonding curve.
+    /// Still allowed after graduation until a pool is linked. The curve SOL has not moved yet,
+    /// so holders can exit. Once `gamm_pool` is set, sells go through the pool instead.
     pub fn sell(ctx: Context<Trade>, token_amount: u64, min_sol_out: u64) -> Result<()> {
         let token_state = &mut ctx.accounts.token_state;
 
-        require!(token_state.phase == TokenPhase::Bonding, LaunchpadError::NotOnBondingCurve);
+        require!(
+            token_state.gamm_pool == Pubkey::default(),
+            LaunchpadError::NotOnBondingCurve
+        );
         require!(token_amount > 0, LaunchpadError::ZeroAmount);
 
         // Calculate SOL out
@@ -577,146 +596,62 @@ pub mod talesfun {
             LaunchpadError::OmnipairDeployerAtas
         );
 
-        let rent_min = sol_vault_rent_exempt_min()?;
-        let vault_lamports = ctx.accounts.sol_vault.lamports();
-        let spendable_lamports = vault_lamports
-            .checked_sub(rent_min)
-            .ok_or(LaunchpadError::MathOverflow)?;
-        // Seed only tradable curve SOL. Fee SOL left in the vault is paid to the
-        // opener as native lamports and is not part of the pool ratio.
-        let sol_for_pool = token_state.real_sol_reserve;
-        require!(sol_for_pool > 0, LaunchpadError::InsufficientLiquidity);
-        require!(
-            spendable_lamports >= sol_for_pool,
-            LaunchpadError::InsufficientLiquidity
-        );
-        let opener_lamports = spendable_lamports
-            .checked_sub(sol_for_pool)
-            .ok_or(LaunchpadError::MathOverflow)?;
-
-        let v_sol = token_state.virtual_sol_reserve;
-        let v_token = token_state.virtual_token_reserve;
-        let initial_vault_tokens = ctx.accounts.token_vault.amount;
-
-        require!(initial_vault_tokens > 0, LaunchpadError::InsufficientLiquidity);
-        require!(v_sol > 0 && v_token > 0, LaunchpadError::MathOverflow);
-
-        // Terminal bonding spot (raw): virtual_token / virtual_sol → pool token amount for this SOL.
-        let token_amount_for_pool =
-            token_amount_for_omnipair_at_terminal_price(sol_for_pool, v_sol, v_token)?;
-        require!(token_amount_for_pool > 0, LaunchpadError::InsufficientLiquidity);
-        require!(
-            token_amount_for_pool <= initial_vault_tokens,
-            LaunchpadError::BootstrapPoolTokenMismatch
-        );
-
-        let leftover_burn = initial_vault_tokens
-            .checked_sub(token_amount_for_pool)
-            .ok_or(LaunchpadError::MathOverflow)?;
-
-        msg!(
-            "bootstrap_omnipair_pool: spendable_lamports={} token_for_pool={} vault_before={} leftover_burn={} v_sol={} v_token={}",
-            sol_for_pool,
-            token_amount_for_pool,
-            initial_vault_tokens,
-            leftover_burn,
-            v_sol,
-            v_token
-        );
-
+        let plan = plan_pool_seed(
+            token_state.real_sol_reserve,
+            token_state.virtual_sol_reserve,
+            token_state.virtual_token_reserve,
+            ctx.accounts.sol_vault.lamports(),
+            ctx.accounts.token_vault.amount,
+        )?;
         let (amount0_in, amount1_in) = if token0 == wsol {
-            (sol_for_pool, token_amount_for_pool)
+            (plan.sol_for_pool, plan.token_amount_for_pool)
         } else {
-            (token_amount_for_pool, sol_for_pool)
+            (plan.token_amount_for_pool, plan.sol_for_pool)
         };
-
         let mint_key = token_state.mint;
-        let vault_seeds: &[&[u8]] = &[b"sol_vault", mint_key.as_ref(), &[token_state.vault_bump]];
-        let signer_seeds: &[&[&[u8]]] = &[vault_seeds];
-
-        if opener_lamports > 0 {
-            anchor_lang::system_program::transfer(
-                CpiContext::new_with_signer(
-                    ctx.accounts.system_program.key(),
-                    anchor_lang::system_program::Transfer {
-                        from: ctx.accounts.sol_vault.to_account_info(),
-                        to: ctx.accounts.deployer.to_account_info(),
-                        },
-                    signer_seeds,
-                ),
-                opener_lamports,
-            )?;
-        }
-
-        anchor_lang::system_program::transfer(
-            CpiContext::new_with_signer(
-                ctx.accounts.system_program.key(),
-                anchor_lang::system_program::Transfer {
-                    from: ctx.accounts.sol_vault.to_account_info(),
-                    to: ctx.accounts.deployer_wsol.to_account_info(),
-                },
-                signer_seeds,
-            ),
-            sol_for_pool,
+        let vault_bump = token_state.vault_bump;
+        // Each move is its own frame. Inlining them with this handler overflows
+        // the 4096-byte BPF stack (access violation on entry).
+        vault_transfer_lamports(
+            ctx.accounts.system_program.key(),
+            ctx.accounts.sol_vault.to_account_info(),
+            ctx.accounts.deployer.to_account_info(),
+            plan.opener_lamports,
+            &mint_key,
+            vault_bump,
         )?;
-
-        let sync_ix = anchor_spl::token::spl_token::instruction::sync_native(
-            &ctx.accounts.token_program.key(),
-            &ctx.accounts.deployer_wsol.key(),
+        vault_transfer_lamports(
+            ctx.accounts.system_program.key(),
+            ctx.accounts.sol_vault.to_account_info(),
+            ctx.accounts.deployer_wsol.to_account_info(),
+            plan.sol_for_pool,
+            &mint_key,
+            vault_bump,
         )?;
-        invoke(
-            &sync_ix,
-            &[
-                ctx.accounts.deployer_wsol.to_account_info(),
-                ctx.accounts.token_program.to_account_info(),
-            ],
+        sync_wrapped_sol(
+            ctx.accounts.token_program.to_account_info(),
+            ctx.accounts.deployer_wsol.to_account_info(),
         )?;
-
-        let xfer_tokens = CpiContext::new_with_signer(
+        vault_transfer_tokens(
             ctx.accounts.token_program.key(),
-            Transfer {
-                from: ctx.accounts.token_vault.to_account_info(),
-                to: ctx.accounts.deployer_token.to_account_info(),
-                authority: ctx.accounts.sol_vault.to_account_info(),
-            },
-            signer_seeds,
-        );
-        token::transfer(xfer_tokens, token_amount_for_pool)?;
-
-        // Burn vault remainder: `sol_vault` PDA is the token_vault authority (same signer as transfers).
-        if leftover_burn > 0 {
-            let burn_ctx = CpiContext::new_with_signer(
-                ctx.accounts.token_program.key(),
-                Burn {
-                    mint: ctx.accounts.mint.to_account_info(),
-                    from: ctx.accounts.token_vault.to_account_info(),
-                    authority: ctx.accounts.sol_vault.to_account_info(),
-                },
-                signer_seeds,
-            );
-            token::burn(burn_ctx, leftover_burn)?;
-            msg!(
-                "bootstrap_omnipair_pool: burned {} leftover project tokens from bonding vault",
-                leftover_burn
-            );
-        }
-
-        let ix_data = build_omnipair_initialize_ix_data(&config, amount0_in, amount1_in)?;
-        let omnipair_ix = Instruction {
-            program_id: OMNIPAIR_PROGRAM_ID,
-            accounts: rem
-                .iter()
-                .map(|a| {
-                    anchor_lang::solana_program::instruction::AccountMeta {
-                        pubkey: a.key(),
-                        is_signer: a.is_signer,
-                        is_writable: a.is_writable,
-                    }
-                })
-                .collect(),
-            data: ix_data,
-        };
-        invoke(&omnipair_ix, rem)?;
+            ctx.accounts.token_vault.to_account_info(),
+            ctx.accounts.deployer_token.to_account_info(),
+            ctx.accounts.sol_vault.to_account_info(),
+            plan.token_amount_for_pool,
+            &mint_key,
+            vault_bump,
+        )?;
+        vault_burn_tokens(
+            ctx.accounts.token_program.key(),
+            ctx.accounts.mint.to_account_info(),
+            ctx.accounts.token_vault.to_account_info(),
+            ctx.accounts.sol_vault.to_account_info(),
+            plan.leftover_burn,
+            &mint_key,
+            vault_bump,
+        )?;
+        invoke_omnipair_initialize(rem, &config, amount0_in, amount1_in)?;
+        let leftover_burn = plan.leftover_burn;
 
         token_state.gamm_pool = expected_pair;
         token_state.real_sol_reserve = 0;
@@ -738,138 +673,11 @@ pub mod talesfun {
 
     /// Move terminal-price reserves to the signer. Does not CPI a pool.
     /// The client then creates the Dusk market with `@omnipair/dusk-sdk` and calls `link_dusk_market`.
+    ///
+    /// Account checks and the reserve moves live in separate frames. The previous
+    /// handler's stack frame exceeded 4096 bytes and aborted on mainnet before any transfer.
     pub fn release_graduation_reserves(ctx: Context<ReleaseGraduationReserves>) -> Result<()> {
-        let token_state = &mut ctx.accounts.token_state;
-        require_platform_operator(&ctx.accounts.platform, &ctx.accounts.deployer.key())?;
-        require!(
-            token_state.phase == TokenPhase::Graduated,
-            LaunchpadError::NotGraduated
-        );
-        require_keys_eq!(
-            token_state.gamm_pool,
-            Pubkey::default(),
-            LaunchpadError::GammPoolAlreadyLinked
-        );
-        require_keys_eq!(token_state.mint, ctx.accounts.mint.key(), LaunchpadError::InvalidMint);
-
-        let rent_min = sol_vault_rent_exempt_min()?;
-        let vault_lamports = ctx.accounts.sol_vault.lamports();
-        let spendable_lamports = vault_lamports
-            .checked_sub(rent_min)
-            .ok_or(LaunchpadError::MathOverflow)?;
-        let sol_for_pool = token_state.real_sol_reserve;
-        require!(sol_for_pool > 0, LaunchpadError::InsufficientLiquidity);
-        require!(
-            spendable_lamports >= sol_for_pool,
-            LaunchpadError::InsufficientLiquidity
-        );
-        let opener_lamports = spendable_lamports
-            .checked_sub(sol_for_pool)
-            .ok_or(LaunchpadError::MathOverflow)?;
-
-        let v_sol = token_state.virtual_sol_reserve;
-        let v_token = token_state.virtual_token_reserve;
-        let initial_vault_tokens = ctx.accounts.token_vault.amount;
-
-        require!(initial_vault_tokens > 0, LaunchpadError::InsufficientLiquidity);
-        require!(v_sol > 0 && v_token > 0, LaunchpadError::MathOverflow);
-
-        let token_amount_for_pool =
-            token_amount_for_omnipair_at_terminal_price(sol_for_pool, v_sol, v_token)?;
-        require!(token_amount_for_pool > 0, LaunchpadError::InsufficientLiquidity);
-        require!(
-            token_amount_for_pool <= initial_vault_tokens,
-            LaunchpadError::BootstrapPoolTokenMismatch
-        );
-
-        let leftover_burn = initial_vault_tokens
-            .checked_sub(token_amount_for_pool)
-            .ok_or(LaunchpadError::MathOverflow)?;
-
-        let mint_key = token_state.mint;
-        let vault_seeds: &[&[u8]] = &[b"sol_vault", mint_key.as_ref(), &[token_state.vault_bump]];
-        let signer_seeds: &[&[&[u8]]] = &[vault_seeds];
-
-        if opener_lamports > 0 {
-            anchor_lang::system_program::transfer(
-                CpiContext::new_with_signer(
-                    ctx.accounts.system_program.key(),
-                    anchor_lang::system_program::Transfer {
-                        from: ctx.accounts.sol_vault.to_account_info(),
-                        to: ctx.accounts.deployer.to_account_info(),
-                        },
-                    signer_seeds,
-                ),
-                opener_lamports,
-            )?;
-        }
-
-        anchor_lang::system_program::transfer(
-            CpiContext::new_with_signer(
-                ctx.accounts.system_program.key(),
-                anchor_lang::system_program::Transfer {
-                    from: ctx.accounts.sol_vault.to_account_info(),
-                    to: ctx.accounts.deployer_wsol.to_account_info(),
-                },
-                signer_seeds,
-            ),
-            sol_for_pool,
-        )?;
-
-        let sync_ix = anchor_spl::token::spl_token::instruction::sync_native(
-            &ctx.accounts.token_program.key(),
-            &ctx.accounts.deployer_wsol.key(),
-        )?;
-        invoke(
-            &sync_ix,
-            &[
-                ctx.accounts.deployer_wsol.to_account_info(),
-                ctx.accounts.token_program.to_account_info(),
-            ],
-        )?;
-
-        token::transfer(
-            CpiContext::new_with_signer(
-                ctx.accounts.token_program.key(),
-                Transfer {
-                    from: ctx.accounts.token_vault.to_account_info(),
-                    to: ctx.accounts.deployer_token.to_account_info(),
-                    authority: ctx.accounts.sol_vault.to_account_info(),
-                },
-                signer_seeds,
-            ),
-            token_amount_for_pool,
-        )?;
-
-        if leftover_burn > 0 {
-            token::burn(
-                CpiContext::new_with_signer(
-                    ctx.accounts.token_program.key(),
-                    Burn {
-                        mint: ctx.accounts.mint.to_account_info(),
-                        from: ctx.accounts.token_vault.to_account_info(),
-                        authority: ctx.accounts.sol_vault.to_account_info(),
-                    },
-                    signer_seeds,
-                ),
-                leftover_burn,
-            )?;
-        }
-
-        token_state.real_sol_reserve = 0;
-        token_state.real_token_reserve = 0;
-        token_state.creator_fees_accumulated = 0;
-
-        emit!(GraduationReservesReleased {
-            mint: token_state.mint,
-            deployer: ctx.accounts.deployer.key(),
-            sol_amount: sol_for_pool,
-            token_amount: token_amount_for_pool,
-            tokens_burned: leftover_burn,
-            timestamp: Clock::get()?.unix_timestamp,
-        });
-
-        Ok(())
+        release_graduation_reserves_inner(&ctx)
     }
 
     /// Record the Dusk market created by the client SDK. The account must be owned by Dusk.
@@ -1220,10 +1028,10 @@ pub struct BootstrapOmnipairPool<'info> {
         seeds = [b"token_state", token_state.mint.as_ref()],
         bump = token_state.bump
     )]
-    pub token_state: Account<'info, TokenState>,
+    pub token_state: Box<Account<'info, TokenState>>,
 
     #[account(mut, address = token_state.mint)]
-    pub mint: Account<'info, Mint>,
+    pub mint: Box<Account<'info, Mint>>,
 
     #[account(
         mut,
@@ -1237,93 +1045,78 @@ pub struct BootstrapOmnipairPool<'info> {
         associated_token::mint = mint,
         associated_token::authority = sol_vault,
     )]
-    pub token_vault: Account<'info, TokenAccount>,
+    pub token_vault: Box<Account<'info, TokenAccount>>,
 
     #[account(mut)]
     pub deployer: Signer<'info>,
 
     /// Native SOL wrapped mint (So111...).
     #[account(address = anchor_spl::token::spl_token::native_mint::ID)]
-    pub wsol_mint: Account<'info, Mint>,
+    pub wsol_mint: Box<Account<'info, Mint>>,
 
+    /// Created by the client before this instruction. Building the ATA inside
+    /// `try_accounts` overflowed the 4096-byte BPF stack.
     #[account(
-        init_if_needed,
-        payer = deployer,
+        mut,
         associated_token::mint = wsol_mint,
         associated_token::authority = deployer,
     )]
-    pub deployer_wsol: Account<'info, TokenAccount>,
+    pub deployer_wsol: Box<Account<'info, TokenAccount>>,
 
     #[account(
-        init_if_needed,
-        payer = deployer,
+        mut,
         associated_token::mint = mint,
         associated_token::authority = deployer,
     )]
-    pub deployer_token: Account<'info, TokenAccount>,
+    pub deployer_token: Box<Account<'info, TokenAccount>>,
 
     pub system_program: Program<'info, System>,
     pub token_program: Program<'info, Token>,
     pub associated_token_program: Program<'info, AssociatedToken>,
 
     #[account(seeds = [b"platform"], bump = platform.bump)]
-    pub platform: Account<'info, PlatformState>,
+    pub platform: Box<Account<'info, PlatformState>>,
 }
 
 #[derive(Accounts)]
 pub struct ReleaseGraduationReserves<'info> {
-    #[account(
-        mut,
-        seeds = [b"token_state", token_state.mint.as_ref()],
-        bump = token_state.bump
-    )]
-    pub token_state: Account<'info, TokenState>,
+    /// CHECK: PDA, owner, and `TokenState` are checked in `read_release_snapshot`.
+    /// Typed accounts here made `try_accounts` plus the handler exceed the BPF stack.
+    #[account(mut)]
+    pub token_state: UncheckedAccount<'info>,
 
-    #[account(mut, address = token_state.mint)]
-    pub mint: Account<'info, Mint>,
+    /// CHECK: must be `token_state.mint` and owned by the token program.
+    #[account(mut)]
+    pub mint: UncheckedAccount<'info>,
 
-    #[account(
-        mut,
-        seeds = [b"sol_vault", token_state.mint.as_ref()],
-        bump = token_state.vault_bump
-    )]
-    pub sol_vault: SystemAccount<'info>,
+    /// CHECK: `sol_vault` PDA for `mint`.
+    #[account(mut)]
+    pub sol_vault: UncheckedAccount<'info>,
 
-    #[account(
-        mut,
-        associated_token::mint = mint,
-        associated_token::authority = sol_vault,
-    )]
-    pub token_vault: Account<'info, TokenAccount>,
+    /// CHECK: ATA of `sol_vault` for `mint`. Client does not create this; it exists from `create_token`.
+    #[account(mut)]
+    pub token_vault: UncheckedAccount<'info>,
 
     #[account(mut)]
     pub deployer: Signer<'info>,
 
-    #[account(address = anchor_spl::token::spl_token::native_mint::ID)]
-    pub wsol_mint: Account<'info, Mint>,
+    /// CHECK: native mint.
+    pub wsol_mint: UncheckedAccount<'info>,
 
-    #[account(
-        init_if_needed,
-        payer = deployer,
-        associated_token::mint = wsol_mint,
-        associated_token::authority = deployer,
-    )]
-    pub deployer_wsol: Account<'info, TokenAccount>,
+    /// CHECK: deployer WSOL ATA. The client creates it before this instruction.
+    #[account(mut)]
+    pub deployer_wsol: UncheckedAccount<'info>,
 
-    #[account(
-        init_if_needed,
-        payer = deployer,
-        associated_token::mint = mint,
-        associated_token::authority = deployer,
-    )]
-    pub deployer_token: Account<'info, TokenAccount>,
+    /// CHECK: deployer token ATA. The client creates it before this instruction.
+    #[account(mut)]
+    pub deployer_token: UncheckedAccount<'info>,
 
     pub system_program: Program<'info, System>,
     pub token_program: Program<'info, Token>,
     pub associated_token_program: Program<'info, AssociatedToken>,
 
-    #[account(seeds = [b"platform"], bump = platform.bump)]
-    pub platform: Account<'info, PlatformState>,
+    /// CHECK: platform PDA. Signer must be `platform.authority`.
+    pub platform: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
@@ -1496,6 +1289,352 @@ pub struct OmnipairPoolBootstrapped {
 pub enum TradeType {
     Buy,
     Sell,
+}
+
+struct ReleaseSnap {
+    mint: Pubkey,
+    real_sol_reserve: u64,
+    virtual_sol_reserve: u64,
+    virtual_token_reserve: u64,
+    vault_bump: u8,
+}
+
+/// One frame. Deserializing `TokenState` in the instruction handler overflowed the BPF stack.
+#[inline(never)]
+fn read_release_snapshot(token_state: &AccountInfo, mint: &Pubkey) -> Result<ReleaseSnap> {
+    require_keys_eq!(*token_state.owner, crate::ID, LaunchpadError::InvalidMint);
+    let (state_pda, _) =
+        Pubkey::find_program_address(&[b"token_state", mint.as_ref()], &crate::ID);
+    require_keys_eq!(token_state.key(), state_pda, LaunchpadError::InvalidMint);
+
+    let data = token_state.try_borrow_data()?;
+    let state = TokenState::try_deserialize(&mut &data[..])?;
+    require!(
+        state.phase == TokenPhase::Graduated,
+        LaunchpadError::NotGraduated
+    );
+    require_keys_eq!(
+        state.gamm_pool,
+        Pubkey::default(),
+        LaunchpadError::GammPoolAlreadyLinked
+    );
+    require_keys_eq!(state.mint, *mint, LaunchpadError::InvalidMint);
+    Ok(ReleaseSnap {
+        mint: state.mint,
+        real_sol_reserve: state.real_sol_reserve,
+        virtual_sol_reserve: state.virtual_sol_reserve,
+        virtual_token_reserve: state.virtual_token_reserve,
+        vault_bump: state.vault_bump,
+    })
+}
+
+#[inline(never)]
+fn assert_release_accounts(ctx: &Context<ReleaseGraduationReserves>, snap: &ReleaseSnap) -> Result<()> {
+    let deployer = ctx.accounts.deployer.key();
+    let mint = ctx.accounts.mint.key();
+    require_keys_eq!(*ctx.accounts.mint.owner, ctx.accounts.token_program.key(), LaunchpadError::InvalidMint);
+    require_keys_eq!(
+        ctx.accounts.wsol_mint.key(),
+        anchor_spl::token::spl_token::native_mint::ID,
+        LaunchpadError::InvalidMint
+    );
+    require_keys_eq!(*ctx.accounts.platform.owner, crate::ID, LaunchpadError::Unauthorized);
+    let (platform_pda, _) = Pubkey::find_program_address(&[b"platform"], &crate::ID);
+    require_keys_eq!(ctx.accounts.platform.key(), platform_pda, LaunchpadError::Unauthorized);
+    {
+        let data = ctx.accounts.platform.try_borrow_data()?;
+        let platform = PlatformState::try_deserialize(&mut &data[..])?;
+        require_keys_eq!(platform.authority, deployer, LaunchpadError::Unauthorized);
+    }
+
+    require_keys_eq!(*ctx.accounts.sol_vault.owner, System::id(), LaunchpadError::InvalidMint);
+    let vault_pda = Pubkey::create_program_address(
+        &[b"sol_vault", mint.as_ref(), &[snap.vault_bump]],
+        &crate::ID,
+    )
+    .map_err(|_| error!(LaunchpadError::InvalidMint))?;
+    require_keys_eq!(ctx.accounts.sol_vault.key(), vault_pda, LaunchpadError::InvalidMint);
+
+    let token_vault_ata = anchor_spl::associated_token::get_associated_token_address(&vault_pda, &mint);
+    require_keys_eq!(
+        ctx.accounts.token_vault.key(),
+        token_vault_ata,
+        LaunchpadError::OmnipairDeployerAtas
+    );
+    let wsol = anchor_spl::token::spl_token::native_mint::ID;
+    let deployer_wsol = anchor_spl::associated_token::get_associated_token_address(&deployer, &wsol);
+    let deployer_token = anchor_spl::associated_token::get_associated_token_address(&deployer, &mint);
+    require_keys_eq!(
+        ctx.accounts.deployer_wsol.key(),
+        deployer_wsol,
+        LaunchpadError::OmnipairDeployerAtas
+    );
+    require_keys_eq!(
+        ctx.accounts.deployer_token.key(),
+        deployer_token,
+        LaunchpadError::OmnipairDeployerAtas
+    );
+    Ok(())
+}
+
+#[inline(never)]
+fn token_account_amount(account: &AccountInfo) -> Result<u64> {
+    let data = account.try_borrow_data()?;
+    let token_account = TokenAccount::try_deserialize(&mut &data[..])?;
+    Ok(token_account.amount)
+}
+
+#[inline(never)]
+fn commit_released_reserves(token_state: &AccountInfo) -> Result<()> {
+    let mut data = token_state.try_borrow_mut_data()?;
+    let mut state = TokenState::try_deserialize(&mut &data[..])?;
+    state.real_sol_reserve = 0;
+    state.real_token_reserve = 0;
+    state.creator_fees_accumulated = 0;
+    let mut cursor = std::io::Cursor::new(&mut data[..]);
+    state.try_serialize(&mut cursor)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn release_graduation_reserves_inner(ctx: &Context<ReleaseGraduationReserves>) -> Result<()> {
+    let snap = read_release_snapshot(
+        &ctx.accounts.token_state.to_account_info(),
+        &ctx.accounts.mint.key(),
+    )?;
+    assert_release_accounts(ctx, &snap)?;
+    let vault_tokens = token_account_amount(&ctx.accounts.token_vault.to_account_info())?;
+    let plan = plan_pool_seed(
+        snap.real_sol_reserve,
+        snap.virtual_sol_reserve,
+        snap.virtual_token_reserve,
+        ctx.accounts.sol_vault.lamports(),
+        vault_tokens,
+    )?;
+    let mint_key = snap.mint;
+    let vault_bump = snap.vault_bump;
+    vault_transfer_lamports(
+        ctx.accounts.system_program.key(),
+        ctx.accounts.sol_vault.to_account_info(),
+        ctx.accounts.deployer.to_account_info(),
+        plan.opener_lamports,
+        &mint_key,
+        vault_bump,
+    )?;
+    vault_transfer_lamports(
+        ctx.accounts.system_program.key(),
+        ctx.accounts.sol_vault.to_account_info(),
+        ctx.accounts.deployer_wsol.to_account_info(),
+        plan.sol_for_pool,
+        &mint_key,
+        vault_bump,
+    )?;
+    sync_wrapped_sol(
+        ctx.accounts.token_program.to_account_info(),
+        ctx.accounts.deployer_wsol.to_account_info(),
+    )?;
+    vault_transfer_tokens(
+        ctx.accounts.token_program.key(),
+        ctx.accounts.token_vault.to_account_info(),
+        ctx.accounts.deployer_token.to_account_info(),
+        ctx.accounts.sol_vault.to_account_info(),
+        plan.token_amount_for_pool,
+        &mint_key,
+        vault_bump,
+    )?;
+    vault_burn_tokens(
+        ctx.accounts.token_program.key(),
+        ctx.accounts.mint.to_account_info(),
+        ctx.accounts.token_vault.to_account_info(),
+        ctx.accounts.sol_vault.to_account_info(),
+        plan.leftover_burn,
+        &mint_key,
+        vault_bump,
+    )?;
+    commit_released_reserves(&ctx.accounts.token_state.to_account_info())?;
+
+    emit!(GraduationReservesReleased {
+        mint: mint_key,
+        deployer: ctx.accounts.deployer.key(),
+        sol_amount: plan.sol_for_pool,
+        token_amount: plan.token_amount_for_pool,
+        tokens_burned: plan.leftover_burn,
+        timestamp: Clock::get()?.unix_timestamp,
+    });
+    Ok(())
+}
+
+struct PoolSeedPlan {
+    sol_for_pool: u64,
+    opener_lamports: u64,
+    token_amount_for_pool: u64,
+    leftover_burn: u64,
+}
+
+/// Kept out of the instruction handlers so their BPF frames stay under 4096 bytes.
+#[inline(never)]
+fn plan_pool_seed(
+    real_sol_reserve: u64,
+    virtual_sol: u64,
+    virtual_token: u64,
+    vault_lamports: u64,
+    vault_tokens: u64,
+) -> Result<PoolSeedPlan> {
+    let rent_min = sol_vault_rent_exempt_min()?;
+    let spendable_lamports = vault_lamports
+        .checked_sub(rent_min)
+        .ok_or(LaunchpadError::MathOverflow)?;
+    require!(real_sol_reserve > 0, LaunchpadError::InsufficientLiquidity);
+    require!(
+        spendable_lamports >= real_sol_reserve,
+        LaunchpadError::InsufficientLiquidity
+    );
+    let opener_lamports = spendable_lamports
+        .checked_sub(real_sol_reserve)
+        .ok_or(LaunchpadError::MathOverflow)?;
+    require!(vault_tokens > 0, LaunchpadError::InsufficientLiquidity);
+    require!(
+        virtual_sol > 0 && virtual_token > 0,
+        LaunchpadError::MathOverflow
+    );
+    let token_amount_for_pool = token_amount_for_omnipair_at_terminal_price(
+        real_sol_reserve,
+        virtual_sol,
+        virtual_token,
+    )?;
+    require!(token_amount_for_pool > 0, LaunchpadError::InsufficientLiquidity);
+    require!(
+        token_amount_for_pool <= vault_tokens,
+        LaunchpadError::BootstrapPoolTokenMismatch
+    );
+    let leftover_burn = vault_tokens
+        .checked_sub(token_amount_for_pool)
+        .ok_or(LaunchpadError::MathOverflow)?;
+    Ok(PoolSeedPlan {
+        sol_for_pool: real_sol_reserve,
+        opener_lamports,
+        token_amount_for_pool,
+        leftover_burn,
+    })
+}
+
+#[inline(never)]
+fn vault_transfer_lamports<'a>(
+    system_program: Pubkey,
+    sol_vault: AccountInfo<'a>,
+    to: AccountInfo<'a>,
+    lamports: u64,
+    mint: &Pubkey,
+    vault_bump: u8,
+) -> Result<()> {
+    if lamports == 0 {
+        return Ok(());
+    }
+    let bump = [vault_bump];
+    let seeds: &[&[u8]] = &[b"sol_vault", mint.as_ref(), &bump];
+    anchor_lang::system_program::transfer(
+        CpiContext::new_with_signer(
+            system_program,
+            anchor_lang::system_program::Transfer {
+                from: sol_vault,
+                to,
+            },
+            &[seeds],
+        ),
+        lamports,
+    )?;
+    Ok(())
+}
+
+#[inline(never)]
+fn sync_wrapped_sol<'a>(token_program: AccountInfo<'a>, wsol_ata: AccountInfo<'a>) -> Result<()> {
+    let sync_ix = anchor_spl::token::spl_token::instruction::sync_native(
+        &token_program.key(),
+        &wsol_ata.key(),
+    )?;
+    invoke(&sync_ix, &[wsol_ata, token_program])?;
+    Ok(())
+}
+
+#[inline(never)]
+fn vault_transfer_tokens<'a>(
+    token_program: Pubkey,
+    token_vault: AccountInfo<'a>,
+    dest: AccountInfo<'a>,
+    sol_vault: AccountInfo<'a>,
+    amount: u64,
+    mint: &Pubkey,
+    vault_bump: u8,
+) -> Result<()> {
+    let bump = [vault_bump];
+    let seeds: &[&[u8]] = &[b"sol_vault", mint.as_ref(), &bump];
+    token::transfer(
+        CpiContext::new_with_signer(
+            token_program,
+            Transfer {
+                from: token_vault,
+                to: dest,
+                authority: sol_vault,
+            },
+            &[seeds],
+        ),
+        amount,
+    )?;
+    Ok(())
+}
+
+#[inline(never)]
+fn vault_burn_tokens<'a>(
+    token_program: Pubkey,
+    mint_account: AccountInfo<'a>,
+    token_vault: AccountInfo<'a>,
+    sol_vault: AccountInfo<'a>,
+    amount: u64,
+    mint: &Pubkey,
+    vault_bump: u8,
+) -> Result<()> {
+    if amount == 0 {
+        return Ok(());
+    }
+    let bump = [vault_bump];
+    let seeds: &[&[u8]] = &[b"sol_vault", mint.as_ref(), &bump];
+    token::burn(
+        CpiContext::new_with_signer(
+            token_program,
+            Burn {
+                mint: mint_account,
+                from: token_vault,
+                authority: sol_vault,
+            },
+            &[seeds],
+        ),
+        amount,
+    )?;
+    Ok(())
+}
+
+#[inline(never)]
+fn invoke_omnipair_initialize<'a>(
+    rem: &[AccountInfo<'a>],
+    config: &OmnipairPoolConfigArgs,
+    amount0_in: u64,
+    amount1_in: u64,
+) -> Result<()> {
+    let ix_data = build_omnipair_initialize_ix_data(config, amount0_in, amount1_in)?;
+    let omnipair_ix = Instruction {
+        program_id: OMNIPAIR_PROGRAM_ID,
+        accounts: rem
+            .iter()
+            .map(|account| anchor_lang::solana_program::instruction::AccountMeta {
+                pubkey: account.key(),
+                is_signer: account.is_signer,
+                is_writable: account.is_writable,
+            })
+            .collect(),
+        data: ix_data,
+    };
+    invoke(&omnipair_ix, rem)?;
+    Ok(())
 }
 
 /// Shared graduation: keep the curve SOL plus up to 0.2 SOL of fees in `sol_vault`.

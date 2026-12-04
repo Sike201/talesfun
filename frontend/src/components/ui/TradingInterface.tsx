@@ -35,6 +35,7 @@ import { useWalletBalances } from "@/hooks/useWalletBalances";
 import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
 import { formatCompactMcap } from "@/components/token/ClosePositionModal";
 import { sendBondingSwapTx } from "@/lib/bondingSwap";
+import { hasRealOmnipairPoolOnChain } from "@/lib/program";
 import { useProgram } from "@/hooks/useProgram";
 import {
   quoteBondingBuy,
@@ -533,10 +534,17 @@ export default function TradingInterface({
     { id: "swap", label: "Swap" },
     { id: "leverage", label: "Leverage" },
   ];
-  const tabs =
-    modes && modes.length > 0
-      ? allTabs.filter(t => modes.includes(t.id))
-      : allTabs;
+  // Graduated, but the curve SOL is still in the vault. Holders can sell back
+  // until a pool is actually linked.
+  const curveExit =
+    curveFilled(token) && !hasRealOmnipairPoolOnChain(token);
+  const tabs = (
+    curveExit
+      ? allTabs.filter(t => t.id === "swap")
+      : modes && modes.length > 0
+        ? allTabs.filter(t => modes.includes(t.id))
+        : allTabs
+  );
   const [mode, setMode] = useState<Mode>(() => {
     if (modes && modes.length > 0 && !modes.includes(initialMode)) {
       return modes[0]!;
@@ -549,7 +557,7 @@ export default function TradingInterface({
     usingPoolSpot &&
     omnipairPoolSnapshot != null &&
     omnipairPoolSnapshot.spotPriceSol > 0;
-  const holdForMarket = curveFilled(token) && !omnipairSwapReady;
+  const holdForMarket = curveFilled(token) && !omnipairSwapReady && !curveExit;
 
   return (
     <div className="rounded-2xl border border-white/[0.08] bg-[#0c0c0c]">
@@ -586,6 +594,7 @@ export default function TradingInterface({
                 spotPriceSol={usingPoolSpot ? spotPriceSol! : null}
                 omnipairPoolSnapshot={omnipairSwapReady ? omnipairPoolSnapshot! : null}
                 poolResolving={poolResolving}
+                sellOnly={curveExit}
               />
             ) : null}
             {mode === "leverage" ? (
@@ -742,12 +751,15 @@ function SwapPanel({
   spotPriceSol,
   omnipairPoolSnapshot,
   poolResolving = false,
+  sellOnly = false,
 }: {
   token: Token;
   connected: boolean;
   spotPriceSol: number | null;
   omnipairPoolSnapshot: OmnipairPoolSnapshot | null;
   poolResolving?: boolean;
+  /** Curve finished, pool not linked. Sell back into the vault. Buys stay closed. */
+  sellOnly?: boolean;
 }) {
   const { connection } = useConnection();
   const walletAdapter = useWallet();
@@ -760,11 +772,17 @@ function SwapPanel({
     loading: walletBalLoading,
     refreshBalances,
   } = useWalletBalances(token.mint);
-  const [side, setSide] = useState<"buy" | "sell">("buy");
+  const [side, setSide] = useState<"buy" | "sell">(sellOnly ? "sell" : "buy");
   const [amount, setAmount] = useState("");
   const [slippage, setSlippage] = useState("8");
   const [loading, setLoading] = useState(false);
   const [flipTurns, setFlipTurns] = useState(0);
+
+  useEffect(() => {
+    if (!sellOnly || side === "sell") return;
+    setSide("sell");
+    setAmount("");
+  }, [sellOnly, side]);
 
   const bondingMode = !omnipairPoolSnapshot && !poolResolving;
   const bondingQuoteReady =
@@ -855,7 +873,11 @@ function SwapPanel({
     const curveFull =
       token.phase !== "bonding" ||
       (token.targetSOL > 0 && token.solRaised >= token.targetSOL - 1e-8);
-    if (curveFull && !omnipairPoolSnapshot) {
+    if (sellOnly && side === "buy") {
+      toast.error("Buys wait until the pool is open. You can sell back into the curve.");
+      return;
+    }
+    if (curveFull && !omnipairPoolSnapshot && !(sellOnly && side === "sell")) {
       toast.error("Something is happening. Swaps are paused while the market opens.");
       return;
     }
@@ -1024,6 +1046,7 @@ function SwapPanel({
       : "—";
 
   const flipSide = () => {
+    if (sellOnly) return;
     setFlipTurns(n => n + 1);
     setSide(s => (s === "buy" ? "sell" : "buy"));
     setAmount("");
@@ -1034,6 +1057,11 @@ function SwapPanel({
 
   return (
     <div className="space-y-2.5">
+      {sellOnly ? (
+        <p className="px-1 text-[12px] leading-relaxed text-white/45">
+          The pool is not open yet. This sells your tokens back into the curve.
+        </p>
+      ) : null}
       <div className="flex flex-col">
         <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2">
           <div className="mb-1 flex items-center justify-between gap-2">
@@ -1092,7 +1120,7 @@ function SwapPanel({
           <button
             type="button"
             aria-label={`Flip tokens: sell ${receiveToken}, receive ${sellToken}`}
-            disabled={loading}
+            disabled={loading || sellOnly}
             onClick={flipSide}
             className="flex size-7 items-center justify-center rounded-full border border-white/12 bg-[#121212] text-white/65 ring-4 ring-[#0c0c0c] transition-colors hover:border-white/25 hover:text-white disabled:opacity-40"
           >
