@@ -2,8 +2,34 @@ import bs58 from "bs58";
 import {
   Connection,
   Transaction,
+  type BlockhashWithExpiryBlockHeight,
   type SendOptions,
 } from "@solana/web3.js";
+
+/**
+ * `getLatestBlockhash` throws "failed to get recent blockhash" on any RPC
+ * error. The browser gate used to surface that on the first 429. `processed`
+ * is the hash leaders are building on, and a short retry covers a cold gate.
+ */
+export async function latestBlockhash(
+  connection: Connection
+): Promise<BlockhashWithExpiryBlockHeight> {
+  let last: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await connection.getLatestBlockhash("processed");
+    } catch (e) {
+      last = e;
+      await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
+    }
+  }
+  const message = last instanceof Error ? last.message : String(last ?? "");
+  throw new Error(
+    message.toLowerCase().includes("blockhash")
+      ? message
+      : `failed to get recent blockhash: ${message}`
+  );
+}
 
 export function signatureFromSignedLegacyTransaction(tx: Transaction): string | null {
   const buf = tx.signature;
@@ -42,7 +68,30 @@ export function isTransientConfirmationFailure(e: unknown): boolean {
 }
 
 /**
+ * Status polling often stays empty for a while after the block already has the
+ * transaction. A direct lookup is enough to unlock the button.
+ */
+async function transactionAlreadyLanded(
+  connection: Connection,
+  signature: string
+): Promise<"landed" | "failed" | "unknown"> {
+  try {
+    const tx = await connection.getTransaction(signature, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    if (!tx) return "unknown";
+    if (tx.meta?.err) return "failed";
+    return "landed";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
  * Confirm via `getSignatureStatuses` only (avoids flaky WS `confirmTransaction`).
+ * `processed` counts: the swap is already in a block, so the UI should not
+ * wait on `confirmed`.
  */
 export async function pollSignatureUntilConfirmed(
   connection: Connection,
@@ -51,12 +100,21 @@ export async function pollSignatureUntilConfirmed(
 ): Promise<void> {
   const timeoutMs = opts?.timeoutMs ?? 120_000;
   const start = Date.now();
+  let lookups = 0;
   while (Date.now() - start < timeoutMs) {
     const { value } = await connection.getSignatureStatuses([signature], {
       searchTransactionHistory: true,
     });
     const st = value[0];
     if (st == null) {
+      if (lookups < 4 && Date.now() - start > 800) {
+        lookups += 1;
+        const landed = await transactionAlreadyLanded(connection, signature);
+        if (landed === "landed") return;
+        if (landed === "failed") {
+          throw new Error("Transaction failed on-chain");
+        }
+      }
       await new Promise(r => setTimeout(r, 400));
       continue;
     }
@@ -64,11 +122,18 @@ export async function pollSignatureUntilConfirmed(
       throw new Error(`Transaction failed on-chain: ${JSON.stringify(st.err)}`);
     }
     const c = st.confirmationStatus;
-    if (c === "confirmed" || c === "finalized") {
+    if (
+      c === "processed" ||
+      c === "confirmed" ||
+      c === "finalized" ||
+      st.confirmations != null
+    ) {
       return;
     }
     await new Promise(r => setTimeout(r, 350));
   }
+  const landed = await transactionAlreadyLanded(connection, signature);
+  if (landed === "landed") return;
   throw new Error(
     `Transaction confirmation timed out after ${timeoutMs}ms (signature status polling)`
   );

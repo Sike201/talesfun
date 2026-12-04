@@ -25,6 +25,7 @@ import {
   Transaction,
   VersionedTransaction,
   TransactionInstruction,
+  type BlockhashWithExpiryBlockHeight,
 } from "@solana/web3.js";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import {
@@ -221,14 +222,88 @@ function hasComputeBudgetTag(
   );
 }
 
+type SendLegacyOptions = {
+  /**
+   * "sent" returns as soon as the wallet has signed and the cluster has
+   * accepted the bytes. Landing continues in the background.
+   */
+  settle?: "sent" | "confirmed";
+  blockhash?: BlockhashWithExpiryBlockHeight;
+  /** Skip the RPC preflight. Use after this process already simulated. */
+  skipPreflight?: boolean;
+};
+
+function keepLanded(params: {
+  connection: Connection;
+  raw: Buffer | Uint8Array;
+  signature: string;
+  lastValidBlockHeight: number;
+}) {
+  const { connection, raw, signature, lastValidBlockHeight } = params;
+  void (async () => {
+    const { pollSignatureUntilConfirmed } = await import("./txConfirmPoll");
+    const started = Date.now();
+    while (Date.now() - started < 40_000) {
+      try {
+        await pollSignatureUntilConfirmed(connection, signature, {
+          timeoutMs: 4_000,
+        });
+        return;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (/failed on-chain/i.test(message)) {
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(
+              new CustomEvent("tales:tx-failed", {
+                detail: { signature, message },
+              })
+            );
+          }
+          return;
+        }
+        try {
+          const height = await connection.getBlockHeight("processed");
+          if (height > lastValidBlockHeight) {
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(
+                new CustomEvent("tales:tx-failed", {
+                  detail: {
+                    signature,
+                    message:
+                      "Network was busy and the transaction expired before it landed. Try again.",
+                  },
+                })
+              );
+            }
+            return;
+          }
+        } catch {
+          /* height lookup can fail while the tx is still in flight */
+        }
+        try {
+          await connection.sendRawTransaction(raw, {
+            skipPreflight: true,
+            maxRetries: 0,
+          });
+        } catch {
+          /* duplicate / already processed — keep polling */
+        }
+      }
+    }
+  })();
+}
+
 async function sendLegacy(
   connection: Connection,
   wallet: AnchorWallet,
   instructions: TransactionInstruction[],
   extra: Keypair[] = [],
-  computeUnits = 400_000
+  computeUnits = 400_000,
+  options?: SendLegacyOptions
 ): Promise<string> {
-  const { pollSignatureUntilConfirmed } = await import("./txConfirmPoll");
+  const { pollSignatureUntilConfirmed, latestBlockhash } = await import(
+    "./txConfirmPoll"
+  );
 
   const prefixed: TransactionInstruction[] = [];
   if (!hasComputeBudgetTag(instructions, CU_PRICE_TAG)) {
@@ -244,10 +319,8 @@ async function sendLegacy(
     );
   }
 
-  // Fresh blockhash immediately before sign — leverage opens simulate first
-  // and that window used to burn the old hash before Phantom returned.
   const { blockhash, lastValidBlockHeight } =
-    await connection.getLatestBlockhash("confirmed");
+    options?.blockhash ?? (await latestBlockhash(connection));
   const tx = new Transaction({
     feePayer: wallet.publicKey,
     blockhash,
@@ -257,10 +330,16 @@ async function sendLegacy(
   for (const kp of extra) tx.partialSign(kp);
   const signed = await wallet.signTransaction(tx);
   const raw = signed.serialize();
+  const skipPreflight = options?.skipPreflight === true;
   const signature = await connection.sendRawTransaction(raw, {
-    skipPreflight: false,
-    maxRetries: 0,
+    skipPreflight,
+    maxRetries: skipPreflight ? 2 : 0,
   });
+
+  if (options?.settle === "sent") {
+    keepLanded({ connection, raw, signature, lastValidBlockHeight });
+    return signature;
+  }
 
   // Keep the same signed bytes in flight until the hash expires. Waiting on a
   // websocket confirm is what surfaced "block height exceeded" on longs.
@@ -272,8 +351,16 @@ async function sendLegacy(
       });
       return signature;
     } catch (err) {
-      const height = await connection.getBlockHeight("confirmed");
+      const height = await connection.getBlockHeight("processed");
       if (height > lastValidBlockHeight) {
+        try {
+          await pollSignatureUntilConfirmed(connection, signature, {
+            timeoutMs: 4_000,
+          });
+          return signature;
+        } catch {
+          /* status really is missing — the blockhash is gone */
+        }
         throw new Error(
           "Network was busy and the transaction expired before it landed. Try again."
         );
@@ -299,7 +386,8 @@ async function sendVersioned(
   const signed = await wallet.signTransaction(tx as unknown as Transaction);
   const raw = (signed as unknown as VersionedTransaction).serialize();
   const signature = await connection.sendRawTransaction(raw, { maxRetries: 3 });
-  const latest = await connection.getLatestBlockhash("confirmed");
+  const { latestBlockhash } = await import("./txConfirmPoll");
+  const latest = await latestBlockhash(connection);
   await connection.confirmTransaction(
     { signature, blockhash: latest.blockhash, lastValidBlockHeight: latest.lastValidBlockHeight },
     "confirmed"
@@ -1231,7 +1319,8 @@ export async function graduateToDuskMarket(params: {
       plan.address,
       plan.addresses.length
     );
-    const { blockhash } = await connection.getLatestBlockhash("confirmed");
+    const { latestBlockhash } = await import("./txConfirmPoll");
+    const { blockhash } = await latestBlockhash(connection);
     // Always create idempotently. A non-token account at this address, or a
     // lookup-table entry that resolves before the ATA exists, makes
     // InitializeMarket fail with AccountNotInitialized.
@@ -1537,13 +1626,21 @@ export async function sendDuskOpenLeverageTx(params: {
   // (that turned a 3.0× pick into 2.8× after the user confirmed).
   let lev = Math.max(1, leverage);
   const dusk = duskFor(connection, wallet);
-  // Clear IncomeEpochNeedsRollover before sizing the open.
-  await ensureDuskIncomeEpochsRolled({
-    connection,
-    wallet,
-    market: snapshot.pair,
-  });
-  const market = await dusk.get.market(snapshot.pair);
+  const { latestBlockhash } = await import("./txConfirmPoll");
+  // Start the hash while the market account loads so the wallet prompt is not
+  // waiting on a second round trip.
+  void latestBlockhash(connection).catch(() => undefined);
+  const ownerWsolEarly = getAssociatedTokenAddressSync(
+    NATIVE_MINT,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  // Market and the WSOL account are independent. Fetch both before the wallet prompt.
+  const [market, wsolInfo] = await Promise.all([
+    dusk.get.market(snapshot.pair),
+    connection.getAccountInfo(ownerWsolEarly, "processed"),
+  ]);
   const baseMint = asPubkey(market.baseSide.assetMint);
   const quoteMint = asPubkey(market.quoteSide.assetMint);
   const projectIsBase = baseMint.equals(snapshot.projectMint);
@@ -1580,16 +1677,11 @@ export async function sendDuskOpenLeverageTx(params: {
     false,
     TOKEN_PROGRAM_ID
   );
-  const ownerWsol = getAssociatedTokenAddressSync(
-    NATIVE_MINT,
-    owner,
-    false,
-    TOKEN_PROGRAM_ID
-  );
+  const ownerWsol = ownerWsolEarly;
 
   const setupBase: TransactionInstruction[] = [];
   // Flush leftover WSOL so Phantom doesn't show an "Unknown" token debit.
-  if (await connection.getAccountInfo(ownerWsol)) {
+  if (wsolInfo) {
     setupBase.push(
       createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID)
     );
@@ -1710,11 +1802,13 @@ export async function sendDuskOpenLeverageTx(params: {
     imTooLow: boolean;
     needsIncomeRoll: boolean;
     logs: string[];
+    blockhash: BlockhashWithExpiryBlockHeight;
   }> {
-    const { blockhash } = await connection.getLatestBlockhash("confirmed");
+    const { latestBlockhash } = await import("./txConfirmPoll");
+    const hash = await latestBlockhash(connection);
     const tx = new Transaction({
       feePayer: owner,
-      recentBlockhash: blockhash,
+      recentBlockhash: hash.blockhash,
     }).add(...ixs);
     // Legacy Transaction simulate: 2nd arg must be signers[] or undefined
     // (object config throws "Invalid arguments" in web3.js).
@@ -1722,7 +1816,7 @@ export async function sendDuskOpenLeverageTx(params: {
     const logs = sim.value.logs ?? [];
     const err = sim.value.err;
     if (!err) {
-      return { ok: true, imTooLow: false, needsIncomeRoll: false, logs };
+      return { ok: true, imTooLow: false, needsIncomeRoll: false, logs, blockhash: hash };
     }
     const blob = logs.join("\n") + JSON.stringify(err);
     return {
@@ -1730,6 +1824,7 @@ export async function sendDuskOpenLeverageTx(params: {
       imTooLow: /LeverageInitialMarginTooLow|0x17ea/i.test(blob),
       needsIncomeRoll: /IncomeEpochNeedsRollover|0x17fb/i.test(blob),
       logs,
+      blockhash: hash,
     };
   }
 
@@ -1762,14 +1857,14 @@ export async function sendDuskOpenLeverageTx(params: {
     throw new Error(tip);
   }
 
-  const signature = await sendLegacy(connection, wallet, built.ixs);
-
-  // Never leave leftover WSOL from margin wrap.
-  try {
-    await unwrapWsolAta({ connection, wallet });
-  } catch (e) {
-    console.warn("[dusk] post-open WSOL unwrap", e);
-  }
+  const signature = await sendLegacy(
+    connection,
+    wallet,
+    built.ixs,
+    [],
+    400_000,
+    { settle: "sent", skipPreflight: true, blockhash: sim.blockhash }
+  );
 
   return {
     sigs: [signature],
@@ -1822,12 +1917,30 @@ export async function sendDuskAddToLeverageTx(params: {
   if (!(marginUi > 0)) throw new Error("Enter margin");
   const positionId = new PublicKey(params.positionId);
   const dusk = duskFor(connection, wallet);
-  await ensureDuskIncomeEpochsRolled({
-    connection,
-    wallet,
-    market: snapshot.pair,
-  });
-  const market = await dusk.get.market(snapshot.pair);
+  const { latestBlockhash } = await import("./txConfirmPoll");
+  void latestBlockhash(connection).catch(() => undefined);
+  const [leveragePosition] = deriveLeveragePositionAddress(
+    snapshot.pair,
+    owner,
+    positionId
+  );
+  const ownerWsol = getAssociatedTokenAddressSync(
+    NATIVE_MINT,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  const [market, loadedPos, wsolInfo] = await Promise.all([
+    dusk.get.market(snapshot.pair),
+    dusk.get.leveragePosition(leveragePosition).catch(() => null),
+    connection.getAccountInfo(ownerWsol, "processed"),
+  ]);
+  if (!loadedPos) {
+    throw new Error(
+      "That position is no longer open on-chain — refresh and open a new one."
+    );
+  }
+  const pos = loadedPos;
   const baseMint = asPubkey(market.baseSide.assetMint);
   const quoteMint = asPubkey(market.quoteSide.assetMint);
   const projectIsBase = baseMint.equals(snapshot.projectMint);
@@ -1850,20 +1963,6 @@ export async function sendDuskAddToLeverageTx(params: {
         );
   if (marginRaw <= BigInt(0)) throw new Error("Margin too small");
 
-  const [leveragePosition] = deriveLeveragePositionAddress(
-    snapshot.pair,
-    owner,
-    positionId
-  );
-  // Fail fast with a clear message if localStorage points at a closed PDA.
-  let pos: Awaited<ReturnType<typeof dusk.get.leveragePosition>>;
-  try {
-    pos = await dusk.get.leveragePosition(leveragePosition);
-  } catch {
-    throw new Error(
-      "That position is no longer open on-chain — refresh and open a new one."
-    );
-  }
   // Slice leverage is the slider (1× = extra margin, no new borrow).
   // Reusing the position multiplier turned a 1× top-up into another 2.8× borrow.
   const onChainBps = Number(
@@ -1884,17 +1983,11 @@ export async function sendDuskAddToLeverageTx(params: {
     false,
     TOKEN_PROGRAM_ID
   );
-  const ownerWsol = getAssociatedTokenAddressSync(
-    NATIVE_MINT,
-    owner,
-    false,
-    TOKEN_PROGRAM_ID
-  );
 
   const setupBase: TransactionInstruction[] = [];
   // Flush leftover WSOL so Phantom doesn't show an "Unknown" token debit /
   // CloseAccount doesn't trip on residual balance after the add.
-  if (await connection.getAccountInfo(ownerWsol)) {
+  if (wsolInfo) {
     setupBase.push(
       createCloseAccountInstruction(ownerWsol, owner, owner, [], TOKEN_PROGRAM_ID)
     );
@@ -2002,17 +2095,19 @@ export async function sendDuskAddToLeverageTx(params: {
     imTooLow: boolean;
     needsIncomeRoll: boolean;
     logs: string[];
+    blockhash: BlockhashWithExpiryBlockHeight;
   }> {
-    const { blockhash } = await connection.getLatestBlockhash("confirmed");
+    const { latestBlockhash } = await import("./txConfirmPoll");
+    const hash = await latestBlockhash(connection);
     const tx = new Transaction({
       feePayer: owner,
-      recentBlockhash: blockhash,
+      recentBlockhash: hash.blockhash,
     }).add(...ixs);
     const sim = await connection.simulateTransaction(tx);
     const logs = sim.value.logs ?? [];
     const err = sim.value.err;
     if (!err) {
-      return { ok: true, imTooLow: false, needsIncomeRoll: false, logs };
+      return { ok: true, imTooLow: false, needsIncomeRoll: false, logs, blockhash: hash };
     }
     const blob = logs.join("\n") + JSON.stringify(err);
     return {
@@ -2020,6 +2115,7 @@ export async function sendDuskAddToLeverageTx(params: {
       imTooLow: /LeverageInitialMarginTooLow|0x17ea/i.test(blob),
       needsIncomeRoll: /IncomeEpochNeedsRollover|0x17fb/i.test(blob),
       logs,
+      blockhash: hash,
     };
   }
 
@@ -2116,39 +2212,35 @@ export async function sendDuskAddToLeverageTx(params: {
     };
   }
 
-  const signature = await sendLegacy(connection, wallet, ixs);
+  const signature = await sendLegacy(connection, wallet, ixs, [], 400_000, {
+    settle: "sent",
+    skipPreflight: true,
+    blockhash: sim.blockhash,
+  });
 
-  try {
-    await unwrapWsolAta({ connection, wallet });
-  } catch (e) {
-    console.warn("[dusk] post-add WSOL unwrap", e);
-  }
-
-  let collateralRaw: bigint | undefined;
-  let liveDebt = debtAmount;
-  try {
-    const live = await dusk.get.leveragePosition(leveragePosition);
-    collateralRaw = BigInt(
-      (live as { collateralAmount?: { toString(): string } }).collateralAmount?.toString?.() ??
-        "0"
-    );
-    const shares = BigInt(
-      (live as { debtShares?: { toString(): string } }).debtShares?.toString?.() ??
-        "0"
-    );
-    const indexNad = BigInt(
-      debtAsset === "quote"
-        ? (market.debt as { quoteBorrowIndexNad?: { toString(): string } })
-            .quoteBorrowIndexNad?.toString?.() ?? "1000000000"
-        : (market.debt as { baseBorrowIndexNad?: { toString(): string } })
-            .baseBorrowIndexNad?.toString?.() ?? "1000000000"
-    );
-    if (shares > BigInt(0)) {
-      liveDebt = (shares * indexNad) / BigInt(1_000_000_000);
-    }
-  } catch {
-    /* keep estimated debt */
-  }
+  const priorShares = BigInt(
+    (pos as { debtShares?: { toString(): string } }).debtShares?.toString?.() ?? "0"
+  );
+  const indexNad = BigInt(
+    debtAsset === "quote"
+      ? (market.debt as { quoteBorrowIndexNad?: { toString(): string } })
+          .quoteBorrowIndexNad?.toString?.() ?? "1000000000"
+      : (market.debt as { baseBorrowIndexNad?: { toString(): string } })
+          .baseBorrowIndexNad?.toString?.() ?? "1000000000"
+  );
+  const priorDebt =
+    priorShares > BigInt(0)
+      ? (priorShares * indexNad) / BigInt(1_000_000_000)
+      : BigInt(0);
+  const liveDebt = repaidDebt
+    ? priorDebt > marginRaw
+      ? priorDebt - marginRaw
+      : BigInt(0)
+    : priorDebt + debtAmount;
+  const collateralRaw = BigInt(
+    (pos as { collateralAmount?: { toString(): string } }).collateralAmount?.toString?.() ??
+      "0"
+  );
 
   return {
     sigs: [signature],

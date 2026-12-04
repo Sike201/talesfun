@@ -1759,6 +1759,24 @@ function LeveragePanel({
   }, [maxMargin, direction, lockedLev, currentPriceUSD, usd]);
 
   useEffect(() => {
+    const onFail = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ signature?: string; message?: string }>
+      ).detail;
+      const message =
+        detail?.message || "The position transaction failed on-chain.";
+      toast.error(message);
+      if (!detail?.signature) return;
+      const row = listOpenPositions(token.mint).find(
+        (p) => p.signature === detail.signature
+      );
+      if (row) dismissOpenPosition(row.id);
+    };
+    window.addEventListener("tales:tx-failed", onFail);
+    return () => window.removeEventListener("tales:tx-failed", onFail);
+  }, [token.mint]);
+
+  useEffect(() => {
     syncOpenFromStorage();
     const onChange = () => syncOpenFromStorage();
     window.addEventListener("tales:positions-changed", onChange);

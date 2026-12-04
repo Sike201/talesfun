@@ -90,7 +90,7 @@ function freshTtl(method: string, result: unknown): number {
   ) {
     return 0;
   }
-  if (method === "getLatestBlockhash" || method === "isBlockhashValid") return 800;
+  if (method === "getLatestBlockhash" || method === "isBlockhashValid") return 2_000;
   if (method === "getSignatureStatuses") return 700;
   if (method === "getProgramAccounts" || method === "getParsedProgramAccounts") {
     return 30_000;
@@ -195,8 +195,8 @@ export function createRpcGateway(deps: {
     refilledAt = t;
   }
 
-  async function take(weight: number): Promise<boolean> {
-    const deadline = now() + 5_000;
+  async function take(weight: number, lane: Lane): Promise<boolean> {
+    const deadline = now() + (lane === "priority" ? 12_000 : 5_000);
     for (;;) {
       refill();
       if (tokens >= weight) {
@@ -272,8 +272,15 @@ export function createRpcGateway(deps: {
         attempt += 1;
         // A second try only helps a cold read. If we already have the account,
         // another immediate request is what keeps the limit pinned.
-        if (retry && attempt <= 1) {
-          await sleep(1000 + Math.floor(Math.random() * 250));
+        const blockhash = calls.every(
+          (call) =>
+            call.method === "getLatestBlockhash" ||
+            call.method === "sendTransaction" ||
+            call.method === "getSignatureStatuses"
+        );
+        const maxAttempts = blockhash ? 3 : 1;
+        if (retry && attempt <= maxAttempts) {
+          await sleep(blockhash ? 200 * attempt : 1000 + Math.floor(Math.random() * 250));
           continue;
         }
         throw new Error("Too many requests");
@@ -316,7 +323,7 @@ export function createRpcGateway(deps: {
 
   async function upstreamChunk(calls: RpcCall[], lane: Lane): Promise<Value[]> {
     return runLane(lane, async () => {
-      const granted = await take(calls.length);
+      const granted = await take(calls.length, lane);
       if (!granted) throw new Error("RPC busy");
       if (lane === "heavy") {
         const gap = heavyNotBefore - now();
