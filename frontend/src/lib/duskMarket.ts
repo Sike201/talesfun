@@ -203,6 +203,24 @@ function overlayFeeIx(from: PublicKey, solUi: number): TransactionInstruction | 
   return buildPlatformFeeTransferIx({ from, solUi })?.ix ?? null;
 }
 
+const CU_LIMIT_TAG = 2;
+const CU_PRICE_TAG = 3;
+/** Default priority fee. Opens/swaps that already set a CU limit used to
+ * skip this entirely, so mainnet leaders dropped them until block height. */
+const DEFAULT_CU_PRICE_MICRO = 500_000;
+
+function hasComputeBudgetTag(
+  instructions: TransactionInstruction[],
+  tag: number
+): boolean {
+  return instructions.some(
+    (ix) =>
+      ix.programId.equals(ComputeBudgetProgram.programId) &&
+      ix.data.length > 0 &&
+      ix.data[0] === tag
+  );
+}
+
 async function sendLegacy(
   connection: Connection,
   wallet: AnchorWallet,
@@ -210,23 +228,67 @@ async function sendLegacy(
   extra: Keypair[] = [],
   computeUnits = 400_000
 ): Promise<string> {
-  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
-  const tx = new Transaction({ feePayer: wallet.publicKey, blockhash, lastValidBlockHeight });
-  const hasComputeBudget = instructions.some((ix) =>
-    ix.programId.equals(ComputeBudgetProgram.programId)
-  );
-  if (!hasComputeBudget) {
-    tx.add(
-      ComputeBudgetProgram.setComputeUnitLimit({ units: computeUnits }),
-      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 50_000 })
+  const { pollSignatureUntilConfirmed } = await import("./txConfirmPoll");
+
+  const prefixed: TransactionInstruction[] = [];
+  if (!hasComputeBudgetTag(instructions, CU_PRICE_TAG)) {
+    prefixed.push(
+      ComputeBudgetProgram.setComputeUnitPrice({
+        microLamports: DEFAULT_CU_PRICE_MICRO,
+      })
     );
   }
-  tx.add(...instructions);
+  if (!hasComputeBudgetTag(instructions, CU_LIMIT_TAG)) {
+    prefixed.push(
+      ComputeBudgetProgram.setComputeUnitLimit({ units: computeUnits })
+    );
+  }
+
+  // Fresh blockhash immediately before sign — leverage opens simulate first
+  // and that window used to burn the old hash before Phantom returned.
+  const { blockhash, lastValidBlockHeight } =
+    await connection.getLatestBlockhash("confirmed");
+  const tx = new Transaction({
+    feePayer: wallet.publicKey,
+    blockhash,
+    lastValidBlockHeight,
+  });
+  tx.add(...prefixed, ...instructions);
   for (const kp of extra) tx.partialSign(kp);
   const signed = await wallet.signTransaction(tx);
-  const signature = await connection.sendRawTransaction(signed.serialize(), { maxRetries: 3 });
-  await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, "confirmed");
-  return signature;
+  const raw = signed.serialize();
+  const signature = await connection.sendRawTransaction(raw, {
+    skipPreflight: false,
+    maxRetries: 0,
+  });
+
+  // Keep the same signed bytes in flight until the hash expires. Waiting on a
+  // websocket confirm is what surfaced "block height exceeded" on longs.
+  const started = Date.now();
+  while (true) {
+    try {
+      await pollSignatureUntilConfirmed(connection, signature, {
+        timeoutMs: 8_000,
+      });
+      return signature;
+    } catch (err) {
+      const height = await connection.getBlockHeight("confirmed");
+      if (height > lastValidBlockHeight) {
+        throw new Error(
+          "Network was busy and the transaction expired before it landed. Try again."
+        );
+      }
+      if (Date.now() - started > 45_000) throw err;
+      try {
+        await connection.sendRawTransaction(raw, {
+          skipPreflight: true,
+          maxRetries: 0,
+        });
+      } catch {
+        /* duplicate / already processed is fine — keep polling */
+      }
+    }
+  }
 }
 
 async function sendVersioned(
@@ -1597,6 +1659,9 @@ export async function sendDuskOpenLeverageTx(params: {
     return {
       multiplierBps,
       ixs: [
+        ComputeBudgetProgram.setComputeUnitPrice({
+          microLamports: DEFAULT_CU_PRICE_MICRO,
+        }),
         ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
         ...setupBase,
         ...openTx.instructions,
