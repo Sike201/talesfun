@@ -1055,6 +1055,20 @@ function SwapPanel({
   const sellIcon = side === "buy" ? SOL_TOKEN_ICON : projectIcon;
   const receiveIcon = side === "buy" ? projectIcon : SOL_TOKEN_ICON;
 
+  const curveReserveLamports = token.chainRealSolReserveLamports;
+  const curveDrained =
+    sellOnly &&
+    curveReserveLamports != null &&
+    BigInt(curveReserveLamports) === BigInt(0);
+  if (curveDrained) {
+    return (
+      <p className="px-1 text-[12px] leading-relaxed text-white/55">
+        The curve SOL already left this vault to open the market. The pool is
+        not open yet, so a sell here pays nothing.
+      </p>
+    );
+  }
+
   return (
     <div className="space-y-2.5">
       {sellOnly ? (
