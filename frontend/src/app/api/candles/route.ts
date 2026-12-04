@@ -14,6 +14,8 @@ import {
   indexOmnipairSwapsForMint,
 } from "@/lib/omnipairIndexer";
 import { priceSolFromRawDecimals } from "@/lib/utils";
+import { indexBondingTradesForMint } from "@/lib/bondingIndexer";
+import { publicCache } from "@/lib/readCache";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -51,6 +53,82 @@ function isSwapRow(row: ChartTradeRow): boolean {
   return SWAP_SIDES.has(side);
 }
 
+const candleMemo = new Map<string, { at: number; body: unknown }>();
+const chainFill = new Map<string, Promise<ChartTradeRow[]>>();
+
+function candleResponse(key: string, body: unknown, source?: string) {
+  candleMemo.set(key, { at: Date.now(), body });
+  return Response.json(body, {
+    headers: {
+      "Cache-Control": publicCache(15, 45),
+      ...(source ? { "x-tales-candles-source": source } : {}),
+    },
+  });
+}
+
+/** One chain walk per mint, shared by every chart that opens while it runs. */
+function fillCandlesFromChain(mint: string): Promise<ChartTradeRow[]> {
+  const pending = chainFill.get(mint);
+  if (pending) return pending;
+  const job = (async () => {
+    let filled: ChartTradeRow[] = [];
+    try {
+      const indexed = await indexOmnipairSwapsForMint(
+        getIndexerRpcConnection(),
+        mint,
+        {
+          limitPerPair: 80,
+          knownSignatures: new Set(),
+          deadlineMs: Date.now() + 12_000,
+          persist: true,
+        }
+      );
+      filled = indexed.trades
+        .filter((t) => isSwapRow(t))
+        .map((t) => ({
+          timestamp: t.timestamp,
+          price_sol: chartPriceSol(t),
+          sol_amount_raw: t.sol_amount_raw,
+          token_amount_raw: t.token_amount_raw,
+          side: t.side,
+        }))
+        .filter((t) => t.price_sol > 0);
+    } catch (e) {
+      console.warn("[candles] on-chain sync failed", mint, e);
+    }
+    if (filled.length > 0) return filled;
+    try {
+      const bonding = await indexBondingTradesForMint(
+        getIndexerRpcConnection(),
+        mint,
+        {
+          limit: 40,
+          knownSignatures: new Set(),
+          deadlineMs: Date.now() + 8_000,
+          persist: true,
+        }
+      );
+      return bonding.trades
+        .filter((t) => isSwapRow(t))
+        .map((t) => ({
+          timestamp: t.timestamp,
+          price_sol: chartPriceSol(t),
+          sol_amount_raw: t.sol_amount_raw,
+          token_amount_raw: t.token_amount_raw,
+          side: t.side,
+        }))
+        .filter((t) => t.price_sol > 0);
+    } catch (e) {
+      console.warn("[candles] bonding sync failed", mint, e);
+      return filled;
+    }
+  })().finally(() => {
+    chainFill.delete(mint);
+  });
+  chainFill.set(mint, job);
+  return job;
+}
+
 /**
  * GET /api/candles?mint=<base58>&interval=… * GET /api/candles?mint=<base58>&auto=1 — picks interval from trade time span, aggregates once.
  */
@@ -77,6 +155,14 @@ export async function GET(request: NextRequest) {
       count: candles.length,
       candles,
       demo: true,
+    });
+  }
+
+  const memoKey = `${mint}|${auto ? "auto" : intervalParam}`;
+  const memo = candleMemo.get(memoKey);
+  if (memo && Date.now() - memo.at < 15_000) {
+    return Response.json(memo.body, {
+      headers: { "Cache-Control": publicCache(15, 45) },
     });
   }
 
@@ -135,42 +221,20 @@ export async function GET(request: NextRequest) {
       (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
     );
 
-    // Cold DB only — pull Omnipair swaps once, persist for next request.
+    // Cold DB only. Concurrent charts share one chain walk, then the rows
+    // are in Supabase for the next request.
     if (rows.length === 0) {
-      try {
-        const indexed = await indexOmnipairSwapsForMint(
-          getIndexerRpcConnection(),
-          mint,
-          {
-            limitPerPair: 80,
-            knownSignatures: new Set(),
-            deadlineMs: Date.now() + 18_000,
-            persist: true,
-          }
+      const filled = await fillCandlesFromChain(mint);
+      if (filled.length > 0) {
+        rows = [...filled].sort(
+          (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
         );
-        if (indexed.trades.length > 0) {
-          rows = indexed.trades
-            .filter((t) => isSwapRow(t))
-            .map((t) => ({
-              timestamp: t.timestamp,
-              price_sol: chartPriceSol(t),
-              sol_amount_raw: t.sol_amount_raw,
-              token_amount_raw: t.token_amount_raw,
-              side: t.side,
-            }))
-            .filter((t) => t.price_sol > 0);
-          source = "chain";
-          rows = [...rows].sort(
-            (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
-          );
-        }
-      } catch (e) {
-        console.warn("[candles] on-chain sync failed", mint, e);
+        source = "chain";
       }
     }
 
     if (rows.length === 0) {
-      return Response.json({
+      return candleResponse(memoKey, {
         mint,
         candles: [],
         interval: (auto ? "5m" : parseInterval(intervalParam) ?? "5m") as CandleInterval,
@@ -178,7 +242,7 @@ export async function GET(request: NextRequest) {
         empty: true,
         source,
         hint: "No on-chain Omnipair swaps found for this mint yet",
-      });
+      }, source);
     }
 
     const tradeTimeRange = tradeRowsTimeRangeMs(rows);
@@ -200,7 +264,7 @@ export async function GET(request: NextRequest) {
 
     // Empty index → empty chart (never invent fake candles for real mints).
     if (candles.length === 0) {
-      return Response.json({
+      return candleResponse(memoKey, {
         mint,
         interval,
         autoSelected: auto,
@@ -209,45 +273,19 @@ export async function GET(request: NextRequest) {
         candles: [],
         empty: true,
         hint: "No indexed trades yet — chart fills from on-chain swaps after the indexer/cron runs",
-      });
+      }, source);
     }
 
-    if (auto) {
-      console.log("[candles] auto=1 picked interval:", interval, "range:", tradeTimeRange);
-    }
-
-    if (candles.length > 0) {
-      const allPx = candles.flatMap(c => [c.open, c.high, c.low, c.close]);
-      const minPx = Math.min(...allPx);
-      const maxPx = Math.max(...allPx);
-      console.log("[candles] sample OHLCV (first 3):", candles.slice(0, 3));
-      console.log("[candles] price range (SOL/token):", { min: minPx, max: maxPx });
-    }
-
-    console.info("[candles] ok", {
+    return candleResponse(memoKey, {
       mint,
-      source,
+      interval,
+      autoSelected: auto,
+      tradeTimeRange,
       count: candles.length,
+      candles,
+      source,
       ms: Date.now() - started,
-    });
-    return Response.json(
-      {
-        mint,
-        interval,
-        autoSelected: auto,
-        tradeTimeRange,
-        count: candles.length,
-        candles,
-        source,
-        ms: Date.now() - started,
-      },
-      {
-        headers: {
-          "Cache-Control": "public, s-maxage=8, stale-while-revalidate=60",
-          "x-tales-candles-source": source,
-        },
-      }
-    );
+    }, source);
   } catch (e) {
     console.warn("[candles] error (no synthetic fallback)", e);
     const interval = (auto ? "5m" : parseInterval(intervalParam) ?? "5m") as CandleInterval;

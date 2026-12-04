@@ -10,7 +10,7 @@
     },
     {
       "path": "/api/cron/omnipair-trades",
-      "schedule": "0 7 * * *"
+      "schedule": "*/10 * * * *"
     }
   ]
 }

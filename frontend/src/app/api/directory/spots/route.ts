@@ -3,6 +3,7 @@ import { mintsOnThisCluster } from "@/lib/clusterMints";
 import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { supabase } from "@/lib/supabase";
 import { getServerConnection } from "@/lib/serverConnection";
+import { publicCache } from "@/lib/readCache";
 
 export const dynamic = "force-dynamic";
 
@@ -103,7 +104,9 @@ async function loadSpots() {
 
 export async function GET() {
   if (spotsCache && Date.now() - spotsCache.at < SPOTS_TTL_MS) {
-    return Response.json(spotsCache.body);
+    return Response.json(spotsCache.body, {
+      headers: { "Cache-Control": publicCache(30, 60) },
+    });
   }
   if (!spotsFlight) {
     spotsFlight = loadSpots().finally(() => {
@@ -114,5 +117,7 @@ export async function GET() {
   if (body && typeof body === "object" && !("error" in body)) {
     spotsCache = { at: Date.now(), body };
   }
-  return Response.json(body);
+  return Response.json(body, {
+    headers: { "Cache-Control": publicCache(30, 60) },
+  });
 }

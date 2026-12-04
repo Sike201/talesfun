@@ -3,6 +3,7 @@ import { supabaseAdmin } from "@/lib/supabase-server";
 import { listLocalTrades } from "@/lib/localTradeStore";
 import { getIndexerRpcConnection } from "@/lib/omnipairIndexer";
 import { indexBondingTradesForMint } from "@/lib/bondingIndexer";
+import { publicCache, readThrough } from "@/lib/readCache";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -16,11 +17,23 @@ export const maxDuration = 30;
  */
 export async function GET(request: NextRequest) {
   const mintFilter = request.nextUrl.searchParams.get("mint")?.trim() || null;
+  const skip = request.nextUrl.searchParams.get("skipBonding") ?? "";
+  const force = request.nextUrl.searchParams.get("forceBondingBackfill") ?? "";
+  const body = await readThrough(
+    "volume-24h",
+    `${mintFilter ?? "*"}|${skip}|${force}`,
+    20_000,
+    () => computeVolume(request)
+  );
+  return Response.json(body, {
+    headers: { "Cache-Control": publicCache(15, 40) },
+  });
+}
+
+async function computeVolume(request: NextRequest) {
+  const mintFilter = request.nextUrl.searchParams.get("mint")?.trim() || null;
   const sinceMs = Date.now() - 24 * 60 * 60 * 1000;
   const since = new Date(sinceMs).toISOString();
-
-  console.log("[volume24h] mint queried:", mintFilter ?? "ALL");
-  console.log("[volume24h] since (UTC):", since);
 
   const sums = new Map<string, bigint>();
   const seenSig = new Set<string>();
@@ -100,13 +113,6 @@ export async function GET(request: NextRequest) {
     } catch (e) {
       console.warn("[volume24h] bonding backfill failed", e);
     }
-  } else if (mintFilter) {
-    console.info("[volume24h] skip bonding backfill", {
-      mint: mintFilter,
-      skipBonding,
-      forceBondingBackfill,
-      warmEnough,
-    });
   }
 
   for (const t of listLocalTrades(mintFilter ?? undefined)) {
@@ -121,6 +127,5 @@ export async function GET(request: NextRequest) {
     byMint[m] = lamports.toString();
   }
 
-  console.log("[volume24h] mints with non-zero 24h volume:", Object.keys(byMint).length);
-  return Response.json({ since, byMint, source: "supabase+local" });
+  return { since, byMint, source: "supabase+local" };
 }

@@ -387,3 +387,46 @@ export async function fetchOmnipairPoolSnapshotCached(
   snapshotInFlight.set(key, req);
   return req;
 }
+
+const PUBKEY_FIELDS = [
+  "pair",
+  "token0",
+  "token1",
+  "lpMint",
+  "projectMint",
+  "vaultProject",
+  "vaultSol",
+] as const;
+
+/** Plain JSON for the shared pool route. Bigints and pubkeys are strings. */
+export function snapshotToJson(snapshot: OmnipairPoolSnapshot) {
+  const out: Record<string, unknown> = { ...snapshot };
+  for (const field of PUBKEY_FIELDS) {
+    out[field] = snapshot[field].toBase58();
+  }
+  out.pairReserve0 = snapshot.pairReserve0.toString();
+  out.pairReserve1 = snapshot.pairReserve1.toString();
+  return out;
+}
+
+export function snapshotFromJson(raw: Record<string, unknown>): OmnipairPoolSnapshot {
+  const pk = (field: string) => new PublicKey(String(raw[field] ?? ""));
+  return {
+    ...(raw as unknown as OmnipairPoolSnapshot),
+    pair: pk("pair"),
+    token0: pk("token0"),
+    token1: pk("token1"),
+    lpMint: pk("lpMint"),
+    projectMint: pk("projectMint"),
+    vaultProject: pk("vaultProject"),
+    vaultSol: pk("vaultSol"),
+    projectSide: raw.projectSide === 1 ? 1 : 0,
+    pairReserve0: BigInt(String(raw.pairReserve0 ?? "0")),
+    pairReserve1: BigInt(String(raw.pairReserve1 ?? "0")),
+    reserveProjectRaw: String(raw.reserveProjectRaw ?? "0"),
+    reserveSolRaw: String(raw.reserveSolRaw ?? "0"),
+    spotPriceSol: Number(raw.spotPriceSol ?? 0),
+    walletLpBalanceRaw: String(raw.walletLpBalanceRaw ?? "0"),
+    lpMintSupplyRaw: String(raw.lpMintSupplyRaw ?? "0"),
+  };
+}

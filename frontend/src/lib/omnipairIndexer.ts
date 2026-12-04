@@ -9,11 +9,11 @@ import {
 import { NATIVE_MINT } from "@solana/spl-token";
 import { OMNIPAIR_PROGRAM_ID } from "@/lib/omnipairProgram";
 import {
-  fetchGraduatedOmnipairMintsFromChain,
   getReadOnlyProgram,
   getTokenStatePDA,
   chainPhaseLabelFromTokenState,
 } from "@/lib/program";
+import { supabase } from "@/lib/supabase";
 import { listLocalTrades } from "@/lib/localTradeStore";
 import { omnipairSwapFillFromParsedTx } from "@/lib/omnipairSwap";
 import {
@@ -319,6 +319,29 @@ export async function indexOmnipairSwapsForMint(
  * parse Omnipair `swap` instructions, derive fills from on-chain meta, upsert `trades` with
  * `source = 'omnipair'`. Idempotent on `signature` (matches client POST /api/trades).
  */
+const DEFAULT_POOL = "11111111111111111111111111111111";
+
+async function graduatedPairsFromIndex(): Promise<
+  { mint: string; gammPool: string }[]
+> {
+  const { data, error } = await supabase
+    .from("tokens")
+    .select("mint, gamm_pool")
+    .eq("phase", "graduated")
+    .not("gamm_pool", "is", null)
+    .order("updated_at", { ascending: false })
+    .limit(40);
+  if (error) throw new Error(error.message);
+  const out: { mint: string; gammPool: string }[] = [];
+  for (const row of data ?? []) {
+    const mint = typeof row.mint === "string" ? row.mint.trim() : "";
+    const gammPool = typeof row.gamm_pool === "string" ? row.gamm_pool.trim() : "";
+    if (!mint || !gammPool || gammPool === DEFAULT_POOL) continue;
+    out.push({ mint, gammPool });
+  }
+  return out;
+}
+
 export async function runOmnipairSwapIndexer(
   connection: Connection,
   options: RunOmnipairIndexerOptions = {}
@@ -335,9 +358,11 @@ export async function runOmnipairSwapIndexer(
 
   let graduatedPairs: { mint: string; gammPool: string }[];
   try {
-    graduatedPairs = await fetchGraduatedOmnipairMintsFromChain(connection);
+    // The index lives in Supabase. Scanning every token account (getProgramAccounts)
+    // on a timer does not scale and burns the free RPC budget.
+    graduatedPairs = await graduatedPairsFromIndex();
   } catch (e) {
-    result.errors.push(`chain tokenState scan: ${String(e)}`);
+    result.errors.push(`token index: ${String(e)}`);
     return result;
   }
 

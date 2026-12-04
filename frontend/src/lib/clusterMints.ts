@@ -1,12 +1,25 @@
 import { PublicKey } from "@solana/web3.js";
 import { getTokenStatePDA } from "@/lib/program";
 import { getServerConnection } from "@/lib/serverConnection";
+import { readThrough } from "@/lib/readCache";
 
 /** Mints whose launchpad token account exists on the RPC this deployment uses. */
 export async function mintsOnThisCluster(mints: string[]): Promise<Set<string>> {
-  const unique = [...new Set(mints.map((m) => m.trim()).filter(Boolean))];
+  const unique = [...new Set(mints.map((m) => m.trim()).filter(Boolean))].sort();
+  if (unique.length === 0) return new Set();
+  // Membership barely changes. A homepage full of visitors should not each
+  // re-read every token account.
+  const present = await readThrough(
+    "cluster-mints",
+    unique.join(","),
+    120_000,
+    () => readMints(unique)
+  );
+  return new Set(present);
+}
+
+async function readMints(unique: string[]): Promise<string[]> {
   const present = new Set<string>();
-  if (unique.length === 0) return present;
 
   const pairs: { mint: string; pda: PublicKey }[] = [];
   for (const mint of unique) {
@@ -27,5 +40,5 @@ export async function mintsOnThisCluster(mints: string[]): Promise<Set<string>> 
       if (info) present.add(chunk[idx]!.mint);
     });
   }
-  return present;
+  return [...present];
 }

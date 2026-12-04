@@ -1,9 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import {
-  fetchOmnipairPoolSnapshotCached,
+  snapshotFromJson,
   type OmnipairPoolSnapshot,
 } from "@/lib/omnipairPoolState";
 import { readCachedPool, writeCachedPool } from "@/lib/viewCache";
@@ -23,8 +22,6 @@ export function useOmnipairPoolState(params: {
   projectMint: string | null | undefined;
   enabled: boolean;
 }): UseOmnipairPoolStateResult {
-  const { connection } = useConnection();
-  const { publicKey } = useWallet();
   const [snapshot, setSnapshot] = useState<OmnipairPoolSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -36,7 +33,7 @@ export function useOmnipairPoolState(params: {
   const projectMint = params.projectMint?.trim() || null;
   const enabled = params.enabled && !!pairAddress && !!projectMint;
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (fresh = false) => {
     if (!enabled || !pairAddress || !projectMint) {
       setSnapshot(null);
       setError(null);
@@ -45,25 +42,34 @@ export function useOmnipairPoolState(params: {
     }
     if (!snapshotRef.current) setLoading(true);
     setError(null);
-    const res = await fetchOmnipairPoolSnapshotCached(
-      connection,
-      pairAddress,
-      projectMint,
-      publicKey ?? null
-    );
-    if (!mounted.current) return;
-    if (res.ok) {
-      setSnapshot(res.data);
-      writeCachedPool(res.data);
-      setError(null);
-    } else if (!snapshotRef.current) {
-      setSnapshot(null);
-      setError(res.message);
-    } else {
-      setError(res.message);
+    try {
+      const res = await fetch(
+        `/api/markets/pool?pair=${encodeURIComponent(pairAddress)}&mint=${encodeURIComponent(projectMint)}${fresh ? "&fresh=1" : ""}`
+      );
+      const body = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        data?: Record<string, unknown>;
+      };
+      if (!mounted.current) return;
+      if (res.ok && body.ok && body.data) {
+        const data = snapshotFromJson(body.data);
+        setSnapshot(data);
+        writeCachedPool(data);
+        setError(null);
+      } else if (!snapshotRef.current) {
+        setSnapshot(null);
+        setError(body.message || "Pool unavailable");
+      } else {
+        setError(body.message || "Pool unavailable");
+      }
+    } catch (error) {
+      if (!mounted.current) return;
+      if (!snapshotRef.current) setSnapshot(null);
+      setError(error instanceof Error ? error.message : "Pool unavailable");
     }
     setLoading(false);
-  }, [connection, enabled, pairAddress, projectMint, publicKey]);
+  }, [enabled, pairAddress, projectMint]);
 
   useEffect(() => {
     mounted.current = true;
@@ -86,7 +92,7 @@ export function useOmnipairPoolState(params: {
   }, [refresh]);
 
   useEffect(() => {
-    const onTrade = () => void refresh();
+    const onTrade = () => void refresh(true);
     if (typeof window === "undefined") return;
     window.addEventListener("tales:trade-complete", onTrade);
     return () => window.removeEventListener("tales:trade-complete", onTrade);

@@ -3,6 +3,7 @@ import { NextRequest } from "next/server";
 export const runtime = "nodejs";
 export const maxDuration = 30;
 import { mintsOnThisCluster } from "@/lib/clusterMints";
+import { publicCache, readThrough } from "@/lib/readCache";
 import { tokenListedForDirectory, walletCanLaunch } from "@/lib/launchAllowlist";
 import { supabase } from "@/lib/supabase";
 import { supabaseAdmin } from "@/lib/supabase-server";
@@ -10,14 +11,34 @@ import { tokenIndexRowFromChain } from "@/lib/tokenIndexWrite";
 
 // GET /api/tokens — list all tokens, filterable by ?phase=bonding|graduated
 export async function GET(request: NextRequest) {
+  const { searchParams } = request.nextUrl;
+  const phase = searchParams.get("phase");
+  const limitRaw = parseInt(searchParams.get("limit") || "50", 10);
+  const offsetRaw = parseInt(searchParams.get("offset") || "0", 10);
+  const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, limitRaw)) : 50;
+  const offset = Number.isFinite(offsetRaw) ? Math.min(5_000, Math.max(0, offsetRaw)) : 0;
+  const creator = searchParams.get("creator");
+  const cacheKey = `${phase ?? ""}|${limit}|${offset}|${creator ?? ""}`;
   try {
-    const { searchParams } = request.nextUrl;
-    const phase = searchParams.get("phase");
-    const limitRaw = parseInt(searchParams.get("limit") || "50", 10);
-    const offsetRaw = parseInt(searchParams.get("offset") || "0", 10);
-    const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, limitRaw)) : 50;
-    const offset = Number.isFinite(offsetRaw) ? Math.min(5_000, Math.max(0, offsetRaw)) : 0;
-    const creator = searchParams.get("creator");
+    const rows = await readThrough("token-list", cacheKey, 20_000, () =>
+      loadTokenList(phase, limit, offset, creator)
+    );
+    return Response.json(rows, {
+      headers: { "Cache-Control": publicCache(15, 45) },
+    });
+  } catch (error) {
+    console.error("[tokens] list failed", error);
+    return Response.json({ error: "Failed to fetch tokens" }, { status: 500 });
+  }
+}
+
+async function loadTokenList(
+  phase: string | null,
+  limit: number,
+  offset: number,
+  creator: string | null
+) {
+  try {
 
     let query = supabase
       .from("tokens")
@@ -37,7 +58,7 @@ export async function GET(request: NextRequest) {
 
     if (error) {
       console.error("[tokens] list failed", error.message);
-      return Response.json({ error: "Failed to fetch tokens" }, { status: 500 });
+      throw new Error(error.message);
     }
 
     const rows = data ?? [];
@@ -48,18 +69,17 @@ export async function GET(request: NextRequest) {
       );
     } catch (chainError) {
       console.error("[tokens] cluster filter failed", chainError);
-      return Response.json([]);
+      return [];
     }
 
-    return Response.json(
-      rows.filter(
-        (row) =>
-          onCluster.has(row.mint) &&
-          tokenListedForDirectory(typeof row.creator === "string" ? row.creator : "")
-      )
+    return rows.filter(
+      (row) =>
+        onCluster.has(row.mint) &&
+        tokenListedForDirectory(typeof row.creator === "string" ? row.creator : "")
     );
   } catch (error) {
-    return Response.json({ error: "Failed to fetch tokens" }, { status: 500 });
+    console.error("[tokens] list failed", error);
+    return [];
   }
 }
 

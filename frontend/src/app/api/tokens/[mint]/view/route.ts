@@ -1,6 +1,7 @@
 import { PublicKey } from "@solana/web3.js";
 import { getReadOnlyProgram, getTokenStatePDA, tokenStateToToken } from "@/lib/program";
 import { getServerConnection } from "@/lib/serverConnection";
+import { publicCache } from "@/lib/readCache";
 import type { Token } from "@/types";
 
 export const dynamic = "force-dynamic";
@@ -58,7 +59,11 @@ export async function GET(
   try {
     const token = await load(mint, freshRead);
     return Response.json(token, {
-      headers: { "cache-control": "private, no-store" },
+      headers: {
+        "Cache-Control": freshRead
+          ? "private, no-store"
+          : publicCache(10, 20),
+      },
     });
   } catch (error) {
     return Response.json(

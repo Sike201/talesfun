@@ -27,6 +27,11 @@ export default function LaunchpadTokenCard({
   return (
     <Link
       href={`/token/${token.mint}`}
+      onPointerEnter={() => {
+        const m = encodeURIComponent(token.mint);
+        void fetch(`/api/tokens/${m}/view`);
+        void fetch(`/api/tokens/${m}/trades?limit=50&skipChain=1`);
+      }}
       className={cn(
         "group flex min-w-0 flex-col overflow-hidden rounded-xl border border-white/[0.09] bg-[#0c0c0c] transition-[border-color,background-color] duration-150",
         "hover:border-white/[0.16] hover:bg-[#101010]",

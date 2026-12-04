@@ -1,6 +1,7 @@
 "use client";
 
 import { use, useState, useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
 import Image from "next/image";
 import { useWallet } from "@solana/wallet-adapter-react";
@@ -33,7 +34,15 @@ import {
   requestTokenGraduationSync,
   requestTokenPhaseSync,
 } from "@/lib/requestTokenPhaseSync";
-import TokenCandlestickChart from "@/components/ui/TokenCandlestickChart";
+const TokenCandlestickChart = dynamic(
+  () => import("@/components/ui/TokenCandlestickChart"),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="h-[320px] animate-pulse rounded-2xl bg-white/[0.03] sm:h-[480px]" />
+    ),
+  }
+);
 import TradingInterface from "@/components/ui/TradingInterface";
 import TokenGraduatedFeed from "@/components/token/TokenGraduatedFeed";
 import TokenGraduatedInfo from "@/components/token/TokenGraduatedInfo";
@@ -750,14 +759,14 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
           : "";
         const [tradesWrap, volRes] = await Promise.all([
           fetch(
-            `/api/tokens/${encodeURIComponent(apiMint)}/trades?limit=5000${gammQ}`
+            `/api/tokens/${encodeURIComponent(apiMint)}/trades?limit=200&skipChain=1${gammQ}`
           ).then(async r => ({
             ok: r.ok,
             status: r.status,
             body: await r.json(),
           })),
           fetch(
-            `/api/trades/volume-24h?mint=${encodeURIComponent(apiMint)}`
+            `/api/trades/volume-24h?mint=${encodeURIComponent(apiMint)}&skipBonding=1`
           ).then(r => r.json()),
         ]);
         const wouldBeRows =

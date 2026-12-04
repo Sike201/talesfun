@@ -6,6 +6,7 @@ import {
   indexOmnipairSwapsForMint,
 } from "@/lib/omnipairIndexer";
 import { indexBondingTradesForMint } from "@/lib/bondingIndexer";
+import { publicCache } from "@/lib/readCache";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -68,7 +69,7 @@ async function mergeSupabaseTrades(mint: string, bySig: Map<string, Row>) {
 function jsonPage(page: Row[], meta?: Record<string, unknown>) {
   return Response.json(page, {
     headers: {
-      "Cache-Control": "private, no-store",
+      "Cache-Control": publicCache(5, 20),
       ...(meta?.source
         ? { "x-tales-trades-source": String(meta.source) }
         : {}),

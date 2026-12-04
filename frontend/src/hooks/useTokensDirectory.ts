@@ -202,13 +202,13 @@ export function useTokensDirectory() {
         // Fast path (~300–500ms): Supabase + ranking only.
         // Paint FDV from the stored spot immediately. Live Omnipair spots
         // replace that price in the background when they arrive.
-        const [solUsdJson, sbJson, recentJson, devRecentJson] =
-          await Promise.all([
-            solUsdPromise,
-            sbPromise,
-            recentPromise,
-            devRecentPromise,
-          ]);
+        // Paint the grid as soon as the token index is back. Ranking can
+        // arrive a moment later and reorder cards. Waiting on every request
+        // is what made the homepage feel like it was still fetching.
+        const [solUsdJson, sbJson] = await Promise.all([
+          solUsdPromise,
+          sbPromise,
+        ]);
         if (cancelled) return;
 
         let su: number | undefined;
@@ -222,19 +222,8 @@ export function useTokensDirectory() {
           t => !isDemoMarketMint(t.mint) && tokenListedForDirectory(t.creator)
         );
 
-        const apiRecent =
-          recentJson?.byMint && typeof recentJson.byMint === "object"
-            ? (recentJson.byMint as Record<string, { timestamp: string }>)
-            : {};
-        const devRecent =
-          devRecentJson && typeof devRecentJson === "object"
-            ? (devRecentJson as Record<string, { timestamp: string }>)
-            : {};
         const localRecent = readLocalTradeActivity();
-        const mergedRecent: Record<string, { timestamp: string }> = {
-          ...devRecent,
-          ...apiRecent,
-        };
+        const mergedRecent: Record<string, { timestamp: string }> = {};
         for (const [m, row] of Object.entries(localRecent)) {
           if (isDemoMarketMint(m)) continue;
           const prev = mergedRecent[m];
@@ -246,6 +235,27 @@ export function useTokensDirectory() {
           }
         }
         setLastTradeByMint(mergedRecent);
+        void Promise.all([recentPromise, devRecentPromise]).then(
+          ([recentJson, devRecentJson]) => {
+            if (cancelled) return;
+            const apiRecent =
+              recentJson?.byMint && typeof recentJson.byMint === "object"
+                ? (recentJson.byMint as Record<string, { timestamp: string }>)
+                : {};
+            const devRecent =
+              devRecentJson && typeof devRecentJson === "object"
+                ? (devRecentJson as Record<string, { timestamp: string }>)
+                : {};
+            setLastTradeByMint(prev => {
+              const next: Record<string, { timestamp: string }> = {
+                ...devRecent,
+                ...apiRecent,
+                ...prev,
+              };
+              return next;
+            });
+          }
+        );
 
         const quickStripped = quick;
         let volCache: Record<string, string> = {};
@@ -262,11 +272,9 @@ export function useTokensDirectory() {
           });
         };
         let merged = quickStripped;
-        if (quickStripped.length > 0) {
-          setTokens(quickStripped);
-          setRankingReady(true);
-          writeCache(quickStripped);
-        }
+        setTokens(quickStripped);
+        setRankingReady(true);
+        writeCache(quickStripped);
 
         // Spots fill graduated mcaps without blocking first paint.
         void spotsPromise.then(serverSpotsJson => {

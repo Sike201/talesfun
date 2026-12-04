@@ -94,6 +94,21 @@ export type OmnipairBootstrapKeeperResult = {
   skipped: string[];
 };
 
+let candidateCache: {
+  at: number;
+  rows: { mint: string; symbol: string }[];
+} | null = null;
+
+/** The full account scan is expensive. Reuse it for a minute and a half. */
+async function bootstrapCandidates(connection: Connection) {
+  if (candidateCache && Date.now() - candidateCache.at < 90_000) {
+    return candidateCache.rows;
+  }
+  const rows = await fetchMintRecordsNeedingOmnipairBootstrap(connection);
+  candidateCache = { at: Date.now(), rows };
+  return rows;
+}
+
 function defaultLpUriBase(): string {
   const u =
     process.env.NEXT_PUBLIC_BASE_URL?.replace(/\/$/, "") ||
@@ -125,7 +140,7 @@ export async function runOmnipairBootstrapKeeperCycle(options?: {
 
   const candidates = options?.mint
     ? [{ mint: options.mint, symbol: "" }]
-    : await fetchMintRecordsNeedingOmnipairBootstrap(connection);
+    : await bootstrapCandidates(connection);
 
   const result: OmnipairBootstrapKeeperResult = {
     scanned: 0,
