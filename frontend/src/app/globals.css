@@ -850,6 +850,7 @@ html body:has([data-tales-page]) .wallet-adapter-button-trigger {
 
 [data-tales-page] .token-layout-main {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.25rem;
   align-items: start;
   min-width: 0;
