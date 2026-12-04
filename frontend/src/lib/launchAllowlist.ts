@@ -8,6 +8,7 @@ export const LAUNCH_ALLOWLIST = [
   "ENdnMqqtUWqRPr7FJSz2TiT41fYA7DtB6RE6yGaeRe1j",
   "DG8ktodptDntAQx7kJ6WmgyJGCBGgtBGwngkc9qDkoLD",
   "Dxyvgga3t9eF7b3CggCxejpkx6MbX7e3AGdKKaMVAtng",
+  "5T3qEhC47mTXrjh4DX8hcp5iFR5DvsY5STRcowFqAqaZ",
 ] as const;
 
 const ALLOWED = new Set<string>(LAUNCH_ALLOWLIST);
