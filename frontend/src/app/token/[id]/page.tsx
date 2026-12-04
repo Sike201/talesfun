@@ -1171,6 +1171,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
               liveMarketCapUsd={
                 displayMarketCapUsd > 0 ? displayMarketCapUsd : null
               }
+              market={token.gammPool}
             />
           </div>
 
@@ -1511,6 +1512,7 @@ function BondingPhasePage({
                   ? displayMcapUsd
                   : null
               }
+              market={token.gammPool}
             />
           </div>
 

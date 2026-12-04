@@ -13,6 +13,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import {
+  CANDLE_INTERVAL_MS,
   CANDLE_INTERVALS_UI,
   formatBondingChartPrice,
   mergeLiveSpotIntoCandles,
@@ -21,6 +22,12 @@ import {
   type CandleOHLC,
   type TradeCompleteEventDetail,
 } from "@/lib/candles";
+import {
+  nativeResolution,
+  rollupCandles,
+  stitchCurveThenSpot,
+  usableMarketAddress,
+} from "@/lib/duskQuoteCandles";
 import { formatUsdPumpChart } from "@/lib/chartUsdPriceFormat";
 import { formatChartAxisTickLocal, formatChartCrosshairLocal } from "@/lib/chartTimeLocal";
 import { cn, formatUSD } from "@/lib/utils";
@@ -69,6 +76,7 @@ export default function TokenCandlestickChart({
   totalSupply = null,
   /** Pin mcap headline to the same USD figure as the token stat strip. */
   liveMarketCapUsd = null,
+  market = null,
 }: {
   mint: string;
   ticker?: string;
@@ -78,6 +86,8 @@ export default function TokenCandlestickChart({
   /** Launch supply (UI units) for market-cap mode — pass 1B FDV, not post-burn mint. */
   totalSupply?: number | null;
   liveMarketCapUsd?: number | null;
+  /** Graduated Dusk pool. When set, the chart follows the live program-spot candle stream. */
+  market?: string | null;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -89,6 +99,8 @@ export default function TokenCandlestickChart({
     async () => {}
   );
   const candlesSolRef = useRef<CandleOHLC[]>([]);
+  const livePriceRef = useRef(livePriceSol);
+  livePriceRef.current = livePriceSol;
   const effectiveIntervalRef = useRef<CandleInterval>("5m");
   const autoActiveRef = useRef(false);
   const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -217,6 +229,42 @@ export default function TokenCandlestickChart({
     }));
     areaRef.current.setData(points);
   }, [scalePoint, liveMarketCapUsd]);
+
+  useEffect(() => {
+    const pool = usableMarketAddress(market);
+    if (!pool) return;
+    const { seconds } = nativeResolution(interval);
+    let stop = () => {};
+    let cancelled = false;
+    void import("@/lib/duskCandleSocket").then(({ subscribeDuskCandles }) => {
+      if (cancelled) return;
+      stop = subscribeDuskCandles({
+        market: pool,
+        mint,
+        resolutionSeconds: String(seconds),
+        onCandles: (spot) => {
+          const rolled =
+            CANDLE_INTERVAL_MS[interval] === seconds * 1000
+              ? spot
+              : rollupCandles(spot, interval);
+          if (!rolled.length) return;
+          const cut = rolled[0]!.time;
+          const head = candlesSolRef.current.filter((candle) => candle.time < cut);
+          let next = stitchCurveThenSpot(head, rolled);
+          const live = livePriceRef.current;
+          if (live != null && live > 0) {
+            next = mergeLiveSpotIntoCandles(next, live, interval);
+          }
+          candlesSolRef.current = next;
+          pushCandlesToSeries();
+        },
+      });
+    });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [interval, market, mint, pushCandlesToSeries]);
 
   const load = useCallback(
     async (mode: "manual" | "auto", opts?: { silent?: boolean }) => {

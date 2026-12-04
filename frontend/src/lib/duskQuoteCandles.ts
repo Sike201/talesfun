@@ -29,7 +29,7 @@ const MAX_PAGES = 8;
 
 type QuoteWitness = { price?: string };
 
-type QuoteCandle = {
+export type QuoteCandle = {
   time?: number;
   open?: QuoteWitness;
   openStart?: QuoteWitness | null;
