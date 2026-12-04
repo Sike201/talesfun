@@ -16,6 +16,11 @@ import {
 import { priceSolFromRawDecimals } from "@/lib/utils";
 import { indexBondingTradesForMint } from "@/lib/bondingIndexer";
 import { publicCache } from "@/lib/readCache";
+import {
+  fetchDuskProgramCandles,
+  stitchCurveThenSpot,
+  usableMarketAddress,
+} from "@/lib/duskQuoteCandles";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -33,6 +38,7 @@ type ChartTradeRow = {
   sol_amount_raw: string;
   token_amount_raw?: string | null;
   side?: string | null;
+  source?: string | null;
 };
 
 /** Execution price from raw amounts. Ignores a stored price that used 6 decimals. */
@@ -55,6 +61,23 @@ function isSwapRow(row: ChartTradeRow): boolean {
 
 const candleMemo = new Map<string, { at: number; body: unknown }>();
 const chainFill = new Map<string, Promise<ChartTradeRow[]>>();
+
+async function graduatedMarket(mint: string): Promise<string | null> {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("tokens")
+      .select("phase, gamm_pool")
+      .eq("mint", mint)
+      .maybeSingle();
+    if (error || !data || data.phase !== "graduated") return null;
+    return usableMarketAddress(
+      typeof data.gamm_pool === "string" ? data.gamm_pool : null
+    );
+  } catch (e) {
+    console.warn("[candles] market lookup failed", mint, e);
+    return null;
+  }
+}
 
 function candleResponse(key: string, body: unknown, source?: string) {
   candleMemo.set(key, { at: Date.now(), body });
@@ -169,7 +192,8 @@ export async function GET(request: NextRequest) {
   const started = Date.now();
   try {
     let rows: ChartTradeRow[] = [];
-    let source: "supabase" | "local" | "merged" | "chain" = "supabase";
+    let source: "supabase" | "local" | "merged" | "chain" | "dusk" | "dusk+curve" =
+      "supabase";
 
     const local = listLocalTrades(mint).map((t) => ({
       timestamp: t.timestamp,
@@ -181,12 +205,23 @@ export async function GET(request: NextRequest) {
 
     // Prefer warm Supabase — charts should not wait on RPC when DB is populated.
     try {
-      const { data, error } = await supabaseAdmin
+      const tradeSelect = "timestamp, price_sol, sol_amount_raw, token_amount_raw, side, source";
+      let { data, error } = await supabaseAdmin
         .from("trades")
-        .select("timestamp, price_sol, sol_amount_raw, token_amount_raw, side")
+        .select(tradeSelect)
         .eq("mint", mint)
         .order("timestamp", { ascending: true })
         .limit(Math.min(MAX_ROWS, 5_000));
+      if (error && /source/i.test(error.message)) {
+        const retry = await supabaseAdmin
+          .from("trades")
+          .select("timestamp, price_sol, sol_amount_raw, token_amount_raw, side")
+          .eq("mint", mint)
+          .order("timestamp", { ascending: true })
+          .limit(Math.min(MAX_ROWS, 5_000));
+        data = retry.data as typeof data;
+        error = retry.error;
+      }
       if (error) {
         console.warn("[candles] Supabase error", mint, error.message);
       } else if (data && data.length > 0) {
@@ -221,9 +256,11 @@ export async function GET(request: NextRequest) {
       (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
     );
 
-    // Cold DB only. Concurrent charts share one chain walk, then the rows
-    // are in Supabase for the next request.
-    if (rows.length === 0) {
+    const market = await graduatedMarket(mint);
+
+    // Cold DB only. A graduated market tries the Dusk chart first so a quiet
+    // index does not wait on an RPC walk. Concurrent charts share one walk.
+    if (rows.length === 0 && !market) {
       const filled = await fillCandlesFromChain(mint);
       if (filled.length > 0) {
         rows = [...filled].sort(
@@ -233,7 +270,7 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    if (rows.length === 0) {
+    if (rows.length === 0 && !market) {
       return candleResponse(memoKey, {
         mint,
         candles: [],
@@ -260,7 +297,56 @@ export async function GET(request: NextRequest) {
       interval = parsed;
     }
 
-    const candles = aggregateTradesToCandles(rows, interval);
+    let candles = aggregateTradesToCandles(rows, interval);
+
+    // Graduated markets plot Dusk's program spot after the curve. A miss
+    // keeps the trade candles already built above.
+    if (market) {
+      const curveRows = rows.filter((row) => row.source !== "omnipair");
+      let spot = await fetchDuskProgramCandles({ market, mint, interval });
+      if (auto && spot && !spot.truncated && spot.candles.length > 0) {
+        const preview = stitchCurveThenSpot(
+          aggregateTradesToCandles(curveRows, interval),
+          spot.candles
+        );
+        const span = preview.length
+          ? {
+              startMs: preview[0]!.time * 1000,
+              endMs: preview[preview.length - 1]!.time * 1000,
+            }
+          : null;
+        const suggested = span
+          ? suggestCandleInterval(span.startMs, span.endMs)
+          : interval;
+        if (suggested !== interval) {
+          const refined = await fetchDuskProgramCandles({
+            market,
+            mint,
+            interval: suggested,
+          });
+          if (refined && !refined.truncated && refined.candles.length > 0) {
+            interval = suggested;
+            spot = refined;
+          }
+        }
+      }
+      if (spot && !spot.truncated && spot.candles.length > 0) {
+        candles = stitchCurveThenSpot(
+          aggregateTradesToCandles(curveRows, interval),
+          spot.candles
+        );
+        source = curveRows.length > 0 ? "dusk+curve" : "dusk";
+      } else if (rows.length === 0) {
+        const filled = await fillCandlesFromChain(mint);
+        if (filled.length > 0) {
+          rows = [...filled].sort(
+            (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
+          );
+          candles = aggregateTradesToCandles(rows, interval);
+          source = "chain";
+        }
+      }
+    }
 
     // Empty index → empty chart (never invent fake candles for real mints).
     if (candles.length === 0) {
