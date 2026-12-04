@@ -91,6 +91,25 @@ export function useOmnipairPoolState(params: {
     void refresh();
   }, [refresh]);
 
+  // Someone else's swap never emits tales:trade-complete. Keep the quote moving
+  // so the header and chart tip follow the pool without a reload.
+  useEffect(() => {
+    if (!enabled) return;
+    const tick = () => {
+      if (document.visibilityState === "hidden") return;
+      void refresh();
+    };
+    const id = window.setInterval(tick, 2_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [enabled, refresh]);
+
   useEffect(() => {
     const onTrade = () => void refresh(true);
     if (typeof window === "undefined") return;

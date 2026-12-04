@@ -99,8 +99,6 @@ export default function TokenCandlestickChart({
     async () => {}
   );
   const candlesSolRef = useRef<CandleOHLC[]>([]);
-  const livePriceRef = useRef(livePriceSol);
-  livePriceRef.current = livePriceSol;
   const effectiveIntervalRef = useRef<CandleInterval>("5m");
   const autoActiveRef = useRef(false);
   const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -250,12 +248,9 @@ export default function TokenCandlestickChart({
           if (!rolled.length) return;
           const cut = rolled[0]!.time;
           const head = candlesSolRef.current.filter((candle) => candle.time < cut);
-          let next = stitchCurveThenSpot(head, rolled);
-          const live = livePriceRef.current;
-          if (live != null && live > 0) {
-            next = mergeLiveSpotIntoCandles(next, live, interval);
-          }
-          candlesSolRef.current = next;
+          // Keep Dusk's own close. Pinning here used the page's last pool read,
+          // which hid a sell until the next full reload.
+          candlesSolRef.current = stitchCurveThenSpot(head, rolled);
           pushCandlesToSeries();
         },
       });

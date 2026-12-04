@@ -25,7 +25,7 @@ export async function GET(request: NextRequest) {
       fetchOmnipairPoolSnapshot(getServerConnection(), pair, mint, null);
     const result = fresh
       ? await load()
-      : await readThrough("pool-snapshot", `${pair}|${mint}`, 8_000, load);
+      : await readThrough("pool-snapshot", `${pair}|${mint}`, 2_000, load);
     if (!result.ok) {
       return Response.json(
         { ok: false, message: result.message },
@@ -36,7 +36,7 @@ export async function GET(request: NextRequest) {
       { ok: true, data: snapshotToJson(result.data) },
       {
         headers: {
-          "Cache-Control": fresh ? "private, no-store" : publicCache(8, 20),
+          "Cache-Control": fresh ? "private, no-store" : publicCache(2, 2),
         },
       }
     );
