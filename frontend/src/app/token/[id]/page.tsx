@@ -911,16 +911,19 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     // Trade History + listener: mint + RPC only — not `solUsd` or wallet (see `solUsdRef` / `walletLogRef`).
   }, [token?.mint]);
 
-  // Activity comes from Supabase. Trades this site submits are written there.
-  // Reading the chain on a timer is what burned the free RPC budget.
+  // Bonding rows come from Supabase. Graduated rows come from Dusk when the
+  // pool address is known. Reading the chain on a timer burned the RPC budget.
   useEffect(() => {
     if (!token?.mint || isDemoMarketMint(token.mint)) return;
     const mint = token.mint;
+    const gammQ = token.gammPool
+      ? `&gammPool=${encodeURIComponent(token.gammPool)}`
+      : "";
     let cancelled = false;
     const tick = async () => {
       try {
         const res = await fetch(
-          `/api/tokens/${encodeURIComponent(mint)}/trades?limit=50&skipChain=1`
+          `/api/tokens/${encodeURIComponent(mint)}/trades?limit=50&skipChain=1${gammQ}`
         );
         if (!res.ok || cancelled) return;
         const body = await res.json();
@@ -942,7 +945,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [token?.mint]);
+  }, [token?.mint, token?.gammPool]);
 
   useEffect(() => {
     if (!token?.mint) return;

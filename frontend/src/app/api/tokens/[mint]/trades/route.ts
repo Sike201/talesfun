@@ -7,6 +7,8 @@ import {
 } from "@/lib/omnipairIndexer";
 import { indexBondingTradesForMint } from "@/lib/bondingIndexer";
 import { publicCache } from "@/lib/readCache";
+import { fetchDuskActivity } from "@/lib/duskActivityFeed";
+import { usableMarketAddress } from "@/lib/duskQuoteCandles";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -66,6 +68,26 @@ async function mergeSupabaseTrades(mint: string, bySig: Map<string, Row>) {
   }
 }
 
+/** Pool address for a graduated mint. The query hint wins; otherwise the index row. */
+async function marketForMint(mint: string, hinted?: string): Promise<string | null> {
+  const fromQuery = usableMarketAddress(hinted);
+  if (fromQuery) return fromQuery;
+  try {
+    const { data, error } = await supabase
+      .from("tokens")
+      .select("gamm_pool")
+      .eq("mint", mint)
+      .maybeSingle();
+    if (error || !data) return null;
+    return usableMarketAddress(
+      typeof data.gamm_pool === "string" ? data.gamm_pool : null
+    );
+  } catch (e) {
+    console.warn("[trade-history] pool lookup failed", mint, e);
+    return null;
+  }
+}
+
 function jsonPage(page: Row[], meta?: Record<string, unknown>) {
   return Response.json(page, {
     headers: {
@@ -110,10 +132,25 @@ export async function GET(
     // so normal token page loads are not blocked by expensive historical scans.
     const shouldSyncBonding = !skipChain && (forceSync || syncBonding);
 
-    let source: "supabase" | "chain" | "merged" =
+    let source: "supabase" | "chain" | "merged" | "dusk" =
       bySig.size > 0 ? "supabase" : "supabase";
 
-    if (shouldSyncOmnipair) {
+    const market = await marketForMint(mint, gammPool);
+    let duskRows: Awaited<ReturnType<typeof fetchDuskActivity>> = null;
+    if (market) {
+      duskRows = await fetchDuskActivity({ market, mint });
+      if (duskRows && duskRows.length > 0) {
+        for (const [sig, row] of bySig) {
+          if (row.source === "omnipair") bySig.delete(sig);
+        }
+        for (const row of duskRows) {
+          bySig.set(row.signature, row);
+        }
+        source = "dusk";
+      }
+    }
+
+    if (shouldSyncOmnipair && source !== "dusk") {
       try {
         const connection = getIndexerRpcConnection();
         const indexed = await indexOmnipairSwapsForMint(connection, mint, {
