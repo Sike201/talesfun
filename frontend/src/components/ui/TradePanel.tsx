@@ -13,6 +13,10 @@ import {
 import { BN } from "@coral-xyz/anchor";
 import { Token, TOTAL_FEE_BPS } from "@/types";
 import { cn, priceSolFromRaw } from "@/lib/utils";
+import {
+  normalizeDecimalInput,
+  parseDecimalInput,
+} from "@/lib/tokenUnits";
 import { useProgram } from "@/hooks/useProgram";
 import { useWalletBalances } from "@/hooks/useWalletBalances";
 import {
@@ -226,7 +230,7 @@ function rawTokenToUiAmountString(portionRaw: bigint): string {
  * UI token string → raw integer units. Truncates fractional digits beyond `decimals` (no round-up).
  */
 function uiTokenStringToRawTruncated(ui: string, decimals: number): bigint {
-  const trimmed = ui.trim();
+  const trimmed = normalizeDecimalInput(ui.trim());
   const dot = trimmed.indexOf(".");
   const wholeStr = dot === -1 ? trimmed : trimmed.slice(0, dot);
   let fracStr = dot === -1 ? "" : trimmed.slice(dot + 1);
@@ -311,7 +315,7 @@ export default function TradePanel({ token }: Props) {
   /** Parsed SOL amount — only meaningful when `mode === "buy"` (sell tab uses token amounts in `amount`). */
   const buySolUi = useMemo(() => {
     if (mode !== "buy" || !amount?.trim()) return null;
-    const n = parseFloat(amount);
+    const n = parseDecimalInput(amount);
     if (!Number.isFinite(n) || n <= 0) return null;
     if (lamportsFromSolUiSafe(n) == null) return null;
     return n;
@@ -394,7 +398,7 @@ export default function TradePanel({ token }: Props) {
       return;
     }
     if (mode === "buy") {
-      const n = parseFloat(amount);
+      const n = parseDecimalInput(amount);
       if (!Number.isFinite(n) || n <= 0 || lamportsFromSolUiSafe(n) == null) {
         toast.error("Enter a valid SOL amount");
         return;
@@ -581,7 +585,7 @@ export default function TradePanel({ token }: Props) {
 
       if (mode === "buy") {
         const realTokRem = new BN(onChain.realTokenReserve.toString());
-        const buyLamportsStr = lamportsFromSolUiSafe(parseFloat(amount));
+        const buyLamportsStr = lamportsFromSolUiSafe(parseDecimalInput(amount));
         if (buyLamportsStr == null) {
           toast.error("Invalid SOL amount");
           tradePendingRef.current = false;
@@ -892,10 +896,15 @@ export default function TradePanel({ token }: Props) {
 
         <div className="relative">
           <input
-            type="number"
+            type="text"
+            inputMode="decimal"
+            enterKeyHint="done"
+            autoComplete="off"
+            autoCorrect="off"
+            spellCheck={false}
             value={amount}
             disabled={isTrading}
-            onChange={e => setAmount(e.target.value)}
+            onChange={e => setAmount(normalizeDecimalInput(e.target.value))}
             placeholder="0"
             className="w-full rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-3 pr-16 text-sm font-medium text-white placeholder:text-white/25 focus:border-white/20 focus:outline-none disabled:opacity-50"
           />

@@ -42,7 +42,12 @@ import {
   quoteBondingBuy,
   quoteBondingSellSolUi,
 } from "@/lib/bondingCurveQuote";
-import { rawToUiString, uiToRaw } from "@/lib/tokenUnits";
+import {
+  normalizeDecimalInput,
+  parseDecimalInput,
+  rawToUiString,
+  uiToRaw,
+} from "@/lib/tokenUnits";
 import { BN } from "@coral-xyz/anchor";
 import { useSolUsd } from "@/hooks/useSolUsd";
 import {
@@ -304,8 +309,8 @@ function SlippageButton({
   }, []);
 
   const commit = () => {
-    const v = parseFloat(draft);
-    if (!isNaN(v) && v > 0) onChange(String(v));
+    const v = parseDecimalInput(draft);
+    if (v > 0) onChange(String(v));
     setOpen(false);
   };
 
@@ -326,9 +331,10 @@ function SlippageButton({
             Max slippage you are willing to accept when placing trades.
           </p>
           <input
-            type="number"
+            type="text"
+            inputMode="decimal"
             value={draft}
-            onChange={e => setDraft(e.target.value)}
+            onChange={e => setDraft(normalizeDecimalInput(e.target.value))}
             onKeyDown={e => e.key === "Enter" && commit()}
             autoFocus
             className="mb-3 w-full rounded-lg bg-white/[0.06] px-3 py-2 text-sm font-medium text-white focus:outline-none"
@@ -606,7 +612,7 @@ export function OmnipairLiquidityPanel({
 
   const handleAdd = async () => {
     if (!connected || !omnipairPoolSnapshot) return;
-    const num = parseFloat(solAmount);
+    const num = parseDecimalInput(solAmount);
     if (!(num > 0)) {
       toast.error("Enter SOL amount");
       return;
@@ -651,9 +657,10 @@ export function OmnipairLiquidityPanel({
         suffix={`+ ${token.ticker}`}
       >
         <input
-          type="number"
+          type="text"
+          inputMode="decimal"
           value={solAmount}
-          onChange={e => setSolAmount(e.target.value)}
+          onChange={e => setSolAmount(normalizeDecimalInput(e.target.value))}
           placeholder="0.0"
           className="w-full bg-transparent text-2xl font-semibold tracking-tight text-white placeholder:text-white/20 focus:outline-none"
         />
@@ -771,7 +778,7 @@ function SwapPanel({
   const priceSol =
     spotPriceSol != null && spotPriceSol > 0 ? spotPriceSol : token.currentPrice;
 
-  const num = parseFloat(amount) || 0;
+  const num = parseDecimalInput(amount);
   const sellDecimals = Math.max(0, tokenDecimals || 9);
   let sellRaw = BigInt(0);
   if (side === "sell" && amount.trim()) {
@@ -1088,16 +1095,12 @@ function SwapPanel({
             <input
               type="text"
               inputMode="decimal"
+              enterKeyHint="done"
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
               value={amount}
-              onChange={e => {
-                const cleaned = e.target.value.replace(/[^\d.]/g, "");
-                const dot = cleaned.indexOf(".");
-                setAmount(
-                  dot === -1
-                    ? cleaned
-                    : `${cleaned.slice(0, dot)}.${cleaned.slice(dot + 1).replace(/\./g, "")}`
-                );
-              }}
+              onChange={e => setAmount(normalizeDecimalInput(e.target.value))}
               placeholder="0"
               aria-label="You sell"
               className="min-w-0 flex-1 bg-transparent text-[22px] font-semibold tracking-tight text-white placeholder:text-white/20 focus:outline-none"
@@ -1324,7 +1327,7 @@ function LeveragePanel({
     direction === "long"
       ? (omnipairPoolSnapshot?.utilizationSol ?? 0)
       : (omnipairPoolSnapshot?.utilizationProject ?? 0);
-  const marginNum = parseFloat(margin) || 0;
+  const marginNum = parseDecimalInput(margin);
   const spot =
     omnipairPoolSnapshot?.spotPriceSol && omnipairPoolSnapshot.spotPriceSol > 0
       ? omnipairPoolSnapshot.spotPriceSol
@@ -1746,7 +1749,7 @@ function LeveragePanel({
   // When Max is pinned (or margin exceeds new Max), keep the field on pool Max margin.
   useEffect(() => {
     if (!Number.isFinite(maxMargin) || !(maxMargin > 0)) return;
-    const n = parseFloat(margin);
+    const n = parseDecimalInput(margin);
     const next = formatLevSizeInput(maxMargin);
     const eps = 1e-9;
     if (maxPinnedRef.current || (n > 0 && n > maxMargin + eps)) {
@@ -2434,11 +2437,16 @@ function LeveragePanel({
             </div>
             <div className="flex items-center gap-2">
               <input
-                type="number"
+                type="text"
+                inputMode="decimal"
+                enterKeyHint="done"
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
                 value={margin}
                 onChange={e => {
                   maxPinnedRef.current = false;
-                  setMargin(e.target.value);
+                  setMargin(normalizeDecimalInput(e.target.value));
                 }}
                 placeholder="0"
                 className="min-w-0 flex-1 bg-transparent text-[20px] font-semibold tabular-nums tracking-tight text-white placeholder:text-white/20 focus:outline-none"

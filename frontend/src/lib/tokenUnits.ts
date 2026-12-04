@@ -1,3 +1,24 @@
+/**
+ * Sanitize a typed amount so `.` and `,` both act as the decimal separator.
+ * iPhone EU keyboards emit a comma; we keep one separator and store it as `.`
+ * so parseFloat / uiToRaw keep working.
+ */
+export function normalizeDecimalInput(raw: string): string {
+  const unified = raw.replace(/,/g, ".");
+  const cleaned = unified.replace(/[^\d.]/g, "");
+  const dot = cleaned.indexOf(".");
+  if (dot === -1) return cleaned;
+  return `${cleaned.slice(0, dot)}.${cleaned.slice(dot + 1).replace(/\./g, "")}`;
+}
+
+/** Parse a UI amount that may use `.` or `,` as the decimal mark. */
+export function parseDecimalInput(raw: string): number {
+  const normalized = normalizeDecimalInput(raw.trim());
+  if (!normalized || normalized === ".") return 0;
+  const n = Number(normalized);
+  return Number.isFinite(n) ? n : 0;
+}
+
 /** Smallest units → decimal string. No float, so a full 9-decimal balance survives. */
 export function rawToUiString(raw: bigint, decimals: number): string {
   if (raw <= BigInt(0)) return "";
@@ -11,7 +32,7 @@ export function rawToUiString(raw: bigint, decimals: number): string {
 
 /** Decimal string → smallest units. Extra fractional digits are truncated, never rounded up. */
 export function uiToRaw(ui: string, decimals: number): bigint {
-  const trimmed = ui.trim();
+  const trimmed = normalizeDecimalInput(ui.trim());
   if (!trimmed) return BigInt(0);
   const dec = Math.max(0, decimals);
   const dot = trimmed.indexOf(".");
