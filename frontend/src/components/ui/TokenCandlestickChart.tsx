@@ -167,7 +167,7 @@ export default function TokenCandlestickChart({
       crosshairMarkerRadius: 5,
       crosshairMarkerBorderColor: "#22c55e",
       crosshairMarkerBackgroundColor: "#0a0a0a",
-      priceLineVisible: true,
+      priceLineVisible: false,
       lastValueVisible: true,
       priceFormat: {
         type: "custom",
@@ -374,10 +374,7 @@ export default function TokenCandlestickChart({
       },
       grid: {
         vertLines: { visible: false },
-        horzLines: {
-          color: "rgba(255,255,255,0.045)",
-          style: LineStyle.Dotted,
-        },
+        horzLines: { visible: false },
       },
       crosshair: {
         vertLine: {
