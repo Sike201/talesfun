@@ -17,7 +17,7 @@ const NETWORK = (process.env.NEXT_PUBLIC_NETWORK || "devnet").toLowerCase();
 const IS_DEVNET = NETWORK !== "mainnet" && NETWORK !== "mainnet-beta";
 const CURVE_SOLD = 793_100_000;
 const CURVE_SEEDED = 206_900_000;
-const VIRTUAL_SOL = 30;
+const VIRTUAL_SOL = GRADUATION_SOL === 0.5 ? 0.176470588 : 30;
 const POOL_OPEN_FEE_SOL = 0.2;
 const DUSK_SWAP_FEE_PCT = (OMNIPAIR_SWAP_FEE_BPS / 100).toFixed(2);
 
@@ -155,7 +155,7 @@ export default function DocsPage() {
 
   return (
     <div data-tales-page className="min-h-screen bg-[#0a0a0a]">
-      <div className="mx-auto flex w-full max-w-5xl gap-10 px-6 pb-20 pt-10 lg:px-8">
+      <div className="mx-auto flex w-full max-w-5xl gap-10 px-4 pb-16 pt-6 sm:px-6 sm:pt-10 lg:px-8">
         {/* Side nav */}
         <aside className="hidden w-44 shrink-0 lg:block">
           <div className="sticky top-24">
@@ -198,17 +198,25 @@ export default function DocsPage() {
           </p>
 
           {/* Mobile TOC */}
-          <div className="mt-6 flex flex-wrap gap-1.5 lg:hidden">
+          <nav
+            aria-label="On this page"
+            className="-mx-4 mt-6 flex gap-1.5 overflow-x-auto px-4 pb-1 [scrollbar-width:none] lg:hidden [&::-webkit-scrollbar]:hidden"
+          >
             {NAV.map(item => (
               <a
                 key={item.id}
                 href={`#${item.id}`}
-                className="rounded-full border border-white/[0.08] px-2.5 py-1 text-[11px] text-white/45"
+                className={cn(
+                  "h-9 shrink-0 rounded-full border border-white/[0.08] px-3 text-[12.5px] leading-9",
+                  active === item.id
+                    ? "bg-white/[0.08] text-white"
+                    : "text-white/45"
+                )}
               >
                 {item.label}
               </a>
             ))}
-          </div>
+          </nav>
 
           <div className="mt-12 space-y-3">
             <H2 id="overview">Overview</H2>
@@ -334,10 +342,9 @@ export default function DocsPage() {
               price inventory. There is no creator cut on the curve.
             </P>
             <Callout>
-              Dev builds use a lower graduation target and a higher curve fee
-              (currently {GRADUATION_SOL} SOL / {CURVE_FEE_PCT}%). Production
-              mainnet builds target 85 SOL net with a 1% curve fee. The UI
-              constant must match the deployed program binary.
+              This build graduates at {GRADUATION_SOL} SOL net with a{" "}
+              {CURVE_FEE_PCT}% curve fee. That has to match the deployed
+              program.
             </Callout>
 
             <H2 id="graduation">Graduation</H2>

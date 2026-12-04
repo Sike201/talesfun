@@ -56,6 +56,11 @@ function formatChartMcap(usd: number): string {
   return formatUSD(usd);
 }
 
+/** Shorter plot on a phone so the price scale and the trade card stay on screen. */
+function chartHeightFor(width: number): number {
+  return width < 640 ? 240 : 400;
+}
+
 export default function TokenCandlestickChart({
   mint,
   ticker,
@@ -346,7 +351,7 @@ export default function TokenCandlestickChart({
         timeFormatter: (t: Time) => formatChartCrosshairLocal(t, intervalRef.current),
       },
       width: el.clientWidth,
-      height: 400,
+      height: chartHeightFor(el.clientWidth),
     });
 
     chartRef.current = chart;
@@ -355,7 +360,8 @@ export default function TokenCandlestickChart({
 
     const ro = new ResizeObserver(() => {
       if (!wrapRef.current) return;
-      chart.applyOptions({ width: wrapRef.current.clientWidth });
+      const width = wrapRef.current.clientWidth;
+      chart.applyOptions({ width, height: chartHeightFor(width) });
     });
     ro.observe(el);
 
@@ -451,7 +457,11 @@ export default function TokenCandlestickChart({
       void loadRef.current(autoActiveRef.current ? "auto" : "manual");
     };
     window.addEventListener("tales:trade-complete", onTradeComplete);
-    return () => window.removeEventListener("tales:trade-complete", onTradeComplete);
+    window.addEventListener("tales:live-trade", onTradeComplete);
+    return () => {
+      window.removeEventListener("tales:trade-complete", onTradeComplete);
+      window.removeEventListener("tales:live-trade", onTradeComplete);
+    };
   }, [mint, scalePoint]);
 
   // Prefer live figures for the headline so they match the token stat strip.
@@ -481,8 +491,8 @@ export default function TokenCandlestickChart({
   const up = changePct == null || changePct >= 0;
 
   return (
-    <div className="relative rounded-2xl">
-      <div className="relative z-[2] flex flex-col gap-3 px-1 pb-3 pt-2 sm:flex-row sm:items-end sm:justify-between">
+    <div className="relative min-w-0 max-w-full rounded-2xl">
+      <div className="relative z-[2] flex w-full min-w-0 flex-col gap-3 px-1 pb-3 pt-2 sm:flex-row sm:items-end sm:justify-between">
         <div className="min-w-0">
           <p className="text-[11px] font-medium leading-none tracking-wide text-white/35">
             {metric === "mcap"
@@ -492,7 +502,7 @@ export default function TokenCandlestickChart({
                 : `${sym}/SOL`}
           </p>
           <div className="mt-1 flex flex-wrap items-baseline gap-2.5">
-            <p className="text-[1.65rem] font-semibold tabular-nums tracking-tight text-white">
+            <p className="min-w-0 text-[1.35rem] font-semibold tabular-nums tracking-tight text-white sm:text-[1.65rem]">
               {headline}
             </p>
             {changePct != null ? (
@@ -509,8 +519,8 @@ export default function TokenCandlestickChart({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex rounded-full bg-white/[0.05] p-0.5">
+        <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:max-w-[min(100%,28rem)]">
+          <div className="flex shrink-0 rounded-full bg-white/[0.05] p-0.5">
             {(["price", "mcap"] as const).map(v => (
               <button
                 key={v}
@@ -529,7 +539,7 @@ export default function TokenCandlestickChart({
               </button>
             ))}
           </div>
-          <div className="flex flex-wrap gap-0.5">
+          <div className="flex min-w-0 flex-1 gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             <button
               type="button"
               onClick={() => void load("auto")}
@@ -551,7 +561,7 @@ export default function TokenCandlestickChart({
                   setInterval(iv);
                 }}
                 className={cn(
-                  "rounded-full px-2 py-1 text-[10px] font-semibold transition-colors",
+                  "shrink-0 rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors",
                   !autoActive && interval === iv
                     ? "bg-white/[0.1] text-white"
                     : "text-white/35 hover:text-white/65"
@@ -564,7 +574,7 @@ export default function TokenCandlestickChart({
         </div>
       </div>
 
-      <div className="relative w-full overflow-hidden rounded-2xl">
+      <div className="relative w-full min-w-0 max-w-full overflow-hidden rounded-2xl">
         <DotGrid
           className="absolute inset-0 z-0 opacity-90"
           dot="rgba(255,255,255,0.11)"
@@ -578,7 +588,7 @@ export default function TokenCandlestickChart({
               "radial-gradient(ellipse 80% 70% at 50% 50%, transparent 25%, #0a0a0a 100%)",
           }}
         />
-        <div ref={wrapRef} className="relative z-[2] w-full min-h-[400px]" />
+        <div ref={wrapRef} className="relative z-[2] h-[240px] w-full min-w-0 max-w-full sm:h-[400px]" />
         {loading ? (
           <div className="pointer-events-none absolute inset-0 z-[3] flex items-center justify-center bg-[#0a0a0a]/85">
             <span className="rounded-full bg-zinc-800/90 px-3 py-1.5 text-xs text-white/45">

@@ -641,7 +641,7 @@ export default function CreatePage() {
   };
 
   const fieldClass =
-    "w-full rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2.5 text-[14px] text-white placeholder:text-white/30 transition-colors focus:border-white/20 focus:bg-white/[0.05] focus:outline-none";
+    "w-full rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-2.5 text-base text-white placeholder:text-white/30 transition-colors focus:border-white/20 focus:bg-white/[0.05] focus:outline-none sm:text-[14px]";
   const labelClass = "mb-1.5 block text-[12px] font-medium text-white/45";
 
   return (
@@ -704,7 +704,7 @@ export default function CreatePage() {
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label className={labelClass}>Name</label>
                 <input

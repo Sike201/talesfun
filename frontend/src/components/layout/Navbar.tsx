@@ -83,7 +83,7 @@ export default function Navbar() {
 
   if (!isTales) {
     return (
-      <header className="sticky top-0 z-50 bg-[#0a0a0a]/90 backdrop-blur-xl">
+      <header className="sticky top-0 z-50 bg-[#0a0a0a]/90 pt-[env(safe-area-inset-top)] backdrop-blur-xl">
         <div className="flex h-14 w-full items-center justify-between px-4 sm:px-6 lg:px-8">
           <Link href="/" className="text-sm font-semibold text-white">
             tales.fun
@@ -92,7 +92,7 @@ export default function Navbar() {
             type="button"
             onClick={() => setVisible(true)}
             aria-label="Connect wallet"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/10 text-white/70 hover:border-white/20 hover:text-white"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/10 text-white/70 hover:border-white/20 hover:text-white"
           >
             <Wallet className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -102,17 +102,17 @@ export default function Navbar() {
   }
 
   return (
-    <header className="sticky top-0 z-50 bg-[#0a0a0a]/90 backdrop-blur-xl">
+    <header className="sticky top-0 z-50 bg-[#0a0a0a]/90 pt-[env(safe-area-inset-top)] backdrop-blur-xl">
       {/*
         3 equal columns: brand | search | actions.
         Search sits in the middle column so it is truly viewport-centered,
         independent of left/right content width.
       */}
-      <div className="grid h-14 w-full grid-cols-[1fr_minmax(0,22rem)_1fr] items-center gap-3 px-4 sm:px-6 lg:px-8">
-        <Link href="/" className="flex shrink-0 items-center gap-2.5 justify-self-start">
+      <div className="flex h-14 w-full items-center justify-between gap-3 px-4 sm:px-6 md:grid md:grid-cols-[1fr_minmax(0,22rem)_1fr] lg:px-8">
+        <Link href="/" className="flex min-w-0 shrink-0 items-center gap-2.5 justify-self-start">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/tales-mark.png" alt="" className="h-6 w-6 rounded-[5px]" />
-          <span className="hidden items-baseline gap-1.5 sm:flex">
+          <img src="/tales-mark.png" alt="" className="h-6 w-6 shrink-0 rounded-[5px]" />
+          <span className="flex min-w-0 items-baseline gap-1.5">
             <span className="text-[15px] font-semibold tracking-tight text-white">
               Tales
             </span>
@@ -153,16 +153,16 @@ export default function Navbar() {
           </kbd>
         </div>
 
-        <div className="flex shrink-0 items-center justify-self-end gap-1.5 sm:gap-2">
+        <div className="flex shrink-0 items-center justify-self-end gap-1 sm:gap-2">
           <Link
             href="/docs"
-            className="inline-flex h-8 items-center px-2 text-[13px] font-medium text-white/45 transition-colors hover:text-white"
+            className="inline-flex h-10 items-center px-2 text-[13px] font-medium text-white/45 transition-colors hover:text-white"
           >
             Docs
           </Link>
           <Link
             href="/create"
-            className="inline-flex h-8 items-center rounded-full bg-white px-3.5 text-[12px] font-semibold text-[#0a0a0a] transition-opacity hover:opacity-90"
+            className="inline-flex h-10 items-center rounded-full bg-white px-3.5 text-[12px] font-semibold text-[#0a0a0a] transition-opacity hover:opacity-90"
           >
             Launch
           </Link>
@@ -171,7 +171,7 @@ export default function Navbar() {
               <button
                 type="button"
                 onClick={() => setOpen(v => !v)}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.12] text-white/70 transition-colors hover:border-white/20 hover:text-white"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/[0.12] text-white/70 transition-colors hover:border-white/20 hover:text-white"
                 aria-label="Wallet menu"
               >
                 <Wallet className="h-4 w-4" strokeWidth={1.75} />
@@ -212,7 +212,7 @@ export default function Navbar() {
               type="button"
               onClick={() => setVisible(true)}
               aria-label="Connect wallet"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.12] text-white/70 transition-colors hover:border-white/20 hover:text-white"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/[0.12] text-white/70 transition-colors hover:border-white/20 hover:text-white"
             >
               <Wallet className="h-4 w-4" strokeWidth={1.75} />
             </button>
@@ -231,7 +231,7 @@ export default function Navbar() {
               pushSearch(e.target.value);
             }}
             placeholder="Search tokens…"
-            className="h-9 w-full rounded-full border border-white/[0.12] bg-transparent pl-9 pr-3 text-[13px] leading-9 text-white placeholder:text-white/30 focus:outline-none"
+            className="h-10 w-full rounded-full border border-white/[0.12] bg-transparent pl-9 pr-3 text-base leading-10 text-white placeholder:text-white/30 focus:outline-none"
           />
         </div>
       </div>

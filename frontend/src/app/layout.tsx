@@ -32,7 +32,7 @@ export default function RootLayout({
         <WalletContextProvider>
           <HomeBodyClass />
           <Navbar />
-          <main className="flex min-h-screen flex-col pb-20 md:pb-0">
+          <main className="flex min-h-screen flex-col">
             <div className="flex-1">{children}</div>
             <div className="mt-auto">
               <SiteFooter />

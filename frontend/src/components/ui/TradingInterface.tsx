@@ -6,7 +6,7 @@ import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
 import { ArrowDownUp } from "lucide-react";
 import { Token } from "@/types";
-import { cn, formatUSD, formatSolPerTokenPrice, formatTokenPriceUsd } from "@/lib/utils";
+import { cn, formatUSD, formatSolPerTokenPrice, formatTokenPriceUsd, solscanTxUrl } from "@/lib/utils";
 import { FieldHint, LabelWithHint } from "@/components/ui/FieldHint";
 import toast from "react-hot-toast";
 import type { OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
@@ -501,7 +501,7 @@ function curveFilled(token: Token): boolean {
 function GraduationHold() {
   return (
     <div
-      className="flex min-h-[240px] flex-col items-center justify-center gap-3 px-6 py-8 text-center"
+      className="flex flex-col items-center justify-center gap-2 px-4 py-6 text-center"
       role="status"
       aria-live="polite"
     >
@@ -509,7 +509,10 @@ function GraduationHold() {
         className="h-5 w-5 animate-spin rounded-full border-2 border-white/15 border-t-white/80 motion-reduce:animate-none"
         aria-hidden
       />
-      <p className="text-sm font-medium text-white">Something is happening...</p>
+      <p className="text-sm font-medium text-white">Opening the market</p>
+      <p className="max-w-[16rem] text-[12px] leading-relaxed text-white/45">
+        The curve is finished. This usually takes about a minute.
+      </p>
     </div>
   );
 }
@@ -2307,7 +2310,7 @@ function LeveragePanel({
               {closeReceipt.signatures.map((sig, i) => (
                 <a
                   key={sig}
-                  href={`https://solscan.io/tx/${sig}?cluster=devnet`}
+                  href={solscanTxUrl(sig)}
                   target="_blank"
                   rel="noreferrer"
                   className="block truncate text-[10px] tabular-nums text-white/40 hover:text-white/70"

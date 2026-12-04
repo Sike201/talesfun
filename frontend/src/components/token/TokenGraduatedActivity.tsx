@@ -3,7 +3,7 @@
 import { useMemo } from "react";
 import { ArrowUpRight } from "lucide-react";
 import type { Trade, TradeActivityType } from "@/types";
-import { cn, formatNumber, shortenAddress } from "@/lib/utils";
+import { cn, formatNumber, shortenAddress, solscanTxUrl } from "@/lib/utils";
 import {
   isDustTrade,
   tradeValueSol,
@@ -238,7 +238,7 @@ export default function TokenGraduatedActivity({
                 ? matchOpenPosition(trade, myOpen)
                 : null;
             return (
-              <div key={trade.id} className="token-activity-row sm:grid">
+              <div key={trade.id} className="token-trade-row">
                 <span className="tabular-nums text-white/45">
                   {formatActivityTime(trade.timestamp)}
                 </span>
@@ -298,7 +298,7 @@ export default function TokenGraduatedActivity({
                   </span>
                   {trade.txSignature ? (
                     <a
-                      href={`https://solscan.io/tx/${trade.txSignature}?cluster=devnet`}
+                      href={solscanTxUrl(trade.txSignature)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="shrink-0 text-white/30 transition-colors hover:text-white/70"

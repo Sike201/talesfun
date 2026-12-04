@@ -156,3 +156,18 @@ export function priceSolFromRawDecimals(
 export function priceSolFromRaw(solLamportsRaw: string, tokenRaw: string): number {
   return priceSolFromRawDecimals(solLamportsRaw, tokenRaw, 9);
 }
+
+/** Solscan cluster query. Mainnet links omit `cluster`. */
+function solscanClusterQuery(): string {
+  const network = (process.env.NEXT_PUBLIC_NETWORK || "mainnet").toLowerCase();
+  if (network === "devnet" || network === "testnet") return `?cluster=${network}`;
+  return "";
+}
+
+export function solscanTxUrl(signature: string): string {
+  return `https://solscan.io/tx/${signature}${solscanClusterQuery()}`;
+}
+
+export function solscanAccountUrl(address: string): string {
+  return `https://solscan.io/account/${address}${solscanClusterQuery()}`;
+}

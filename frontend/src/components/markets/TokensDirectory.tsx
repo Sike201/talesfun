@@ -64,7 +64,7 @@ export default function TokensDirectory({ initialQuery = "" }: { initialQuery?: 
 
   return (
     <div data-tales-page className="min-h-screen bg-[#0a0a0a]">
-      <div className="mx-auto w-full max-w-6xl px-4 pb-4 pt-10 sm:px-6 md:px-8">
+      <div className="mx-auto w-full max-w-6xl px-4 pb-4 pt-6 sm:px-6 sm:pt-10 md:px-8">
         <div className="flex flex-col gap-6 sm:flex-row sm:items-end sm:justify-between">
           <div className="max-w-xl">
             <h1 className="text-[1.75rem] font-semibold tracking-[-0.03em] text-white sm:text-[2rem]">
@@ -121,14 +121,14 @@ export default function TokensDirectory({ initialQuery = "" }: { initialQuery?: 
         </section>
 
         <section id="markets" className="mt-12">
-          <div className="flex flex-wrap gap-1">
+          <div className="-mx-4 flex gap-1 overflow-x-auto px-4 pb-1 [scrollbar-width:none] sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0 [&::-webkit-scrollbar]:hidden">
             {TABS.map(t => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setTab(t.id)}
                 className={cn(
-                  "rounded-full px-3.5 py-1.5 text-[13px] font-medium transition-colors",
+                  "h-10 shrink-0 rounded-full px-3.5 text-[13px] font-medium transition-colors",
                   tab === t.id
                     ? "bg-white/[0.1] text-white"
                     : "text-white/40 hover:text-white/75"
