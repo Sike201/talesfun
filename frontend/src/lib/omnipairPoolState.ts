@@ -34,8 +34,12 @@ export type OmnipairPoolSnapshot = {
   lpMintSupplyRaw: string;
   lpDecimals: number;
   walletLpBalanceRaw: string;
-  /** Mid price in SOL per whole project token. Dusk uses the program mark. */
+  /** Mid price in SOL per whole project token. Dusk uses the marginal spot. */
   spotPriceSol: number;
+  /** Dusk risk EMA, SOL per token. Leverage admission marks collateral here. */
+  emaPriceSol?: number;
+  /** Dusk settlement divergence, bps. Added to initial margin on a new open. */
+  settlementDivergenceBps?: number;
   /** Vault price in SOL per token. Moves on the swap itself, ahead of the mark. */
   vaultPriceSol?: number;
   token0Decimals: number;

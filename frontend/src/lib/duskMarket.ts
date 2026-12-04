@@ -512,8 +512,10 @@ export async function fetchDuskPoolSnapshot(
     const solUi = Number(reserveSolRaw) / 10 ** 9;
     const tokenUi = Number(reserveProjectRaw) / 10 ** projectDecimals;
     const reserveSpot = tokenUi > 0 ? solUi / tokenUi : 0;
-    // Mark is preview_market's marginal spot. The EMA and the candle projection lag it.
+    // Marginal spot is the tradable price. Leverage admission marks collateral
+    // at the risk EMA, which can sit well below that spot on a thin pool.
     let markSol: number | null = null;
+    let emaSol: number | null = null;
     try {
       const preview = await dusk.get.previewMarket(marketPk, {
         feePayer: new PublicKey("8tF4uYMBXqGhCUGRZL3AmPqRzbX8JJ1TpYnY3uJKN4kt"),
@@ -521,11 +523,19 @@ export async function fetchDuskPoolSnapshot(
       const marginal = priceFromNad(
         projectIsBase ? preview.base.spotPriceNad : preview.quote.spotPriceNad
       );
+      const ema = priceFromNad(
+        projectIsBase ? preview.base.priceEmaNad : preview.quote.priceEmaNad
+      );
       markSol = projectIsBase ? marginal : marginal ? 1 / marginal : null;
+      emaSol = projectIsBase ? ema : ema ? 1 / ema : null;
     } catch (error) {
       console.warn("[dusk] mark preview", error);
     }
     const spotPriceSol = markSol ?? reserveSpot;
+    const cfg = market.config as {
+      swapFeeBps?: number;
+      settlementDivergenceBps?: number;
+    };
 
     let walletLpBalanceRaw = "0";
     if (walletPubkey) {
@@ -607,6 +617,9 @@ export async function fetchDuskPoolSnapshot(
         lpDecimals: lpSupply.value.decimals,
         walletLpBalanceRaw,
         spotPriceSol,
+        emaPriceSol: emaSol ?? undefined,
+        settlementDivergenceBps: Number(cfg.settlementDivergenceBps ?? 0),
+        swapFeeBps: Number(cfg.swapFeeBps ?? 30),
         vaultPriceSol: reserveSpot,
         token0Decimals: baseBal.value.decimals,
         token1Decimals: quoteBal.value.decimals,

@@ -131,6 +131,21 @@ export function fillableLeverageFromBorrowLoops(params: {
   return Math.max(1, 1 + debt / m);
 }
 
+/** SOL per token the program uses when it tests a new position. */
+function admissionMarkSol(
+  direction: "long" | "short",
+  spot: number,
+  ema: number | undefined
+): number {
+  const spotOk = spot > 0 ? spot : 0;
+  const emaOk = ema && ema > 0 ? ema : 0;
+  if (spotOk > 0 && emaOk > 0) {
+    // A long is hurt by a cheaper token; a short is hurt by a dearer one.
+    return direction === "long" ? Math.min(spotOk, emaOk) : Math.max(spotOk, emaOk);
+  }
+  return spotOk || emaOk;
+}
+
 /** CPMM out, fee in bps, integer reserves. Fee stays in the pool. */
 function cpmmOut(
   reserveIn: bigint,
@@ -148,11 +163,9 @@ function cpmmOut(
 }
 
 /**
- * Dusk marks new collateral at the program mark, not at the vault price you
- * just paid. On a thin pool the mark sits below the vault, so a 3.2× borrow
- * (debt = m×2.2) is admitted as a much lower multiple — or rejected, and the
- * old open path stepped the slider down until the mark cleared IM.
- * Value the fill at `spot` (that mark) and require equity / mark ≥ IM.
+ * Dusk marks new collateral at the risk EMA, not at the marginal spot the
+ * swap just printed. Value the fill at that mark and require
+ * equity / mark ≥ the pool's initial margin plus its settlement divergence.
  */
 function markClearsInitialMargin(params: {
   direction: "long" | "short";
@@ -163,6 +176,7 @@ function markClearsInitialMargin(params: {
   projectDecimals: number;
   spot: number;
   feeBps: number;
+  settlementBps: number;
   referenceDepthSol: number;
   sideBookCollateralSol?: number;
 }): boolean {
@@ -203,6 +217,11 @@ function markClearsInitialMargin(params: {
       params.feeBps
     );
     if (solOut <= BigInt(0) || solOut >= params.reserveSolRaw) return false;
+    const mark = Math.max(params.spot, 0);
+    if (!(mark > 0)) return false;
+    // Debt is project tokens. Mark it in lamports at the short's risk price.
+    const debtSol = (Number(debt) / scale) * mark;
+    debt = BigInt(Math.max(0, Math.floor(debtSol * 1e9)));
     valueRaw = solOut;
     collateralSol = Number(solOut) / 1e9;
   }
@@ -214,12 +233,9 @@ function markClearsInitialMargin(params: {
   });
   // IM rounds up to whole bps; the closeout test rounds equity down.
   const imBps = Math.ceil(im * 10_000 - 1e-9);
-  // The program's mark test sits a few points above the published IM bands
-  // on these pools. Without this, the slider still offers a multiple that
-  // simulate rejects and the open used to step down.
-  const imBpsBuffered = imBps + 500;
+  const settlement = Math.max(0, Math.round(params.settlementBps));
   const equityBps = Number(((valueRaw - debt) * BigInt(10_000)) / valueRaw);
-  return equityBps >= imBpsBuffered;
+  return equityBps >= imBps + settlement;
 }
 
 /**
@@ -252,7 +268,11 @@ export function maxLeverageFromBorrowHeadroom(params: {
       params.snapshot.cashReserveProjectRaw ?? params.snapshot.reserveProjectRaw
     ) /
     10 ** dec;
-  const spot = Math.max(0, params.snapshot.spotPriceSol);
+  const spot = admissionMarkSol(
+    params.direction,
+    params.snapshot.spotPriceSol,
+    params.snapshot.emaPriceSol
+  );
   const util =
     params.direction === "long"
       ? params.snapshot.utilizationSol
@@ -314,6 +334,7 @@ export function maxLeverageFromBorrowHeadroom(params: {
         projectDecimals: dec,
         spot,
         feeBps,
+        settlementBps: params.snapshot.settlementDivergenceBps ?? 0,
         referenceDepthSol: L,
         sideBookCollateralSol: sideBook > 0 ? sideBook : undefined,
       })
@@ -394,6 +415,30 @@ export function estimateLongOpenFlows(params: {
   const spendSol = marginSol + borrowSol;
   const effectiveLeverage =
     marginSol > 0 ? spendSol / marginSol : 1;
+  // Dusk opens with one swap of margin + borrow on the live reserves, at the pool fee.
+  if (protocol === "dusk") {
+    const out = cpmmOut(
+      BigInt(params.snapshot.virtualReserveSolRaw ?? params.snapshot.reserveSolRaw),
+      BigInt(
+        params.snapshot.virtualReserveProjectRaw ?? params.snapshot.reserveProjectRaw
+      ),
+      BigInt(Math.floor(spendSol * 1e9)),
+      params.snapshot.swapFeeBps ?? 30
+    );
+    const positionTokenUi = Number(out) / 10 ** dec;
+    const execSpotSol =
+      positionTokenUi > 0 ? spendSol / positionTokenUi : spot > 0 ? spot : 0;
+    return {
+      marginSol,
+      positionTokenUi,
+      borrowSol,
+      spendSol,
+      netWalletDebitSol: marginSol,
+      execSpotSol,
+      leverageClippedByLiquidity,
+      effectiveLeverage,
+    };
+  }
   // Sequential CPMM legs (margin buy then borrow buy) — matches open tx + Phantom fill.
   const marginTok = quoteBuyTokenOutUi(rSol, rProj, marginSol, dec);
   const rSolAfter = rSol + BigInt(Math.floor(marginSol * 1e9));
@@ -474,12 +519,22 @@ export function estimateShortOpenFlows(params: {
   const spendTokenUi = marginTokenUi + borrowTokenUi;
   const effectiveLeverage =
     marginTokenUi > 0 ? spendTokenUi / marginTokenUi : 1;
-  const collateralSolUi = quoteSellSolOutUi(
-    rProj,
-    rSol,
-    spendTokenUi,
-    dec
-  );
+  const collateralSolUi =
+    protocol === "dusk"
+      ? Number(
+          cpmmOut(
+            BigInt(
+              params.snapshot.virtualReserveProjectRaw ??
+                params.snapshot.reserveProjectRaw
+            ),
+            BigInt(
+              params.snapshot.virtualReserveSolRaw ?? params.snapshot.reserveSolRaw
+            ),
+            BigInt(Math.floor(spendTokenUi * 10 ** dec)),
+            params.snapshot.swapFeeBps ?? 30
+          )
+        ) / 1e9
+      : quoteSellSolOutUi(rProj, rSol, spendTokenUi, dec);
   const execSpotSol =
     spendTokenUi > 0 && collateralSolUi > 0
       ? collateralSolUi / spendTokenUi
