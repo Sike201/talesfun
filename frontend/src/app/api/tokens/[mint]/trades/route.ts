@@ -68,7 +68,7 @@ async function mergeSupabaseTrades(mint: string, bySig: Map<string, Row>) {
 function jsonPage(page: Row[], meta?: Record<string, unknown>) {
   return Response.json(page, {
     headers: {
-      "Cache-Control": "public, s-maxage=5, stale-while-revalidate=30",
+      "Cache-Control": "private, no-store",
       ...(meta?.source
         ? { "x-tales-trades-source": String(meta.source) }
         : {}),

@@ -14,6 +14,7 @@ import {
 import {
   applyTokenMarketCapUsd,
   getReadOnlyProgram,
+  getSolVaultPDA,
   getTokenStatePDA,
   tokenStateToToken,
   hasRealOmnipairPoolOnChain,
@@ -53,6 +54,8 @@ import {
 } from "@/lib/marketStats";
 import { getTokenSupplyCached } from "@/lib/rpcClientCache";
 import { readLocalTradeHistory } from "@/lib/recentActivityLocal";
+import { fetchNewChainTrades } from "@/lib/liveChainTrades";
+import { persistLaunchpadTrade } from "@/lib/persistLaunchpadTrade";
 
 /** Row shape from Supabase / GET /api/tokens/[mint]/trades */
 type TradeHistoryRow = {
@@ -127,6 +130,30 @@ function tradeRowRichness(t: Trade): number {
   if (t.tokenAmount > 0) score += 2;
   if (t.price > 0) score += 1;
   return score;
+}
+
+function mergeTradeLists(lists: Trade[][]): Trade[] {
+  const bySig = new Map<string, Trade>();
+  for (const list of lists) {
+    for (const trade of list) {
+      const key = trade.txSignature || trade.id;
+      const prev = bySig.get(key);
+      if (!prev || tradeRowRichness(trade) >= tradeRowRichness(prev)) {
+        bySig.set(key, trade);
+      }
+    }
+  }
+  return [...bySig.values()].sort((a, b) => {
+    const ta =
+      a.timestamp instanceof Date
+        ? a.timestamp.getTime()
+        : new Date(a.timestamp).getTime();
+    const tb =
+      b.timestamp instanceof Date
+        ? b.timestamp.getTime()
+        : new Date(b.timestamp).getTime();
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+  });
 }
 
 function mergeApiAndLocalTrades(apiRows: Trade[], mint: string): Trade[] {
@@ -502,7 +529,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     void pullChain().catch(() => {});
     const timer = window.setInterval(() => {
       void pullChain().catch(() => {});
-    }, 2500);
+    }, 1000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -616,11 +643,14 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
               walletAtQuery,
               rowCount: trData.length,
             });
-            setTrades(
-              mergeApiAndLocalTrades(
-                trData.map((row) => mapTradeHistoryRow(row)),
-                canonicalMint
-              )
+            setTrades(prev =>
+              mergeTradeLists([
+                prev,
+                mergeApiAndLocalTrades(
+                  trData.map((row) => mapTradeHistoryRow(row)),
+                  canonicalMint
+                ),
+              ])
             );
           } else {
             console.warn(`[trade-history] ${label} failed`, {
@@ -835,8 +865,14 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             walletAtQuery,
             rowCount: trData.length,
           });
-          setTrades(
-            mergeApiAndLocalTrades(trData.map((row) => mapTradeHistoryRow(row)), apiMint)
+          setTrades(prev =>
+            mergeTradeLists([
+              prev,
+              mergeApiAndLocalTrades(
+                trData.map((row) => mapTradeHistoryRow(row)),
+                apiMint
+              ),
+            ])
           );
         } else {
           const local = tradesFromLocalHistory(apiMint);
@@ -951,6 +987,128 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     };
     // Trade History + listener: mint + RPC only — not `solUsd` or wallet (see `solUsdRef` / `walletLogRef`).
   }, [token?.mint, connection]);
+
+  // Confirmed signatures on the curve vault (and the Dusk market, once linked).
+  // This is what makes other people's fills show up without waiting on the indexer.
+  useEffect(() => {
+    if (!token?.mint || isDemoMarketMint(token.mint)) return;
+    const mint = token.mint;
+    const market = token.gammPool;
+    let cancelled = false;
+    let busy = false;
+    const known = new Set<string>();
+    const queued: string[] = [];
+
+    const tick = async (hint?: string) => {
+      if (cancelled) return;
+      if (hint) queued.push(hint);
+      if (busy) return;
+      busy = true;
+      try {
+        const hints = queued.splice(0, queued.length);
+        const rows = await fetchNewChainTrades(
+          connection,
+          mint,
+          market,
+          known,
+          known.size === 0 ? 25 : 8,
+          hints
+        );
+        if (cancelled || rows.length === 0) return;
+        for (const row of rows) known.add(row.signature);
+        setTrades(prev =>
+          mergeTradeLists([
+            prev,
+            rows.map(row =>
+              mapTradeHistoryRow({
+                mint,
+                signature: row.signature,
+                side: row.side,
+                wallet: row.wallet,
+                sol_amount_raw: row.sol_amount_raw,
+                token_amount_raw: row.token_amount_raw,
+                price_sol: row.price_sol,
+                timestamp: row.timestamp,
+                source: row.source,
+              })
+            ),
+          ])
+        );
+        setTradesLoading(false);
+        for (const row of rows) {
+          window.dispatchEvent(
+            new CustomEvent("tales:live-trade", { detail: row })
+          );
+          void persistLaunchpadTrade({
+            mint,
+            signature: row.signature,
+            side: row.side as
+              | "buy"
+              | "sell"
+              | "long"
+              | "short"
+              | "borrow"
+              | "close_long"
+              | "close_short"
+              | "close_borrow"
+              | "repay"
+              | "liquidate",
+            sol_amount_raw: row.sol_amount_raw,
+            token_amount_raw: row.token_amount_raw,
+            timestamp: row.timestamp,
+            wallet: row.wallet,
+            price_sol: row.price_sol ?? 0,
+            source: row.source,
+          });
+        }
+      } catch {
+        /* the next tick retries */
+      } finally {
+        busy = false;
+        if (!cancelled && queued.length > 0) void tick();
+      }
+    };
+
+    void tick();
+    const timer = window.setInterval(() => {
+      void tick();
+    }, 1000);
+
+    const logsSubs: number[] = [];
+    const watch = (address: PublicKey) => {
+      try {
+        logsSubs.push(
+          connection.onLogs(
+            address,
+            (info) => {
+              if (info.err) return;
+              void tick(info.signature);
+            },
+            "confirmed"
+          )
+        );
+      } catch {
+        /* HTTP poll above still runs if the websocket is down */
+      }
+    };
+    const [vault] = getSolVaultPDA(new PublicKey(mint));
+    watch(vault);
+    if (market && market !== PublicKey.default.toBase58()) {
+      try {
+        watch(new PublicKey(market));
+      } catch {
+        /* a bad pool id still leaves the vault subscription and the poll */
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      for (const sub of logsSubs) {
+        void connection.removeOnLogsListener(sub);
+      }
+    };
+  }, [connection, token?.mint, token?.gammPool]);
 
   useEffect(() => {
     if (!token?.mint) return;
@@ -1170,7 +1328,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
         </div>
 
         <div className="token-layout-main">
-          <div>
+          <div className="token-layout-chart">
             <TokenCandlestickChart
               mint={token.mint}
               ticker={token.ticker}
@@ -1181,7 +1339,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
                 displayMarketCapUsd > 0 ? displayMarketCapUsd : null
               }
             />
+          </div>
 
+          <div className="token-layout-below">
             <TokenGraduatedFeed
               token={token}
               trades={trades}
@@ -1504,7 +1664,7 @@ function BondingPhasePage({
         </div>
 
         <div className="token-layout-main">
-          <div>
+          <div className="token-layout-chart">
             <TokenCandlestickChart
               mint={token.mint}
               ticker={token.ticker}
@@ -1517,7 +1677,9 @@ function BondingPhasePage({
                   : null
               }
             />
+          </div>
 
+          <div className="token-layout-below">
             <TokenGraduatedFeed
               token={token}
               trades={trades}
