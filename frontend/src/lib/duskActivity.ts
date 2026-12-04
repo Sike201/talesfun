@@ -1,7 +1,11 @@
 import type { ParsedTransactionWithMeta } from "@solana/web3.js";
 import { NATIVE_MINT } from "@solana/spl-token";
 import type { CanonicalTradeRow, CanonicalTradeSide } from "./persistCanonicalTrade";
-import { resolveDuskProgramId } from "./duskProgramId";
+import {
+  DUSK_PROGRAM_ID_DEVNET,
+  DUSK_PROGRAM_ID_MAINNET,
+  resolveDuskProgramId,
+} from "./duskProgramId";
 import { priceSolFromRawDecimals } from "./utils";
 
 const WSOL = NATIVE_MINT.toBase58();
@@ -24,10 +28,10 @@ export function parseDuskActivityFromParsedTx(
 ): CanonicalTradeRow | null {
   if (!tx.meta || tx.meta.err) return null;
   const logs = tx.meta.logMessages ?? [];
-  const programId = resolveDuskProgramId();
-  if (!logs.some((line) => line.includes(programId))) return null;
+  const instructionNames = duskInstructionNames(logs, duskProgramIds());
+  if (instructionNames.length === 0) return null;
 
-  const action = duskAction(logs);
+  const action = duskAction(instructionNames);
   if (!action) return null;
 
   const payer = feePayer(tx);
@@ -82,11 +86,55 @@ export function parseDuskActivityFromParsedTx(
   };
 }
 
-function duskAction(logs: string[]): string | null {
-  let action: string | null = null;
+/** Mainnet and devnet Dusk ids, plus whatever this deployment pins. */
+function duskProgramIds(): string[] {
+  return [
+    ...new Set([
+      DUSK_PROGRAM_ID_MAINNET,
+      DUSK_PROGRAM_ID_DEVNET,
+      resolveDuskProgramId(),
+    ]),
+  ];
+}
+
+/**
+ * Instruction names logged by Dusk itself. Mainnet swaps are often inside a
+ * Jupiter route, and those outer instructions must not decide the activity.
+ */
+function duskInstructionNames(logs: readonly string[], programIds: readonly string[]): string[] {
+  const names: string[] = [];
+  let depth = 0;
+  let inDusk = false;
   for (const line of logs) {
+    const invoke = /^Program (\S+) invoke/.exec(line);
+    if (invoke) {
+      if (!inDusk && programIds.includes(invoke[1])) {
+        inDusk = true;
+        depth = 1;
+      } else if (inDusk) {
+        depth += 1;
+      }
+      continue;
+    }
+    if (!inDusk) continue;
+    if (
+      line.startsWith("Program ") &&
+      (line.includes(" success") || line.includes(" failed"))
+    ) {
+      depth -= 1;
+      if (depth <= 0) inDusk = false;
+      continue;
+    }
+    if (depth !== 1) continue;
     const name = line.split("Instruction: ")[1]?.trim();
-    if (!name) continue;
+    if (name) names.push(name);
+  }
+  return names;
+}
+
+function duskAction(names: readonly string[]): string | null {
+  let action: string | null = null;
+  for (const name of names) {
     if (
       name === "EmergencyLiquidation" ||
       name === "BeginFlashLiquidation" ||
