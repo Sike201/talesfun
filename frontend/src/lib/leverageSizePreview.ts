@@ -148,13 +148,13 @@ function cpmmOut(
 }
 
 /**
- * Round-trip the open on the live curve: swap margin×L in, then sell the
- * collateral straight back. Dusk admits the position only when
- * (Q − D) / Q ≥ IM (`LeverageInitialMarginTooLow`). Idealised 1/L ignores
- * this, so a 6× slider was opening near 3× once the deposit was large
- * relative to the pool.
+ * Dusk marks new collateral at the program mark, not at the vault price you
+ * just paid. On a thin pool the mark sits below the vault, so a 3.2× borrow
+ * (debt = m×2.2) is admitted as a much lower multiple — or rejected, and the
+ * old open path stepped the slider down until the mark cleared IM.
+ * Value the fill at `spot` (that mark) and require equity / mark ≥ IM.
  */
-function roundTripClearsInitialMargin(params: {
+function markClearsInitialMargin(params: {
   direction: "long" | "short";
   marginUi: number;
   leverage: number;
@@ -170,7 +170,7 @@ function roundTripClearsInitialMargin(params: {
   if (levBps <= BigInt(10_000)) return true;
   const dec = Math.max(0, params.projectDecimals);
   const scale = 10 ** dec;
-  let q: bigint;
+  let valueRaw: bigint;
   let debt: bigint;
   let collateralSol: number;
   if (params.direction === "long") {
@@ -185,14 +185,12 @@ function roundTripClearsInitialMargin(params: {
       params.feeBps
     );
     if (tokOut <= BigInt(0) || tokOut >= params.reserveProjectRaw) return false;
-    const solBack = cpmmOut(
-      params.reserveProjectRaw - tokOut,
-      params.reserveSolRaw + spend,
-      tokOut,
-      params.feeBps
-    );
-    q = solBack;
-    collateralSol = (Number(tokOut) / scale) * Math.max(params.spot, 0);
+    const mark = Math.max(params.spot, 0);
+    if (!(mark > 0)) return false;
+    // tok atoms → UI → SOL at the program mark → lamports.
+    const valueSol = (Number(tokOut) / scale) * mark;
+    valueRaw = BigInt(Math.max(0, Math.floor(valueSol * 1e9)));
+    collateralSol = valueSol;
   } else {
     const marginRaw = BigInt(Math.floor(params.marginUi * scale));
     if (marginRaw <= BigInt(0)) return false;
@@ -205,16 +203,10 @@ function roundTripClearsInitialMargin(params: {
       params.feeBps
     );
     if (solOut <= BigInt(0) || solOut >= params.reserveSolRaw) return false;
-    const tokBack = cpmmOut(
-      params.reserveSolRaw - solOut,
-      params.reserveProjectRaw + spend,
-      solOut,
-      params.feeBps
-    );
-    q = tokBack;
+    valueRaw = solOut;
     collateralSol = Number(solOut) / 1e9;
   }
-  if (q <= debt || !(collateralSol > 0)) return false;
+  if (valueRaw <= debt || !(collateralSol > 0)) return false;
   const { im } = sizeBasedInitialMargin({
     positionNotionalSol: collateralSol,
     referenceDepthSol: params.referenceDepthSol,
@@ -222,8 +214,12 @@ function roundTripClearsInitialMargin(params: {
   });
   // IM rounds up to whole bps; the closeout test rounds equity down.
   const imBps = Math.ceil(im * 10_000 - 1e-9);
-  const equityBps = Number(((q - debt) * BigInt(10_000)) / q);
-  return equityBps >= imBps;
+  // The program's mark test sits a few points above the published IM bands
+  // on these pools. Without this, the slider still offers a multiple that
+  // simulate rejects and the open used to step down.
+  const imBpsBuffered = imBps + 500;
+  const equityBps = Number(((valueRaw - debt) * BigInt(10_000)) / valueRaw);
+  return equityBps >= imBpsBuffered;
 }
 
 /**
@@ -286,10 +282,10 @@ export function maxLeverageFromBorrowHeadroom(params: {
       ? Number(params.snapshot.leverageQuoteCollateralSol ?? 0)
       : Number(params.snapshot.leverageBaseCollateralSol ?? 0);
   const reserveSolRaw = BigInt(
-    params.snapshot.virtualReserveSolRaw ?? params.snapshot.reserveSolRaw ?? "0"
+    params.snapshot.cashReserveSolRaw ?? params.snapshot.reserveSolRaw ?? "0"
   );
   const reserveProjectRaw = BigInt(
-    params.snapshot.virtualReserveProjectRaw ??
+    params.snapshot.cashReserveProjectRaw ??
       params.snapshot.reserveProjectRaw ??
       "0"
   );
@@ -309,7 +305,7 @@ export function maxLeverageFromBorrowHeadroom(params: {
     const borrowSol = marginSol * (lev - 1);
     if (borrowSol > headroomSol + 1e-12) continue;
     if (
-      roundTripClearsInitialMargin({
+      markClearsInitialMargin({
         direction: params.direction,
         marginUi: m,
         leverage: lev,

@@ -1840,14 +1840,6 @@ export async function sendDuskOpenLeverageTx(params: {
     built = await buildOpenIxs(lev);
     sim = await simulateOk(built.ixs);
   }
-  // Step down on IM until the open would clear Phantom simulation.
-  while (!sim.ok && sim.imTooLow && lev > 1.15) {
-    lev = Math.round((lev - 0.15) * 100) / 100;
-    if (lev < 1.1) lev = 1.1;
-    console.info("[dusk] open IM too low — stepping leverage down", { lev });
-    built = await buildOpenIxs(lev);
-    sim = await simulateOk(built.ixs);
-  }
   if (!sim.ok) {
     const tip = sim.imTooLow
       ? "Leverage too high for current pool IM — try a lower multiple or smaller size."
@@ -2128,23 +2120,6 @@ export async function sendDuskAddToLeverageTx(params: {
       wallet,
       market: snapshot.pair,
     });
-    ixs = await buildAddIxs(debtAmount);
-    sim = await simulateOk(ixs);
-  }
-  // Step borrow down on IM (including to margin-only). A small deposit at
-  // the slider multiple borrows m×(L−1) more and the whole position must
-  // clear initial margin again — that rejects 2M and accepts 20M. Never
-  // tell the user to deposit less when the chain wants more collateral.
-  while (!sim.ok && sim.imTooLow && debtAmount > BigInt(0)) {
-    const next =
-      debtAmount > marginRaw / BigInt(4)
-        ? (debtAmount * BigInt(70)) / BigInt(100)
-        : BigInt(0);
-    console.info("[dusk] add IM too low — stepping borrow down", {
-      from: debtAmount.toString(),
-      to: next.toString(),
-    });
-    debtAmount = next;
     ixs = await buildAddIxs(debtAmount);
     sim = await simulateOk(ixs);
   }
