@@ -1166,7 +1166,13 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
               mint={token.mint}
               ticker={token.ticker}
               solUsd={solUsd}
-              livePriceSol={displayPriceSol > 0 ? displayPriceSol : null}
+              livePriceSol={
+                omnipairSnapshot?.vaultPriceSol && omnipairSnapshot.vaultPriceSol > 0
+                  ? omnipairSnapshot.vaultPriceSol
+                  : displayPriceSol > 0
+                    ? displayPriceSol
+                    : null
+              }
               totalSupply={displaySupplyUi > 0 ? displaySupplyUi : null}
               liveMarketCapUsd={
                 displayMarketCapUsd > 0 ? displayMarketCapUsd : null

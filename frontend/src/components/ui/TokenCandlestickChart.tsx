@@ -13,7 +13,6 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import {
-  CANDLE_INTERVAL_MS,
   CANDLE_INTERVALS_UI,
   formatBondingChartPrice,
   mergeLiveSpotIntoCandles,
@@ -22,11 +21,7 @@ import {
   type CandleOHLC,
   type TradeCompleteEventDetail,
 } from "@/lib/candles";
-import {
-  nativeResolution,
-  rollupCandles,
-  usableMarketAddress,
-} from "@/lib/duskQuoteCandles";
+import { usableMarketAddress } from "@/lib/duskQuoteCandles";
 import { formatUsdPumpChart } from "@/lib/chartUsdPriceFormat";
 import { formatChartAxisTickLocal, formatChartCrosshairLocal } from "@/lib/chartTimeLocal";
 import { cn, formatUSD } from "@/lib/utils";
@@ -260,76 +255,6 @@ export default function TokenCandlestickChart({
     [scalePoint]
   );
 
-  const applyDuskFrame = useCallback(
-    (spot: CandleOHLC[]) => {
-      const { seconds } = nativeResolution(interval);
-      const rolled =
-        CANDLE_INTERVAL_MS[interval] === seconds * 1000
-          ? spot
-          : rollupCandles(spot, interval);
-      if (!rolled.length) return;
-      const series = areaRef.current;
-      const prev = candlesSolRef.current;
-      const lastPrev = prev[prev.length - 1];
-      if (!series || !lastPrev) {
-        candlesSolRef.current = rolled;
-        pushCandlesToSeries();
-        const mark = livePriceRef.current;
-        if (mark != null && mark > 0) paintDuskMark(mark);
-        return;
-      }
-      const cut = rolled[0]!.time;
-      const head = prev.filter((candle) => candle.time < cut);
-      const next = [...head, ...rolled];
-      const tail = next.filter((candle) => candle.time >= lastPrev.time);
-      candlesSolRef.current = next;
-      const metricMode = metricRef.current;
-      const rate = solUsdRateRef.current;
-      const supplyUi = supplyRef.current;
-      for (const candle of tail) {
-        series.update({
-          time: candle.time as UTCTimestamp,
-          value: scalePoint(candle.close, metricMode, rate, supplyUi),
-        });
-      }
-      const firstScaled = scalePoint(next[0]!.close, metricMode, rate, supplyUi);
-      const lastScaled = scalePoint(
-        next[next.length - 1]!.close,
-        metricMode,
-        rate,
-        supplyUi
-      );
-      setLastClose(lastScaled);
-      if (firstScaled > 0) {
-        setChangePct(((lastScaled - firstScaled) / firstScaled) * 100);
-      }
-      const mark = livePriceRef.current;
-      if (mark != null && mark > 0) paintDuskMark(mark);
-    },
-    [interval, paintDuskMark, pushCandlesToSeries, scalePoint]
-  );
-
-  useEffect(() => {
-    const pool = usableMarketAddress(market);
-    if (!pool) return;
-    const { seconds } = nativeResolution(interval);
-    let stop = () => {};
-    let cancelled = false;
-    void import("@/lib/duskCandleSocket").then(({ subscribeDuskCandles }) => {
-      if (cancelled) return;
-      stop = subscribeDuskCandles({
-        market: pool,
-        mint,
-        resolutionSeconds: String(seconds),
-        onCandles: applyDuskFrame,
-      });
-    });
-    return () => {
-      cancelled = true;
-      stop();
-    };
-  }, [applyDuskFrame, interval, market, mint]);
-
   const load = useCallback(
     async (mode: "manual" | "auto", opts?: { silent?: boolean }) => {
       const chart = chartRef.current;
@@ -409,6 +334,16 @@ export default function TokenCandlestickChart({
   );
 
   loadRef.current = load;
+
+  // Swap prints, then the pool price. Dusk's own candles stay flat between projections.
+  useEffect(() => {
+    if (!usableMarketAddress(market)) return;
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void loadRef.current("manual", { silent: true });
+    }, 2_000);
+    return () => window.clearInterval(id);
+  }, [market]);
 
   // Bonding charts follow the curve quote. A graduated chart follows Dusk's mark.
   useEffect(() => {

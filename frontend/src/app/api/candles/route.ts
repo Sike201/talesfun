@@ -21,6 +21,7 @@ import {
   stitchCurveThenSpot,
   usableMarketAddress,
 } from "@/lib/duskQuoteCandles";
+import { fetchDuskActivity } from "@/lib/duskActivityFeed";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -177,25 +178,22 @@ export async function GET(request: NextRequest) {
         { headers: { "Cache-Control": "private, no-store", "x-tales-candles-source": "dusk" } }
       );
     }
-    let spot = await fetchDuskProgramCandles({ market, mint, interval });
-    if (auto && spot && spot.candles.length > 0) {
+    const activity = await fetchDuskActivity({ market, mint });
+    const prints = (activity ?? [])
+      .filter((row) => row.price_sol > 0)
+      .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+    if (auto && prints.length > 0) {
       const suggested = suggestCandleInterval(
-        spot.candles[0]!.time * 1000,
-        spot.candles[spot.candles.length - 1]!.time * 1000
+        Date.parse(prints[0]!.timestamp),
+        Date.parse(prints[prints.length - 1]!.timestamp)
       );
-      if (suggested !== interval) {
-        const refined = await fetchDuskProgramCandles({
-          market,
-          mint,
-          interval: suggested,
-        });
-        if (refined && refined.candles.length > 0) {
-          interval = suggested;
-          spot = refined;
-        }
-      }
+      interval = suggested;
     }
-    const candles = spot?.candles ?? [];
+    let candles = aggregateTradesToCandles(prints, interval);
+    if (candles.length === 0) {
+      const spot = await fetchDuskProgramCandles({ market, mint, interval });
+      candles = spot?.candles ?? [];
+    }
     return Response.json(
       {
         mint,

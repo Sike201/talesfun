@@ -34,8 +34,10 @@ export type OmnipairPoolSnapshot = {
   lpMintSupplyRaw: string;
   lpDecimals: number;
   walletLpBalanceRaw: string;
-  /** Mid price in SOL per whole project token (GAMM virtual-reserve ratio). */
+  /** Mid price in SOL per whole project token. Dusk uses the program mark. */
   spotPriceSol: number;
+  /** Vault price in SOL per token. Moves on the swap itself, ahead of the mark. */
+  vaultPriceSol?: number;
   token0Decimals: number;
   token1Decimals: number;
   /** GAMM virtual reserve (cash + debt), project side (smallest units). */
@@ -426,6 +428,7 @@ export function snapshotFromJson(raw: Record<string, unknown>): OmnipairPoolSnap
     reserveProjectRaw: String(raw.reserveProjectRaw ?? "0"),
     reserveSolRaw: String(raw.reserveSolRaw ?? "0"),
     spotPriceSol: Number(raw.spotPriceSol ?? 0),
+    vaultPriceSol: Number(raw.vaultPriceSol ?? 0),
     walletLpBalanceRaw: String(raw.walletLpBalanceRaw ?? "0"),
     lpMintSupplyRaw: String(raw.lpMintSupplyRaw ?? "0"),
   };

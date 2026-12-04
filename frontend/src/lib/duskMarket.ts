@@ -519,6 +519,7 @@ export async function fetchDuskPoolSnapshot(
         lpDecimals: lpSupply.value.decimals,
         walletLpBalanceRaw,
         spotPriceSol,
+        vaultPriceSol: reserveSpot,
         token0Decimals: baseBal.value.decimals,
         token1Decimals: quoteBal.value.decimals,
         virtualReserveProjectRaw: virtProjectRaw.toString(),
