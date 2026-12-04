@@ -21,6 +21,7 @@ import {
   type CanonicalTradeRow,
 } from "@/lib/persistCanonicalTrade";
 import { parseDuskActivityFromParsedTx } from "@/lib/duskActivity";
+import { serverRpcUrl } from "@/lib/serverRpc";
 
 /** Anchor `swap` discriminator from Omnipair IDL. */
 const SWAP_IX_DISC = Uint8Array.from([
@@ -358,9 +359,5 @@ export async function runOmnipairSwapIndexer(
 }
 
 export function getIndexerRpcConnection(): Connection {
-  const url =
-    process.env.SOLANA_RPC_URL ||
-    process.env.NEXT_PUBLIC_SOLANA_RPC_URL ||
-    "https://api.devnet.solana.com";
-  return new Connection(url, "confirmed");
+  return new Connection(serverRpcUrl(), "confirmed");
 }

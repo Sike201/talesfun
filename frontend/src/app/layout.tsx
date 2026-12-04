@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
+import { headers } from "next/headers";
 import "@solana/wallet-adapter-react-ui/styles.css";
 import "./globals.css";
 import WalletContextProvider from "@/context/WalletContextProvider";
+import { publicHttpRpcEndpoint } from "@/lib/publicRpcEndpoint";
 import Navbar from "@/components/layout/Navbar";
 import SiteFooter from "@/components/layout/SiteFooter";
 import HomeBodyClass from "@/components/landing/HomeBodyClass";
@@ -21,15 +23,21 @@ export const metadata: Metadata = {
   },
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
+  const h = await headers();
+  const endpoint = publicHttpRpcEndpoint(
+    h.get("x-forwarded-host") ?? h.get("host"),
+    h.get("x-forwarded-proto")
+  );
+
   return (
     <html lang="en" className={cn(geist.variable, fraunces.variable, "dark")} style={{ backgroundColor: "#0a0a0a" }}>
       <body className={cn(geist.className, "antialiased bg-[#0a0a0a] text-white")} style={{ backgroundColor: "#0a0a0a" }}>
-        <WalletContextProvider>
+        <WalletContextProvider endpoint={endpoint}>
           <HomeBodyClass />
           <Navbar />
           <main className="flex min-h-screen flex-col">

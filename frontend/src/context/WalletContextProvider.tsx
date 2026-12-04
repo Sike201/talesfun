@@ -6,24 +6,26 @@ import {
   WalletProvider,
 } from "@solana/wallet-adapter-react";
 import { WalletModalProvider } from "@solana/wallet-adapter-react-ui";
-import { clusterApiUrl } from "@solana/web3.js";
+import { publicWsEndpoint } from "@/lib/publicRpcEndpoint";
 
 interface Props {
   children: ReactNode;
+  /** Same-origin `/api/rpc`. Must not be an upstream URL that contains an API key. */
+  endpoint: string;
 }
 
-const WalletContextProvider: FC<Props> = ({ children }) => {
-  const endpoint = useMemo(
-    () =>
-      process.env.NEXT_PUBLIC_SOLANA_RPC_URL || clusterApiUrl("devnet"),
+const WalletContextProvider: FC<Props> = ({ children, endpoint }) => {
+  const wallets = useMemo(() => [], []);
+  const config = useMemo(
+    () => ({
+      commitment: "confirmed" as const,
+      wsEndpoint: publicWsEndpoint(),
+    }),
     []
   );
 
-  // No wallets specified — wallet adapter auto-detects installed browser wallets
-  const wallets = useMemo(() => [], []);
-
   return (
-    <ConnectionProvider endpoint={endpoint}>
+    <ConnectionProvider endpoint={endpoint} config={config}>
       <WalletProvider wallets={wallets} autoConnect>
         <WalletModalProvider>{children}</WalletModalProvider>
       </WalletProvider>

@@ -6,6 +6,7 @@ import {
   getTokenStatePDA,
 } from "@/lib/program";
 import { supabaseAdmin } from "@/lib/supabase-server";
+import { serverRpcUrl } from "@/lib/serverRpc";
 import { syncGraduationMetricsForMint } from "@/lib/graduationMetrics";
 import {
   loadBootstrapKeeperKeypair,
@@ -33,8 +34,7 @@ export async function POST(
     return Response.json({ error: "Missing mint" }, { status: 400 });
   }
 
-  const rpc =
-    process.env.NEXT_PUBLIC_SOLANA_RPC_URL || "https://api.devnet.solana.com";
+  const rpc = serverRpcUrl();
 
   try {
     const mintPk = new PublicKey(mint);

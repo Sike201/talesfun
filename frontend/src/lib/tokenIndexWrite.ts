@@ -11,15 +11,12 @@ import {
   safeIpfsPath,
 } from "@/lib/ipfs";
 import { websiteHref, xHandle } from "@/lib/socialLinks";
+import { serverRpcUrl } from "@/lib/serverRpc";
 
 export type TokenIndexRow = Record<string, unknown>;
 
 function rpcConnection(): Connection {
-  const rpc =
-    process.env.SOLANA_RPC_URL ||
-    process.env.NEXT_PUBLIC_SOLANA_RPC_URL ||
-    "https://api.devnet.solana.com";
-  return new Connection(rpc, "confirmed");
+  return new Connection(serverRpcUrl(), "confirmed");
 }
 
 function cleanText(raw: unknown, max: number): string | null {

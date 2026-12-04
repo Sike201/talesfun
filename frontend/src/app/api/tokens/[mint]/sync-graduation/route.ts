@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { Connection, PublicKey } from "@solana/web3.js";
 import { syncGraduationMetricsForMint } from "@/lib/graduationMetrics";
+import { serverRpcUrl } from "@/lib/serverRpc";
 
 /**
  * POST /api/tokens/[mint]/sync-graduation
@@ -24,10 +25,7 @@ export async function POST(
     return Response.json({ error: "Invalid mint" }, { status: 400 });
   }
 
-  const rpc =
-    process.env.SOLANA_RPC_URL ||
-    process.env.NEXT_PUBLIC_SOLANA_RPC_URL ||
-    "https://api.devnet.solana.com";
+  const rpc = serverRpcUrl();
   const connection = new Connection(rpc, "confirmed");
 
   let bootstrapSignature: string | null = null;

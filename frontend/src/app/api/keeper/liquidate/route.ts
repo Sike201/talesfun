@@ -14,6 +14,7 @@ import { NextResponse } from "next/server";
 import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import type { AnchorWallet } from "@solana/wallet-adapter-react";
 import { fetchOmnipairPoolSnapshot, type OmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
+import { serverRpcUrl } from "@/lib/serverRpc";
 import { scanAndLiquidatePair } from "@/lib/omnipairLiquidationKeeper";
 import {
   duskMarketsWithOpenCollateral,
@@ -59,9 +60,7 @@ export async function GET(req: Request) {
   const singlePair = url.searchParams.get("pair")?.trim();
   const singleMint = url.searchParams.get("mint")?.trim();
 
-  const rpcUrl =
-    process.env.NEXT_PUBLIC_SOLANA_RPC_URL || "https://api.devnet.solana.com";
-  const connection = new Connection(rpcUrl, "confirmed");
+  const connection = new Connection(serverRpcUrl(), "confirmed");
   const keeper = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(keeperRaw)));
   const wallet = keypairToAnchorWallet(keeper);
 

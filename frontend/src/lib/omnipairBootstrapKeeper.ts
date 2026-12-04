@@ -18,6 +18,7 @@ import {
 } from "@/lib/program";
 import { sendBootstrapOmnipairPoolTx } from "@/lib/omnipairBootstrap";
 import { syncGraduationMetricsForMint } from "@/lib/graduationMetrics";
+import { serverRpcUrl } from "@/lib/serverRpc";
 
 /** JSON array of 64 secret key bytes (same format as Solana CLI keypair export). */
 export function loadBootstrapKeeperKeypair(): Keypair | null {
@@ -118,11 +119,7 @@ export async function runOmnipairBootstrapKeeperCycle(options?: {
     throw new Error("OMNIPAIR_BOOTSTRAP_KEEPER_KEYPAIR_JSON is not set or invalid");
   }
 
-  const rpc =
-    process.env.SOLANA_RPC_URL ||
-    process.env.NEXT_PUBLIC_SOLANA_RPC_URL ||
-    "https://api.devnet.solana.com";
-  const connection = new Connection(rpc, "confirmed");
+  const connection = new Connection(serverRpcUrl(), "confirmed");
   const wallet = keeperKeypairToAnchorWallet(kp);
   const maxMints = options?.maxMints ?? 5;
 
@@ -192,7 +189,11 @@ export async function runOmnipairBootstrapKeeperCycle(options?: {
       result.succeeded.push({ mint: mintStr, signature: sig });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      console.warn("[omnipair keeper] bootstrap failed", { mint: mintStr, error: msg });
+      console.warn("[omnipair keeper] bootstrap failed", {
+        mint: mintStr,
+        error: msg,
+        stack: e instanceof Error ? e.stack : undefined,
+      });
       result.failed.push({ mint: mintStr, error: msg });
     } finally {
       bootstrapInFlight.delete(mintStr);

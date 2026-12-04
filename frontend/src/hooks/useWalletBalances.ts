@@ -28,7 +28,7 @@ export type WalletBalancesState = {
 
 /**
  * Reads wallet SOL + ATA balance for `mintAddress` using the wallet adapter connection
- * (same RPC as `ConnectionProvider`, typically `NEXT_PUBLIC_SOLANA_RPC_URL` or devnet).
+ * (same connection as `ConnectionProvider`, which calls the same-origin `/api/rpc` proxy).
  */
 export function useWalletBalances(mintAddress: string | undefined): WalletBalancesState {
   const { connection } = useConnection();

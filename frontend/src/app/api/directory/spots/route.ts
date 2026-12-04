@@ -2,6 +2,7 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { mintsOnThisCluster } from "@/lib/clusterMints";
 import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { supabase } from "@/lib/supabase";
+import { serverRpcUrl } from "@/lib/serverRpc";
 
 export const dynamic = "force-dynamic";
 
@@ -12,11 +13,7 @@ const DEFAULT_PK = PublicKey.default.toBase58();
 const MAX_SPOTS = 40;
 
 function rpcConnection(): Connection {
-  const rpc =
-    process.env.SOLANA_RPC_URL ||
-    process.env.NEXT_PUBLIC_SOLANA_RPC_URL ||
-    "https://api.devnet.solana.com";
-  return new Connection(rpc, "confirmed");
+  return new Connection(serverRpcUrl(), "confirmed");
 }
 
 /**
