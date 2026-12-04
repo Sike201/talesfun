@@ -153,10 +153,8 @@ function mergeApiAndLocalTrades(apiRows: Trade[], mint: string): Trade[] {
   });
 }
 
-function mapTradeHistoryRow(
-  row: TradeHistoryRow,
-  tokenDecimals = TOKEN_DECIMALS
-): Trade {
+function mapTradeHistoryRow(row: TradeHistoryRow): Trade {
+  const tokenDecimals = TOKEN_DECIMALS;
   const solRaw = Number(row.sol_amount_raw ?? 0);
   const tokenRaw = Number(row.token_amount_raw ?? 0);
   const dec = Math.max(0, Math.min(12, tokenDecimals || TOKEN_DECIMALS));
@@ -620,7 +618,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             });
             setTrades(
               mergeApiAndLocalTrades(
-                trData.map(mapTradeHistoryRow),
+                trData.map((row) => mapTradeHistoryRow(row)),
                 canonicalMint
               )
             );
@@ -838,7 +836,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             rowCount: trData.length,
           });
           setTrades(
-            mergeApiAndLocalTrades(trData.map(mapTradeHistoryRow), apiMint)
+            mergeApiAndLocalTrades(trData.map((row) => mapTradeHistoryRow(row)), apiMint)
           );
         } else {
           const local = tradesFromLocalHistory(apiMint);

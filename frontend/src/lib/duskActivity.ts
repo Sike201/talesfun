@@ -7,6 +7,7 @@ import { priceSolFromRawDecimals } from "./utils";
 const WSOL = NATIVE_MINT.toBase58();
 
 type TokenRow = {
+  accountIndex?: number;
   mint?: string;
   owner?: string;
   uiTokenAmount?: { amount?: string; decimals?: number };
@@ -154,26 +155,24 @@ function largestAccountDecrease(
   owner: string,
   mint: string
 ): bigint {
-  const preAmounts: bigint[] = [];
-  const postAmounts: bigint[] = [];
+  const before = new Map<number, bigint>();
   for (const row of pre) {
-    if (row.owner === owner && row.mint === mint) {
-      preAmounts.push(BigInt(row.uiTokenAmount?.amount ?? "0"));
-    }
+    if (row.owner !== owner || row.mint !== mint || row.accountIndex == null) continue;
+    before.set(row.accountIndex, BigInt(row.uiTokenAmount?.amount ?? "0"));
   }
-  for (const row of post) {
-    if (row.owner === owner && row.mint === mint) {
-      postAmounts.push(BigInt(row.uiTokenAmount?.amount ?? "0"));
-    }
-  }
-  // Pair by sorting. Vaults keep stable ordering in practice; a mismatch just understates SOL.
-  preAmounts.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  postAmounts.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   let largest = BigInt(0);
-  const n = Math.max(preAmounts.length, postAmounts.length);
-  for (let i = 0; i < n; i++) {
-    const drop = (preAmounts[i] ?? BigInt(0)) - (postAmounts[i] ?? BigInt(0));
+  const seen = new Set<number>();
+  for (const row of post) {
+    if (row.owner !== owner || row.mint !== mint || row.accountIndex == null) continue;
+    seen.add(row.accountIndex);
+    const drop =
+      (before.get(row.accountIndex) ?? BigInt(0)) -
+      BigInt(row.uiTokenAmount?.amount ?? "0");
     if (drop > largest) largest = drop;
+  }
+  for (const [index, amount] of before) {
+    if (seen.has(index) || amount <= largest) continue;
+    largest = amount;
   }
   return largest;
 }
