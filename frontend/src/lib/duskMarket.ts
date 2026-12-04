@@ -53,6 +53,12 @@ import type { OmnipairPoolSnapshot } from "./omnipairPoolState";
 import { OMNIPAIR_SWAP_FEE_BPS } from "@/types";
 import { resolveDuskProgramId } from "./duskProgramId";
 import { buildPlatformFeeTransferIx } from "./platformFee";
+import {
+  isInvalidSettlementPrice,
+  maxDuskSellRaw,
+} from "./duskSellLimit";
+
+export { maxDuskSellRaw } from "./duskSellLimit";
 
 /**
  * Solana incinerator — dead address used to permanently lock srLP.
@@ -461,6 +467,8 @@ export async function sendDuskSwapTx(params: {
 }): Promise<{
   signature: string;
   fill: { timestamp: string; sol_amount_raw: string; token_amount_raw: string; price_sol: number };
+  /** Sell was cut down so Dusk's end settlement price stays above zero. */
+  capped?: boolean;
 }> {
   const { connection, wallet, snapshot, side, amountUi, amountRaw, slippagePercent } = params;
   const owner = wallet.publicKey;
@@ -476,6 +484,7 @@ export async function sendDuskSwapTx(params: {
       : amountRaw && /^\d+$/.test(amountRaw)
         ? BigInt(amountRaw)
         : BigInt(Math.floor(amountUi * 10 ** dec));
+  let capped = false;
   if (side === "sell" && amountIn > BigInt(0)) {
     const userTokPeek = getAssociatedTokenAddressSync(
       projectMint,
@@ -491,6 +500,15 @@ export async function sendDuskSwapTx(params: {
     } catch {
       /* ignore */
     }
+    const poolMax = maxDuskSellRaw(snapshot);
+    if (poolMax > BigInt(0) && amountIn > poolMax) {
+      console.info("[dusk] sell capped to pool settlement limit", {
+        requested: amountIn.toString(),
+        cappedTo: poolMax.toString(),
+      });
+      amountIn = poolMax;
+      capped = true;
+    }
   }
   let buyFeeIx: TransactionInstruction | null = null;
   if (side === "buy") {
@@ -504,12 +522,51 @@ export async function sendDuskSwapTx(params: {
   }
   if (amountIn <= BigInt(0)) throw new Error("Amount too small");
 
-  const quote = await dusk.get.previewSwap({
-    market: snapshot.pair,
-    assetInMint: assetIn,
-    assetOutMint: assetOut,
-    exactAssetIn: new BN(amountIn.toString()),
-  });
+  let quote;
+  try {
+    quote = await dusk.get.previewSwap({
+      market: snapshot.pair,
+      assetInMint: assetIn,
+      assetOutMint: assetOut,
+      exactAssetIn: new BN(amountIn.toString()),
+    });
+  } catch (err) {
+    if (side !== "sell" || !isInvalidSettlementPrice(err)) throw err;
+    // Thin SOL book: walk the size down until Dusk accepts the end price.
+    let lo = BigInt(1);
+    let hi = amountIn - BigInt(1);
+    let best = BigInt(0);
+    let bestQuote: typeof quote | null = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) / BigInt(2);
+      try {
+        const q = await dusk.get.previewSwap({
+          market: snapshot.pair,
+          assetInMint: assetIn,
+          assetOutMint: assetOut,
+          exactAssetIn: new BN(mid.toString()),
+        });
+        best = mid;
+        bestQuote = q;
+        lo = mid + BigInt(1);
+      } catch (inner) {
+        if (!isInvalidSettlementPrice(inner)) throw inner;
+        hi = mid - BigInt(1);
+      }
+    }
+    if (!bestQuote || best <= BigInt(0)) {
+      throw new Error(
+        "This sell is too large for the pool's SOL liquidity. Try a smaller amount."
+      );
+    }
+    console.info("[dusk] sell binary-capped after InvalidSettlementPrice", {
+      requested: amountIn.toString(),
+      cappedTo: best.toString(),
+    });
+    amountIn = best;
+    quote = bestQuote;
+    capped = true;
+  }
   const netOut = bn(quote.netAmountOut);
   const slipBps = BigInt(Math.min(5000, Math.max(1, Math.round(slippagePercent * 100))));
   const minOut = (netOut * (BigInt(10000) - slipBps)) / BigInt(10000);
@@ -601,6 +658,7 @@ export async function sendDuskSwapTx(params: {
       token_amount_raw: tokenRaw.toString(),
       price_sol: price,
     },
+    capped: capped || undefined,
   };
 }
 

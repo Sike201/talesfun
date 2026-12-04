@@ -43,6 +43,7 @@ import {
   PLATFORM_FEE_BPS,
 } from "./platformFee";
 import { priceSolFromRawDecimals } from "./utils";
+import { maxDuskSellRaw } from "./duskSellLimit";
 
 const CU_SWAP = 600_000;
 const WSOL_MINT_B58 = NATIVE_MINT.toBase58();
@@ -173,6 +174,10 @@ export type OmnipairSwapQuoteUi = {
   priceImpactPct: number;
   /** True when expectedOut exceeds available GAMM cash reserve on the output side. */
   exceedsCashReserve: boolean;
+  /** Sell larger than Dusk allows before end_price_nad hits zero. */
+  exceedsSettlementLimit?: boolean;
+  /** Token UI amount used after settlement capping (sells only). */
+  effectiveAmountUi?: number;
 };
 
 /**
@@ -239,9 +244,14 @@ export function quoteOmnipairSwapUi(params: {
     };
   }
 
-  // Sell: token → SOL
-  const amountIn = BigInt(Math.floor(amountUi * 10 ** dec));
+  // Sell: token → SOL. Cap to the size Dusk can settle before end_price_nad
+  // hits zero (InvalidSettlementPrice / 6096 on thin SOL books).
+  let amountIn = BigInt(Math.floor(amountUi * 10 ** dec));
   if (amountIn <= BigInt(0)) return empty;
+  const poolMax = maxDuskSellRaw(snapshot);
+  const exceedsSettlementLimit = poolMax > BigInt(0) && amountIn > poolMax;
+  if (exceedsSettlementLimit) amountIn = poolMax;
+  const effectiveAmountUi = Number(amountIn) / 10 ** dec;
   const dxAfterFee =
     (amountIn * (BigInt(10_000) - swapFeeBps)) / BigInt(10_000);
   const grossSolOut = quoteSellSolOutCpmm(rProj, rSol, dxAfterFee);
@@ -251,7 +261,7 @@ export function quoteOmnipairSwapUi(params: {
   const minOutRaw = applySlippageFloor(expectedOutRaw, slipBps);
   const expectedOutUi = Number(expectedOutRaw) / 1e9;
   const minOutUi = Number(minOutRaw) / 1e9;
-  const midOut = amountUi * snapshot.spotPriceSol;
+  const midOut = effectiveAmountUi * snapshot.spotPriceSol;
   const priceImpactPct =
     midOut > 0 ? Math.max(0, ((midOut - expectedOutUi) / midOut) * 100) : 0;
   return {
@@ -260,7 +270,9 @@ export function quoteOmnipairSwapUi(params: {
     expectedOutRaw,
     minOutRaw,
     priceImpactPct,
-    exceedsCashReserve: grossSolOut >= cashSol,
+    exceedsCashReserve: grossSolOut >= cashSol || exceedsSettlementLimit,
+    exceedsSettlementLimit,
+    effectiveAmountUi,
   };
 }
 
@@ -337,6 +349,8 @@ export type OmnipairSwapFill = {
 export type OmnipairSwapTxResult = {
   signature: string;
   fill: OmnipairSwapFill;
+  /** Sell was cut down so Dusk's end settlement price stays above zero. */
+  capped?: boolean;
 };
 
 function bigintAbs(n: bigint): bigint {

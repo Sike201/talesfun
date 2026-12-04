@@ -28,6 +28,7 @@ import {
   sendDuskCloseLeverageTx,
   sendDuskOpenLeverageTx,
 } from "@/lib/duskMarket";
+import { maxDuskSellRaw } from "@/lib/duskSellLimit";
 import { PublicKey } from "@solana/web3.js";
 import { executableTradePnlUsd } from "@/lib/positionMetrics";
 import { NATIVE_MINT } from "@solana/spl-token";
@@ -839,7 +840,11 @@ function SwapPanel({
       setAmount(formatSwapAmountInput(sol, 9));
     } else {
       const raw = BigInt(tokenBalanceRaw || "0");
-      const slice = pct >= 100 ? raw : (raw * BigInt(pct)) / BigInt(100);
+      let slice = pct >= 100 ? raw : (raw * BigInt(pct)) / BigInt(100);
+      if (omnipairPoolSnapshot) {
+        const poolMax = maxDuskSellRaw(omnipairPoolSnapshot);
+        if (poolMax > BigInt(0) && slice > poolMax) slice = poolMax;
+      }
       setAmount(rawToUiString(slice, Math.max(0, tokenDecimals || 9)));
     }
   };
@@ -888,17 +893,26 @@ function SwapPanel({
         if (side === "sell" && sellRaw <= BigInt(0)) {
           throw new Error("Enter a token amount");
         }
-        const { signature, fill } = await sendOmnipairSwapTx({
+        let sellAmountRaw = side === "sell" ? sellRaw : BigInt(0);
+        if (side === "sell") {
+          const poolMax = maxDuskSellRaw(omnipairPoolSnapshot);
+          if (poolMax > BigInt(0) && sellAmountRaw > poolMax) {
+            sellAmountRaw = poolMax;
+          }
+        }
+        const { signature, fill, capped } = await sendOmnipairSwapTx({
           connection,
           wallet: anchorWallet,
           snapshot: omnipairPoolSnapshot,
           side,
           amountUi: num,
-          amountRaw: side === "sell" ? sellRaw.toString() : undefined,
+          amountRaw: side === "sell" ? sellAmountRaw.toString() : undefined,
           slippagePercent: Number.isFinite(slip) ? slip : 5,
         });
         toast.success(
-          `${side === "buy" ? "Bought" : "Sold"} ${token.ticker} (Omnipair)`
+          capped
+            ? `Sold the most ${token.ticker} the pool can take right now`
+            : `${side === "buy" ? "Bought" : "Sold"} ${token.ticker}`
         );
         void persistLaunchpadTrade({
           mint: token.mint,
@@ -1149,7 +1163,11 @@ function SwapPanel({
                 Min received:{" "}
                 <span className="text-white/75">{minReceivedLabel}</span>
               </span>
-              {omnipairQuote && omnipairQuote.priceImpactPct > 0.05 ? (
+              {omnipairQuote?.exceedsSettlementLimit ? (
+                <span className="text-amber-300">
+                  Capped to pool depth
+                </span>
+              ) : omnipairQuote && omnipairQuote.priceImpactPct > 0.05 ? (
                 <span
                   className={
                     omnipairQuote.priceImpactPct >= 10
