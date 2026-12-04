@@ -358,6 +358,20 @@ function bn(value: { toString(): string } | bigint | number): bigint {
   return BigInt(value.toString());
 }
 
+/** Dusk NAD prices are the program's 9-decimal marginal quote. */
+function priceFromNad(nad: { toString(): string } | null | undefined): number | null {
+  if (!nad) return null;
+  try {
+    const raw = BigInt(nad.toString());
+    if (raw <= BigInt(0)) return null;
+    const scale = BigInt(1_000_000_000);
+    const price = Number(raw / scale) + Number(raw % scale) / 1e9;
+    return Number.isFinite(price) && price > 0 ? price : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Quote per base, in Dusk's 9-decimal NAD units, from the bonding curve's terminal reserves. */
 function terminalPriceNad(virtualSol: bigint, virtualToken: bigint, baseDecimals: number): bigint {
   if (virtualToken <= BigInt(0)) throw new Error("Bonding curve has no token reserve");
@@ -409,7 +423,21 @@ export async function fetchDuskPoolSnapshot(
     const projectDecimals = projectIsBase ? baseBal.value.decimals : quoteBal.value.decimals;
     const solUi = Number(reserveSolRaw) / 10 ** 9;
     const tokenUi = Number(reserveProjectRaw) / 10 ** projectDecimals;
-    const spotPriceSol = tokenUi > 0 ? solUi / tokenUi : 0;
+    const reserveSpot = tokenUi > 0 ? solUi / tokenUi : 0;
+    // Mark is preview_market's marginal spot. The EMA and the candle projection lag it.
+    let markSol: number | null = null;
+    try {
+      const preview = await dusk.get.previewMarket(marketPk, {
+        feePayer: new PublicKey("8tF4uYMBXqGhCUGRZL3AmPqRzbX8JJ1TpYnY3uJKN4kt"),
+      });
+      const marginal = priceFromNad(
+        projectIsBase ? preview.base.spotPriceNad : preview.quote.spotPriceNad
+      );
+      markSol = projectIsBase ? marginal : marginal ? 1 / marginal : null;
+    } catch (error) {
+      console.warn("[dusk] mark preview", error);
+    }
+    const spotPriceSol = markSol ?? reserveSpot;
 
     let walletLpBalanceRaw = "0";
     if (walletPubkey) {

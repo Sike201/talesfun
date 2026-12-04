@@ -100,6 +100,8 @@ export default function TokenCandlestickChart({
   const candlesSolRef = useRef<CandleOHLC[]>([]);
   const duskChartRef = useRef(false);
   duskChartRef.current = usableMarketAddress(market) != null;
+  const livePriceRef = useRef(livePriceSol);
+  livePriceRef.current = livePriceSol;
   const effectiveIntervalRef = useRef<CandleInterval>("5m");
   const autoActiveRef = useRef(false);
   const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -227,6 +229,37 @@ export default function TokenCandlestickChart({
     areaRef.current.setData(points);
   }, [scalePoint, liveMarketCapUsd]);
 
+  const paintDuskMark = useCallback(
+    (mark: number) => {
+      if (!(mark > 0) || !areaRef.current || !candlesSolRef.current.length) return;
+      const next = mergeLiveSpotIntoCandles(
+        candlesSolRef.current,
+        mark,
+        effectiveIntervalRef.current
+      );
+      candlesSolRef.current = next;
+      const last = next[next.length - 1]!;
+      const value = scalePoint(
+        last.close,
+        metricRef.current,
+        solUsdRateRef.current,
+        supplyRef.current
+      );
+      areaRef.current.update({ time: last.time as UTCTimestamp, value });
+      setLastClose(value);
+      const firstScaled = scalePoint(
+        next[0]!.close,
+        metricRef.current,
+        solUsdRateRef.current,
+        supplyRef.current
+      );
+      if (firstScaled > 0) {
+        setChangePct(((value - firstScaled) / firstScaled) * 100);
+      }
+    },
+    [scalePoint]
+  );
+
   const applyDuskFrame = useCallback(
     (spot: CandleOHLC[]) => {
       const { seconds } = nativeResolution(interval);
@@ -241,6 +274,8 @@ export default function TokenCandlestickChart({
       if (!series || !lastPrev) {
         candlesSolRef.current = rolled;
         pushCandlesToSeries();
+        const mark = livePriceRef.current;
+        if (mark != null && mark > 0) paintDuskMark(mark);
         return;
       }
       const cut = rolled[0]!.time;
@@ -268,8 +303,10 @@ export default function TokenCandlestickChart({
       if (firstScaled > 0) {
         setChangePct(((lastScaled - firstScaled) / firstScaled) * 100);
       }
+      const mark = livePriceRef.current;
+      if (mark != null && mark > 0) paintDuskMark(mark);
     },
-    [interval, pushCandlesToSeries, scalePoint]
+    [interval, paintDuskMark, pushCandlesToSeries, scalePoint]
   );
 
   useEffect(() => {
@@ -352,6 +389,9 @@ export default function TokenCandlestickChart({
         }
         candlesSolRef.current = mapped;
         pushCandlesToSeries();
+        if (dusk && livePriceSol != null && livePriceSol > 0) {
+          paintDuskMark(livePriceSol);
+        }
         if (!silent) {
           chart.timeScale().fitContent();
         }
@@ -365,23 +405,26 @@ export default function TokenCandlestickChart({
         }
       }
     },
-    [mint, interval, livePriceSol, market, pushCandlesToSeries]
+    [mint, interval, livePriceSol, market, paintDuskMark, pushCandlesToSeries]
   );
 
   loadRef.current = load;
 
-  // Bonding charts pin the tip to the curve quote. A graduated chart keeps Dusk's close.
+  // Bonding charts follow the curve quote. A graduated chart follows Dusk's mark.
   useEffect(() => {
-    if (duskChartRef.current) return;
     if (!(livePriceSol != null && livePriceSol > 0)) return;
     if (!chartRef.current) return;
+    if (duskChartRef.current) {
+      paintDuskMark(livePriceSol);
+      return;
+    }
     candlesSolRef.current = mergeLiveSpotIntoCandles(
       candlesSolRef.current,
       livePriceSol,
       effectiveIntervalRef.current
     );
     pushCandlesToSeries();
-  }, [livePriceSol, pushCandlesToSeries]);
+  }, [livePriceSol, paintDuskMark, pushCandlesToSeries]);
 
   useEffect(() => {
     const el = wrapRef.current;
