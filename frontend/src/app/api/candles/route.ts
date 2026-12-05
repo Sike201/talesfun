@@ -16,12 +16,6 @@ import {
 import { priceSolFromRawDecimals } from "@/lib/utils";
 import { indexBondingTradesForMint } from "@/lib/bondingIndexer";
 import { publicCache } from "@/lib/readCache";
-import {
-  fetchDuskProgramCandles,
-  stitchCurveThenSpot,
-  usableMarketAddress,
-} from "@/lib/duskQuoteCandles";
-import { fetchDuskActivity } from "@/lib/duskActivityFeed";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -63,28 +57,11 @@ function isSwapRow(row: ChartTradeRow): boolean {
 const candleMemo = new Map<string, { at: number; body: unknown }>();
 const chainFill = new Map<string, Promise<ChartTradeRow[]>>();
 
-async function graduatedMarket(mint: string): Promise<string | null> {
-  try {
-    const { data, error } = await supabaseAdmin
-      .from("tokens")
-      .select("phase, gamm_pool")
-      .eq("mint", mint)
-      .maybeSingle();
-    if (error || !data || data.phase !== "graduated") return null;
-    return usableMarketAddress(
-      typeof data.gamm_pool === "string" ? data.gamm_pool : null
-    );
-  } catch (e) {
-    console.warn("[candles] market lookup failed", mint, e);
-    return null;
-  }
-}
-
 function candleResponse(key: string, body: unknown, source?: string) {
   candleMemo.set(key, { at: Date.now(), body });
   return Response.json(body, {
     headers: {
-      "Cache-Control": publicCache(15, 45),
+      "Cache-Control": publicCache(2, 2),
       ...(source ? { "x-tales-candles-source": source } : {}),
     },
   });
@@ -95,19 +72,17 @@ function fillCandlesFromChain(mint: string): Promise<ChartTradeRow[]> {
   const pending = chainFill.get(mint);
   if (pending) return pending;
   const job = (async () => {
-    let filled: ChartTradeRow[] = [];
-    try {
-      const indexed = await indexOmnipairSwapsForMint(
-        getIndexerRpcConnection(),
-        mint,
-        {
-          limitPerPair: 80,
-          knownSignatures: new Set(),
-          deadlineMs: Date.now() + 12_000,
-          persist: true,
-        }
-      );
-      filled = indexed.trades
+    const connection = getIndexerRpcConnection();
+    const toRows = (
+      trades: Array<{
+        timestamp: string;
+        price_sol: number;
+        sol_amount_raw: string;
+        token_amount_raw?: string | null;
+        side?: string | null;
+      }>
+    ): ChartTradeRow[] =>
+      trades
         .filter((t) => isSwapRow(t))
         .map((t) => ({
           timestamp: t.timestamp,
@@ -117,35 +92,41 @@ function fillCandlesFromChain(mint: string): Promise<ChartTradeRow[]> {
           side: t.side,
         }))
         .filter((t) => t.price_sol > 0);
-    } catch (e) {
-      console.warn("[candles] on-chain sync failed", mint, e);
-    }
-    if (filled.length > 0) return filled;
-    try {
-      const bonding = await indexBondingTradesForMint(
-        getIndexerRpcConnection(),
-        mint,
-        {
-          limit: 40,
-          knownSignatures: new Set(),
-          deadlineMs: Date.now() + 8_000,
-          persist: true,
-        }
+
+    // Curve prints are the tales chart. Pool swaps are added beside them,
+    // not used as a replacement series.
+    const [bondingRows, poolRows] = await Promise.all([
+      indexBondingTradesForMint(connection, mint, {
+        limit: 40,
+        knownSignatures: new Set(),
+        deadlineMs: Date.now() + 8_000,
+        persist: true,
+      })
+        .then((bonding) => toRows(bonding.trades))
+        .catch((e) => {
+          console.warn("[candles] bonding sync failed", mint, e);
+          return [] as ChartTradeRow[];
+        }),
+      indexOmnipairSwapsForMint(connection, mint, {
+        limitPerPair: 80,
+        knownSignatures: new Set(),
+        deadlineMs: Date.now() + 12_000,
+        persist: true,
+      })
+        .then((indexed) => toRows(indexed.trades))
+        .catch((e) => {
+          console.warn("[candles] pool sync failed", mint, e);
+          return [] as ChartTradeRow[];
+        }),
+    ]);
+    const byKey = new Map<string, ChartTradeRow>();
+    for (const row of [...bondingRows, ...poolRows]) {
+      byKey.set(
+        `${row.timestamp}:${row.sol_amount_raw}:${row.token_amount_raw}:${row.side}`,
+        row
       );
-      return bonding.trades
-        .filter((t) => isSwapRow(t))
-        .map((t) => ({
-          timestamp: t.timestamp,
-          price_sol: chartPriceSol(t),
-          sol_amount_raw: t.sol_amount_raw,
-          token_amount_raw: t.token_amount_raw,
-          side: t.side,
-        }))
-        .filter((t) => t.price_sol > 0);
-    } catch (e) {
-      console.warn("[candles] bonding sync failed", mint, e);
-      return filled;
     }
+    return [...byKey.values()];
   })().finally(() => {
     chainFill.delete(mint);
   });
@@ -163,49 +144,6 @@ export async function GET(request: NextRequest) {
 
   if (!mint) {
     return Response.json({ error: "mint is required" }, { status: 400 });
-  }
-
-  if (request.nextUrl.searchParams.get("series") === "dusk") {
-    const market = await graduatedMarket(mint);
-    let interval = (auto ? "5m" : parseInterval(intervalParam)) as CandleInterval | null;
-    if (!auto && !interval) {
-      return Response.json({ error: INTERVAL_HELP }, { status: 400 });
-    }
-    interval = interval ?? "5m";
-    if (!market) {
-      return Response.json(
-        { mint, interval, candles: [], count: 0, empty: true, source: "dusk" },
-        { headers: { "Cache-Control": "private, no-store", "x-tales-candles-source": "dusk" } }
-      );
-    }
-    const activity = await fetchDuskActivity({ market, mint });
-    const prints = (activity ?? [])
-      .filter((row) => row.price_sol > 0)
-      .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
-    if (auto && prints.length > 0) {
-      const suggested = suggestCandleInterval(
-        Date.parse(prints[0]!.timestamp),
-        Date.parse(prints[prints.length - 1]!.timestamp)
-      );
-      interval = suggested;
-    }
-    let candles = aggregateTradesToCandles(prints, interval);
-    if (candles.length === 0) {
-      const spot = await fetchDuskProgramCandles({ market, mint, interval });
-      candles = spot?.candles ?? [];
-    }
-    return Response.json(
-      {
-        mint,
-        interval,
-        autoSelected: auto,
-        count: candles.length,
-        candles,
-        source: "dusk",
-        empty: candles.length === 0,
-      },
-      { headers: { "Cache-Control": "private, no-store", "x-tales-candles-source": "dusk" } }
-    );
   }
 
   if (isDemoMarketMint(mint)) {
@@ -227,17 +165,16 @@ export async function GET(request: NextRequest) {
 
   const memoKey = `${mint}|${auto ? "auto" : intervalParam}`;
   const memo = candleMemo.get(memoKey);
-  if (memo && Date.now() - memo.at < 15_000) {
+  if (memo && Date.now() - memo.at < 2_000) {
     return Response.json(memo.body, {
-      headers: { "Cache-Control": publicCache(15, 45) },
+      headers: { "Cache-Control": publicCache(2, 2) },
     });
   }
 
   const started = Date.now();
   try {
     let rows: ChartTradeRow[] = [];
-    let source: "supabase" | "local" | "merged" | "chain" | "dusk" | "dusk+curve" =
-      "supabase";
+    let source: "supabase" | "local" | "merged" | "chain" = "supabase";
 
     const local = listLocalTrades(mint).map((t) => ({
       timestamp: t.timestamp,
@@ -300,11 +237,8 @@ export async function GET(request: NextRequest) {
       (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
     );
 
-    const market = await graduatedMarket(mint);
-
-    // Cold DB only. A graduated market tries the Dusk chart first so a quiet
-    // index does not wait on an RPC walk. Concurrent charts share one walk.
-    if (rows.length === 0 && !market) {
+    // Cold index: walk the chain once and store the prints. Charts share that walk.
+    if (rows.length === 0) {
       const filled = await fillCandlesFromChain(mint);
       if (filled.length > 0) {
         rows = [...filled].sort(
@@ -314,7 +248,7 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    if (rows.length === 0 && !market) {
+    if (rows.length === 0) {
       return candleResponse(memoKey, {
         mint,
         candles: [],
@@ -322,7 +256,7 @@ export async function GET(request: NextRequest) {
         count: 0,
         empty: true,
         source,
-        hint: "No on-chain Omnipair swaps found for this mint yet",
+        hint: "No indexed trades yet — chart fills from on-chain swaps after the indexer runs",
       }, source);
     }
 
@@ -341,56 +275,7 @@ export async function GET(request: NextRequest) {
       interval = parsed;
     }
 
-    let candles = aggregateTradesToCandles(rows, interval);
-
-    // Graduated markets plot Dusk's program spot after the curve. A miss
-    // keeps the trade candles already built above.
-    if (market) {
-      const curveRows = rows.filter((row) => row.source !== "omnipair");
-      let spot = await fetchDuskProgramCandles({ market, mint, interval });
-      if (auto && spot && !spot.truncated && spot.candles.length > 0) {
-        const preview = stitchCurveThenSpot(
-          aggregateTradesToCandles(curveRows, interval),
-          spot.candles
-        );
-        const span = preview.length
-          ? {
-              startMs: preview[0]!.time * 1000,
-              endMs: preview[preview.length - 1]!.time * 1000,
-            }
-          : null;
-        const suggested = span
-          ? suggestCandleInterval(span.startMs, span.endMs)
-          : interval;
-        if (suggested !== interval) {
-          const refined = await fetchDuskProgramCandles({
-            market,
-            mint,
-            interval: suggested,
-          });
-          if (refined && !refined.truncated && refined.candles.length > 0) {
-            interval = suggested;
-            spot = refined;
-          }
-        }
-      }
-      if (spot && !spot.truncated && spot.candles.length > 0) {
-        candles = stitchCurveThenSpot(
-          aggregateTradesToCandles(curveRows, interval),
-          spot.candles
-        );
-        source = curveRows.length > 0 ? "dusk+curve" : "dusk";
-      } else if (rows.length === 0) {
-        const filled = await fillCandlesFromChain(mint);
-        if (filled.length > 0) {
-          rows = [...filled].sort(
-            (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
-          );
-          candles = aggregateTradesToCandles(rows, interval);
-          source = "chain";
-        }
-      }
-    }
+    const candles = aggregateTradesToCandles(rows, interval);
 
     // Empty index → empty chart (never invent fake candles for real mints).
     if (candles.length === 0) {

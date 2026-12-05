@@ -21,7 +21,6 @@ import {
   type CandleOHLC,
   type TradeCompleteEventDetail,
 } from "@/lib/candles";
-import { usableMarketAddress } from "@/lib/duskQuoteCandles";
 import { formatUsdPumpChart } from "@/lib/chartUsdPriceFormat";
 import { formatChartAxisTickLocal, formatChartCrosshairLocal } from "@/lib/chartTimeLocal";
 import { cn, formatUSD } from "@/lib/utils";
@@ -57,11 +56,6 @@ function formatChartMcap(usd: number): string {
   return formatUSD(usd);
 }
 
-/** Shorter plot on a phone so the price scale and the trade card stay on screen. */
-function chartHeightFor(width: number): number {
-  return width < 640 ? 240 : 400;
-}
-
 export default function TokenCandlestickChart({
   mint,
   ticker,
@@ -93,8 +87,6 @@ export default function TokenCandlestickChart({
     async () => {}
   );
   const candlesSolRef = useRef<CandleOHLC[]>([]);
-  const duskChartRef = useRef(false);
-  duskChartRef.current = usableMarketAddress(market) != null;
   const livePriceRef = useRef(livePriceSol);
   livePriceRef.current = livePriceSol;
   const effectiveIntervalRef = useRef<CandleInterval>("5m");
@@ -203,7 +195,6 @@ export default function TokenCandlestickChart({
     let lastScaled = scalePoint(last.close, metricMode, rate, supplyUi);
     const firstScaled = scalePoint(first.close, metricMode, rate, supplyUi);
     const pinMcap =
-      !duskChartRef.current &&
       metricMode === "mcap" &&
       liveMarketCapUsd != null &&
       liveMarketCapUsd > 0;
@@ -224,37 +215,6 @@ export default function TokenCandlestickChart({
     areaRef.current.setData(points);
   }, [scalePoint, liveMarketCapUsd]);
 
-  const paintDuskMark = useCallback(
-    (mark: number) => {
-      if (!(mark > 0) || !areaRef.current || !candlesSolRef.current.length) return;
-      const next = mergeLiveSpotIntoCandles(
-        candlesSolRef.current,
-        mark,
-        effectiveIntervalRef.current
-      );
-      candlesSolRef.current = next;
-      const last = next[next.length - 1]!;
-      const value = scalePoint(
-        last.close,
-        metricRef.current,
-        solUsdRateRef.current,
-        supplyRef.current
-      );
-      areaRef.current.update({ time: last.time as UTCTimestamp, value });
-      setLastClose(value);
-      const firstScaled = scalePoint(
-        next[0]!.close,
-        metricRef.current,
-        solUsdRateRef.current,
-        supplyRef.current
-      );
-      if (firstScaled > 0) {
-        setChangePct(((value - firstScaled) / firstScaled) * 100);
-      }
-    },
-    [scalePoint]
-  );
-
   const load = useCallback(
     async (mode: "manual" | "auto", opts?: { silent?: boolean }) => {
       const chart = chartRef.current;
@@ -265,12 +225,8 @@ export default function TokenCandlestickChart({
         setError(null);
       }
       try {
-        const dusk = usableMarketAddress(market) != null;
-        const url = dusk
-          ? mode === "auto"
-            ? `/api/candles?mint=${encodeURIComponent(mint)}&auto=1&series=dusk`
-            : `/api/candles?mint=${encodeURIComponent(mint)}&interval=${interval}&series=dusk`
-          : mode === "auto"
+        const url =
+          mode === "auto"
             ? `/api/candles?mint=${encodeURIComponent(mint)}&auto=1`
             : `/api/candles?mint=${encodeURIComponent(mint)}&interval=${interval}`;
         const res = await fetch(url);
@@ -305,7 +261,7 @@ export default function TokenCandlestickChart({
           volume_sol: c.volume_sol ?? 0,
         }));
         effectiveIntervalRef.current = effectiveInterval;
-        if (!dusk && livePriceSol != null && livePriceSol > 0) {
+        if (livePriceSol != null && livePriceSol > 0) {
           mapped = mergeLiveSpotIntoCandles(
             mapped,
             livePriceSol,
@@ -314,9 +270,6 @@ export default function TokenCandlestickChart({
         }
         candlesSolRef.current = mapped;
         pushCandlesToSeries();
-        if (dusk && livePriceSol != null && livePriceSol > 0) {
-          paintDuskMark(livePriceSol);
-        }
         if (!silent) {
           chart.timeScale().fitContent();
         }
@@ -330,45 +283,49 @@ export default function TokenCandlestickChart({
         }
       }
     },
-    [mint, interval, livePriceSol, market, paintDuskMark, pushCandlesToSeries]
+    [mint, interval, livePriceSol, pushCandlesToSeries]
   );
 
   loadRef.current = load;
 
-  // Swap prints, then the pool price. Dusk's own candles stay flat between projections.
+  // Bonding and graduated charts both pick up other people's trades without a reload.
   useEffect(() => {
-    if (!usableMarketAddress(market)) return;
+    let busy = false;
     const id = window.setInterval(() => {
-      if (document.visibilityState === "hidden") return;
-      void loadRef.current("manual", { silent: true });
+      if (document.visibilityState === "hidden" || busy) return;
+      busy = true;
+      void loadRef
+        .current(autoActiveRef.current ? "auto" : "manual", { silent: true })
+        .finally(() => {
+          busy = false;
+        });
     }, 2_000);
     return () => window.clearInterval(id);
-  }, [market]);
+  }, [mint]);
 
-  // Bonding charts follow the curve quote. A graduated chart follows Dusk's mark.
+  // Bonding charts follow the curve quote. A graduated chart follows the pool price.
   useEffect(() => {
     if (!(livePriceSol != null && livePriceSol > 0)) return;
     if (!chartRef.current) return;
-    if (duskChartRef.current) {
-      paintDuskMark(livePriceSol);
-      return;
-    }
     candlesSolRef.current = mergeLiveSpotIntoCandles(
       candlesSolRef.current,
       livePriceSol,
       effectiveIntervalRef.current
     );
     pushCandlesToSeries();
-  }, [livePriceSol, paintDuskMark, pushCandlesToSeries]);
+  }, [livePriceSol, pushCandlesToSeries]);
 
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
 
+    const narrow = el.clientWidth < 640;
     const chart = createChart(el, {
+      autoSize: true,
       layout: {
         background: { type: ColorType.Solid, color: "#0a0a0a" },
         textColor: "rgba(255,255,255,0.38)",
+        fontSize: narrow ? 10 : 12,
         fontFamily:
           'var(--font-geist), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
       },
@@ -392,12 +349,14 @@ export default function TokenCandlestickChart({
       },
       rightPriceScale: {
         borderVisible: false,
-        scaleMargins: { top: 0.1, bottom: 0.12 },
+        minimumWidth: narrow ? 64 : 88,
+        scaleMargins: { top: 0.12, bottom: narrow ? 0.22 : 0.12 },
       },
       timeScale: {
         borderVisible: false,
-        timeVisible: true,
-        secondsVisible: intervalRef.current === "1m",
+        timeVisible: !narrow,
+        secondsVisible: !narrow && intervalRef.current === "1m",
+        rightOffset: narrow ? 2 : 6,
         tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
           formatChartAxisTickLocal(time, tickMarkType, intervalRef.current),
       },
@@ -405,8 +364,6 @@ export default function TokenCandlestickChart({
         locale: navigator.language,
         timeFormatter: (t: Time) => formatChartCrosshairLocal(t, intervalRef.current),
       },
-      width: el.clientWidth,
-      height: chartHeightFor(el.clientWidth),
     });
 
     chartRef.current = chart;
@@ -416,7 +373,18 @@ export default function TokenCandlestickChart({
     const ro = new ResizeObserver(() => {
       if (!wrapRef.current) return;
       const width = wrapRef.current.clientWidth;
-      chart.applyOptions({ width, height: chartHeightFor(width) });
+      const phone = width < 640;
+      chart.applyOptions({
+        layout: { fontSize: phone ? 10 : 12 },
+        rightPriceScale: {
+          minimumWidth: phone ? 64 : 88,
+          scaleMargins: { top: 0.12, bottom: phone ? 0.22 : 0.12 },
+        },
+        timeScale: {
+          timeVisible: !phone,
+          secondsVisible: !phone && intervalRef.current === "1m",
+        },
+      });
     });
     ro.observe(el);
 
@@ -458,7 +426,6 @@ export default function TokenCandlestickChart({
 
   useEffect(() => {
     const onTradeComplete = (e: Event) => {
-      if (duskChartRef.current) return;
       const detail = (e as CustomEvent<TradeCompleteEventDetail>).detail;
       if (detail?.mint !== mint) return;
 
@@ -523,10 +490,8 @@ export default function TokenCandlestickChart({
   // Prefer live figures for the headline so they match the token stat strip.
   // Historical mcap candles use current float × past spots (can spike pre-grad);
   // the tip must still equal header mcap.
-  const duskChart = usableMarketAddress(market) != null;
-  const headlineValue = duskChart
-    ? lastClose
-    : metric === "mcap"
+  const headlineValue =
+    metric === "mcap"
       ? liveMarketCapUsd != null && liveMarketCapUsd > 0
         ? liveMarketCapUsd
         : supply > 0 && livePriceSol != null && livePriceSol > 0
@@ -550,7 +515,7 @@ export default function TokenCandlestickChart({
 
   return (
     <div className="relative min-w-0 max-w-full rounded-2xl">
-      <div className="relative z-[2] flex w-full min-w-0 flex-col gap-3 px-1 pb-3 pt-2 sm:flex-row sm:items-end sm:justify-between">
+        <div className="relative z-[2] flex w-full min-w-0 flex-col gap-2 px-1 pb-2 pt-2 sm:flex-row sm:items-end sm:justify-between sm:gap-3 sm:pb-3">
         <div className="min-w-0">
           <p className="text-[11px] font-medium leading-none tracking-wide text-white/35">
             {metric === "mcap"
@@ -577,7 +542,7 @@ export default function TokenCandlestickChart({
           </div>
         </div>
 
-        <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:max-w-[min(100%,28rem)]">
+        <div className="flex w-full min-w-0 flex-col gap-1.5 sm:w-auto sm:max-w-[min(100%,28rem)] sm:flex-row sm:items-center sm:gap-2">
           <div className="flex shrink-0 rounded-full bg-white/[0.05] p-0.5">
             {(["price", "mcap"] as const).map(v => (
               <button
@@ -646,7 +611,7 @@ export default function TokenCandlestickChart({
               "radial-gradient(ellipse 80% 70% at 50% 50%, transparent 25%, #0a0a0a 100%)",
           }}
         />
-        <div ref={wrapRef} className="relative z-[2] h-[240px] w-full min-w-0 max-w-full sm:h-[400px]" />
+        <div ref={wrapRef} className="relative z-[2] h-[280px] w-full min-w-0 max-w-full touch-none overflow-hidden sm:h-[400px]" />
         {loading ? (
           <div className="pointer-events-none absolute inset-0 z-[3] flex items-center justify-center bg-[#0a0a0a]/85">
             <span className="rounded-full bg-zinc-800/90 px-3 py-1.5 text-xs text-white/45">
