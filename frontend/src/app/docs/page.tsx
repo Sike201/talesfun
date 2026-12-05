@@ -193,8 +193,8 @@ export default function DocsPage() {
           <p className="mt-4 text-[15px] leading-relaxed text-white/50">
             Bonding-curve launches that graduate into{" "}
             <External href="https://docs.omnipair.fi">Omnipair</External> Dusk
-            markets — so every graduated token can be traded spot, longed,
-            shorted, or borrowed against from the same page.
+            markets — so every graduated token can be traded spot, longed, or
+            shorted from the same page.
           </p>
 
           {/* Mobile TOC */}
@@ -240,9 +240,8 @@ export default function DocsPage() {
                 clicks and get a full market at graduation — not just a chart.
               </li>
               <li>
-                <span className="text-white/70">Traders</span> can go long or
-                short the real spot asset, or borrow against collateral in the
-                same market.
+                <span className="text-white/70">Traders</span> can swap the
+                real spot asset, or go long or short it, in the same market.
               </li>
               <li>
                 <span className="text-white/70">Liquidity</span> stays unified:
@@ -268,8 +267,8 @@ export default function DocsPage() {
                 open.
               </li>
               <li>
-                <span className="text-white/75">Trade</span> — spot, long, short,
-                and borrow against the same Omnipair market from the token page.
+                <span className="text-white/75">Trade</span> — spot, long, and
+                short on the same Omnipair market from the token page.
               </li>
             </ol>
             <Callout>
