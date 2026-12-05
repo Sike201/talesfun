@@ -38,10 +38,12 @@ type CandlesResponse = {
 };
 
 function applyIntervalToChart(chart: IChartApi, interval: CandleInterval) {
+  const narrow = window.innerWidth < 640;
   chart.applyOptions({
     timeScale: {
-      timeVisible: true,
-      secondsVisible: interval === "1m",
+      timeVisible: !narrow,
+      secondsVisible: !narrow && interval === "1m",
+      rightOffset: 0,
       tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
         formatChartAxisTickLocal(time, tickMarkType, interval),
     },
@@ -92,6 +94,7 @@ export default function TokenCandlestickChart({
   const effectiveIntervalRef = useRef<CandleInterval>("5m");
   const autoActiveRef = useRef(false);
   const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fitPlotRef = useRef<() => void>(() => {});
   const usdModeRef = useRef(false);
   const solUsdRateRef = useRef(1);
   const supplyRef = useRef(0);
@@ -270,9 +273,7 @@ export default function TokenCandlestickChart({
         }
         candlesSolRef.current = mapped;
         pushCandlesToSeries();
-        if (!silent) {
-          chart.timeScale().fitContent();
-        }
+        fitPlotRef.current();
       } catch (e) {
         if (!silent) {
           setError(e instanceof Error ? e.message : "Failed to load chart");
@@ -321,9 +322,8 @@ export default function TokenCandlestickChart({
 
     const narrow = el.clientWidth < 640;
     const chart = createChart(el, {
-      autoSize: true,
       layout: {
-        background: { type: ColorType.Solid, color: "#0a0a0a" },
+        background: { type: ColorType.Solid, color: "transparent" },
         textColor: "rgba(255,255,255,0.38)",
         fontSize: narrow ? 10 : 12,
         fontFamily:
@@ -356,7 +356,7 @@ export default function TokenCandlestickChart({
         borderVisible: false,
         timeVisible: !narrow,
         secondsVisible: !narrow && intervalRef.current === "1m",
-        rightOffset: narrow ? 2 : 6,
+        rightOffset: 0,
         tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
           formatChartAxisTickLocal(time, tickMarkType, intervalRef.current),
       },
@@ -364,31 +364,62 @@ export default function TokenCandlestickChart({
         locale: navigator.language,
         timeFormatter: (t: Time) => formatChartCrosshairLocal(t, intervalRef.current),
       },
+      width: Math.max(el.clientWidth, 1),
+      height: Math.max(el.clientHeight, narrow ? 320 : 400),
     });
 
     chartRef.current = chart;
+    let userMoved = false;
+    const markUser = () => {
+      userMoved = true;
+    };
+    el.addEventListener("pointerdown", markUser);
+    el.addEventListener("wheel", markUser, { passive: true });
+    const fitPlot = () => {
+      const points = candlesSolRef.current.length;
+      if (points < 1 || userMoved) return;
+      // A handful of prints stay at the default bar width and leave a blank
+      // band on either side. Pin the range so the line uses the whole plot.
+      const plot = Math.max(chart.timeScale().width(), 1);
+      const spacing = Math.max(6, Math.min(plot / Math.max(points, 1), plot * 0.85));
+      chart.timeScale().applyOptions({
+        barSpacing: spacing,
+        minBarSpacing: 0.5,
+        rightOffset: 0,
+      });
+      chart.timeScale().scrollToPosition(0, false);
+    };
+    fitPlotRef.current = fitPlot;
     applyAreaSeries(chart, metricRef.current);
     void loadRef.current("manual");
 
     const ro = new ResizeObserver(() => {
       if (!wrapRef.current) return;
       const width = wrapRef.current.clientWidth;
+      const height = wrapRef.current.clientHeight;
+      if (width < 2 || height < 2) return;
       const phone = width < 640;
       chart.applyOptions({
+        width,
+        height,
         layout: { fontSize: phone ? 10 : 12 },
         rightPriceScale: {
-          minimumWidth: phone ? 64 : 88,
-          scaleMargins: { top: 0.12, bottom: phone ? 0.22 : 0.12 },
+          minimumWidth: phone ? 72 : 88,
+          scaleMargins: { top: 0.12, bottom: 0.08 },
         },
         timeScale: {
           timeVisible: !phone,
           secondsVisible: !phone && intervalRef.current === "1m",
+          rightOffset: 0,
         },
       });
+      fitPlot();
     });
     ro.observe(el);
 
     return () => {
+      el.removeEventListener("pointerdown", markUser);
+      el.removeEventListener("wheel", markUser);
       ro.disconnect();
       chart.remove();
       chartRef.current = null;
@@ -401,7 +432,7 @@ export default function TokenCandlestickChart({
     if (!chart) return;
     applyAreaSeries(chart, metric);
     pushCandlesToSeries();
-    chart.timeScale().fitContent();
+    fitPlotRef.current();
   }, [metric, applyAreaSeries, pushCandlesToSeries]);
 
   // Supply / SOL-USD changes rescale the same SOL candles.
@@ -562,12 +593,12 @@ export default function TokenCandlestickChart({
               </button>
             ))}
           </div>
-          <div className="flex min-w-0 flex-1 gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <div className="flex w-full max-w-full min-w-0 gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             <button
               type="button"
               onClick={() => void load("auto")}
               className={cn(
-                "rounded-full px-2 py-1 text-[10px] font-semibold transition-colors",
+                "shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold transition-colors max-sm:px-1.5",
                 autoActive
                   ? "bg-emerald-500/15 text-emerald-300"
                   : "text-white/35 hover:text-white/65"
@@ -584,7 +615,7 @@ export default function TokenCandlestickChart({
                   setInterval(iv);
                 }}
                 className={cn(
-                  "shrink-0 rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors",
+                  "shrink-0 rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors max-sm:px-1.5 max-sm:py-1 max-sm:text-[10px]",
                   !autoActive && interval === iv
                     ? "bg-white/[0.1] text-white"
                     : "text-white/35 hover:text-white/65"
@@ -611,7 +642,7 @@ export default function TokenCandlestickChart({
               "radial-gradient(ellipse 80% 70% at 50% 50%, transparent 25%, #0a0a0a 100%)",
           }}
         />
-        <div ref={wrapRef} className="relative z-[2] h-[280px] w-full min-w-0 max-w-full touch-none overflow-hidden sm:h-[400px]" />
+        <div ref={wrapRef} className="relative z-[2] h-[320px] w-full min-w-0 max-w-full touch-none overflow-hidden sm:h-[400px]" />
         {loading ? (
           <div className="pointer-events-none absolute inset-0 z-[3] flex items-center justify-center bg-[#0a0a0a]/85">
             <span className="rounded-full bg-zinc-800/90 px-3 py-1.5 text-xs text-white/45">
