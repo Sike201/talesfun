@@ -14,6 +14,7 @@ import {
   getAssociatedTokenAddressSync,
   createAssociatedTokenAccountIdempotentInstruction,
   createSyncNativeInstruction,
+  createBurnInstruction,
   createCloseAccountInstruction,
   createTransferCheckedWithTransferHookInstruction,
 } from "@solana/spl-token";
@@ -22,6 +23,7 @@ import {
   Keypair,
   PublicKey,
   SystemProgram,
+  SYSVAR_SLOT_HASHES_PUBKEY,
   Transaction,
   VersionedTransaction,
   TransactionInstruction,
@@ -293,6 +295,75 @@ function keepLanded(params: {
   })();
 }
 
+/**
+ * Preflight errors from this RPC omit program logs, so "invalid instruction
+ * data" hides the real line ("N is not a recent slot"). Attach them.
+ */
+async function annotateSimulationError(
+  connection: Connection,
+  raw: Uint8Array,
+  error: unknown
+): Promise<Error> {
+  const message = error instanceof Error ? error.message : String(error);
+  if (
+    /Program log:/i.test(message) ||
+    !/Simulation failed|invalid instruction data/i.test(message)
+  ) {
+    return error instanceof Error ? error : new Error(message);
+  }
+  try {
+    const res = await fetch(connection.rpcEndpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "simulateTransaction",
+        params: [
+          Buffer.from(raw).toString("base64"),
+          { encoding: "base64", sigVerify: false, commitment: "processed" },
+        ],
+      }),
+    });
+    const json = (await res.json()) as {
+      result?: { value?: { logs?: string[] | null } };
+    };
+    const logs = json.result?.value?.logs ?? [];
+    if (logs.length > 0) return new Error(`${message}\n${logs.join("\n")}`);
+  } catch {
+    /* keep the original simulation error */
+  }
+  return error instanceof Error ? error : new Error(message);
+}
+
+/** Newest first. Skipped slots are absent; the lookup-table program rejects them. */
+async function recentProducedSlots(connection: Connection): Promise<number[]> {
+  const info = await connection.getAccountInfo(
+    SYSVAR_SLOT_HASHES_PUBKEY,
+    "confirmed"
+  );
+  if (!info || info.data.length < 8) return [];
+  const data = Buffer.from(info.data);
+  const count = Number(data.readBigUInt64LE(0));
+  if (!Number.isInteger(count) || count <= 0 || count > 512) return [];
+  const slots: number[] = [];
+  for (let i = 0; i < count; i++) {
+    const offset = 8 + i * 40;
+    if (offset + 8 > data.length) break;
+    const slot = Number(data.readBigUInt64LE(offset));
+    if (slot > 0) slots.push(slot);
+  }
+  return slots;
+}
+
+function lookupTableSlotCandidates(produced: number[], tip: number): number[] {
+  const fromSysvar = [2, 8, 24, 64, 128]
+    .map((index) => produced[index])
+    .filter((slot): slot is number => typeof slot === "number" && slot > 0);
+  if (fromSysvar.length > 0) return [...new Set(fromSysvar)];
+  return [1, 2, 4, 8, 16, 32, 64, 128].map((back) => Math.max(0, tip - back));
+}
+
 async function sendLegacy(
   connection: Connection,
   wallet: AnchorWallet,
@@ -319,7 +390,7 @@ async function sendLegacy(
     );
   }
 
-  const { blockhash, lastValidBlockHeight } =
+  let { blockhash, lastValidBlockHeight } =
     options?.blockhash ?? (await latestBlockhash(connection));
   const tx = new Transaction({
     feePayer: wallet.publicKey,
@@ -329,12 +400,38 @@ async function sendLegacy(
   tx.add(...prefixed, ...instructions);
   for (const kp of extra) tx.partialSign(kp);
   const signed = await wallet.signTransaction(tx);
-  const raw = signed.serialize();
+  let raw = signed.serialize();
   const skipPreflight = options?.skipPreflight === true;
-  const signature = await connection.sendRawTransaction(raw, {
-    skipPreflight,
-    maxRetries: skipPreflight ? 2 : 0,
-  });
+  let signature: string;
+  try {
+    signature = await connection.sendRawTransaction(raw, {
+      skipPreflight,
+      maxRetries: skipPreflight ? 2 : 0,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // `processed` blockhashes are sometimes ahead of a confirmed preflight.
+    if (/blockhash not found/i.test(message)) {
+      const fresh = await connection.getLatestBlockhash("confirmed");
+      blockhash = fresh.blockhash;
+      lastValidBlockHeight = fresh.lastValidBlockHeight;
+      tx.recentBlockhash = blockhash;
+      tx.lastValidBlockHeight = lastValidBlockHeight;
+      for (const kp of extra) tx.partialSign(kp);
+      const resigned = await wallet.signTransaction(tx);
+      raw = resigned.serialize();
+      try {
+        signature = await connection.sendRawTransaction(raw, {
+          skipPreflight,
+          maxRetries: skipPreflight ? 2 : 0,
+        });
+      } catch (retryError) {
+        throw await annotateSimulationError(connection, raw, retryError);
+      }
+    } else {
+      throw await annotateSimulationError(connection, raw, error);
+    }
+  }
 
   if (options?.settle === "sent") {
     keepLanded({ connection, raw, signature, lastValidBlockHeight });
@@ -385,13 +482,14 @@ async function sendVersioned(
 ): Promise<string> {
   const signed = await wallet.signTransaction(tx as unknown as Transaction);
   const raw = (signed as unknown as VersionedTransaction).serialize();
-  const signature = await connection.sendRawTransaction(raw, { maxRetries: 3 });
-  const { latestBlockhash } = await import("./txConfirmPoll");
-  const latest = await latestBlockhash(connection);
-  await connection.confirmTransaction(
-    { signature, blockhash: latest.blockhash, lastValidBlockHeight: latest.lastValidBlockHeight },
-    "confirmed"
-  );
+  let signature: string;
+  try {
+    signature = await connection.sendRawTransaction(raw, { maxRetries: 3 });
+  } catch (error) {
+    throw await annotateSimulationError(connection, raw, error);
+  }
+  const { pollSignatureUntilConfirmed } = await import("./txConfirmPoll");
+  await pollSignatureUntilConfirmed(connection, signature, { timeoutMs: 60_000 });
   return signature;
 }
 
@@ -929,6 +1027,10 @@ async function releaseReserves(
   const [tokenState] = getTokenStatePDA(mint);
   const [solVault] = getSolVaultPDA(mint);
   const [platform] = getPlatformPDA();
+  const already = await (getReadOnlyProgram(connection).account as any).tokenState.fetch(
+    tokenState
+  );
+  if (BigInt(already.realSolReserve.toString()) === BigInt(0)) return;
   const tokenVault = getAssociatedTokenAddressSync(mint, solVault, true, TOKEN_PROGRAM_ID);
   const deployer = wallet.publicKey;
   const deployerWsol = getAssociatedTokenAddressSync(NATIVE_MINT, deployer, false, TOKEN_PROGRAM_ID);
@@ -950,7 +1052,9 @@ async function releaseReserves(
     ),
   ];
   try {
-    await (program.methods as any)
+    // `.rpc()` confirms over a websocket. This server turns sockets off, so a
+    // landed release was reported as a timeout and the market open stopped.
+    const ix = await (program.methods as any)
       .releaseGraduationReserves()
       .accounts({
         tokenState,
@@ -966,11 +1070,14 @@ async function releaseReserves(
         tokenProgram: TOKEN_PROGRAM_ID,
         associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
       })
-      .preInstructions(setup)
-      .rpc();
+      .instruction();
+    await sendLegacy(connection, wallet, [...setup, ix]);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/InsufficientLiquidity|already been processed|GammPoolAlreadyLinked/i.test(message)) return;
+    const logs = Array.isArray((error as { logs?: unknown }).logs)
+      ? ((error as { logs: string[] }).logs.join("\n"))
+      : "";
+    const message = `${error instanceof Error ? error.message : String(error)}\n${logs}`;
+    if (/InsufficientLiquidity|already been processed|GammPoolAlreadyLinked|insufficient liquidity/i.test(message)) return;
     if (/Fallback functions are not supported|InstructionFallbackNotFound|invalid instruction/i.test(message)) {
       throw new Error(
         "The launchpad program on this cluster does not have release_graduation_reserves yet. Redeploy talesfun, then open the market again."
@@ -978,6 +1085,73 @@ async function releaseReserves(
     }
     throw error;
   }
+}
+
+/**
+ * Native SOL the payer needs before `initialize_market`: Dusk's 0.2 SOL
+ * creation fee, market-account rent, lookup-table and LP-mint rent, and
+ * enough left over to seed the market afterwards.
+ */
+const DUSK_MARKET_CREATE_NATIVE_TARGET = 360_000_000n;
+/** Left after creation so hook accounts, the srLP account, and linking can pay rent. */
+const DUSK_SEED_NATIVE_TARGET = 40_000_000n;
+
+/**
+ * `initialize_market` pulls 0.2 SOL from the payer. Curve fees on a short
+ * graduation are less than that, so cover the gap from the released curve
+ * WSOL and put the rest back. The seed then uses the remaining WSOL and burns
+ * the unmatched tokens.
+ */
+async function coverNativeFromWrappedSol(
+  connection: Connection,
+  wallet: AnchorWallet,
+  target: bigint
+): Promise<void> {
+  const owner = wallet.publicKey;
+  const native = BigInt(await connection.getBalance(owner, "confirmed"));
+  if (native >= target) return;
+  const shortfall = target - native;
+  const ownerQuote = getAssociatedTokenAddressSync(
+    NATIVE_MINT,
+    owner,
+    false,
+    TOKEN_PROGRAM_ID
+  );
+  const info = await connection.getAccountInfo(ownerQuote, "confirmed");
+  const wrapped = info ? BigInt(info.lamports) : BigInt(0);
+  if (!info || wrapped <= shortfall) {
+    throw new Error(
+      `Opening the market needs ${Number(target) / 1e9} SOL. ` +
+        `The keeper has ${Number(native) / 1e9} SOL` +
+        (info ? ` and ${Number(wrapped) / 1e9} wrapped curve SOL.` : ".")
+    );
+  }
+  const rewrap = wrapped - shortfall;
+  console.info("[dusk] using curve SOL to pay market-open costs", {
+    target: target.toString(),
+    shortfall: shortfall.toString(),
+    rewrap: rewrap.toString(),
+  });
+  // The default priority fee is 0.0002 SOL. A keeper sitting on dust cannot
+  // pay that and stay rent-exempt, so this close uses a nominal price.
+  await sendLegacy(connection, wallet, [
+    ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 1 }),
+    createCloseAccountInstruction(ownerQuote, owner, owner, [], TOKEN_PROGRAM_ID),
+  ]);
+  await sendLegacy(connection, wallet, [
+    createAssociatedTokenAccountIdempotentInstruction(
+      owner,
+      ownerQuote,
+      owner,
+      NATIVE_MINT
+    ),
+    SystemProgram.transfer({
+      fromPubkey: owner,
+      toPubkey: ownerQuote,
+      lamports: Number(rewrap),
+    }),
+    createSyncNativeInstruction(ownerQuote),
+  ]);
 }
 
 async function waitForLookupTable(
@@ -1228,6 +1402,14 @@ export async function graduateToDuskMarket(params: {
   console.info("[dusk] market", market.toBase58(), existing ? existing.data.length : 0);
   let lastSig = "";
   if (!existing) {
+    // Top up before mint and lookup-table rent. initialize_market still has
+    // to transfer 0.2 SOL after that rent.
+    await releaseReserves(connection, wallet, mint);
+    await coverNativeFromWrappedSol(
+      connection,
+      wallet,
+      DUSK_MARKET_CREATE_NATIVE_TARGET
+    );
     const futarchy = await dusk.get.futarchyAuthority();
     const teamTreasury = asPubkey(
       (futarchy.recipients as { teamTreasury: unknown }).teamTreasury
@@ -1294,13 +1476,18 @@ export async function graduateToDuskMarket(params: {
       },
     });
     console.info("[dusk] initialize instruction bytes", initIx.data.length);
-    const slot = await connection.getSlot("confirmed");
-    // SlotHashes only contains slots a leader actually produced. `slot - 1`
-    // is often skipped, and the lookup-table program rejects it as "not recent".
+    // CreateLookupTable only accepts a slot present in the SlotHashes sysvar.
+    // `getSlot() - 1` is often skipped. The program then returns
+    // InvalidInstructionData, and the RPC error text omits the log line, so
+    // a filled curve never gets past this transaction.
+    const [tip, produced] = await Promise.all([
+      connection.getSlot("confirmed"),
+      recentProducedSlots(connection),
+    ]);
+    const slotCandidates = lookupTableSlotCandidates(produced, tip);
     let plan: ReturnType<typeof marketCreationLookupTablePlan> | null = null;
     let lookupError: unknown;
-    for (const back of [1, 2, 4, 8, 16, 32, 64, 128]) {
-      const recentSlot = Math.max(0, slot - back);
+    for (const recentSlot of slotCandidates) {
       const candidate = marketCreationLookupTablePlan({
         payer: owner,
         recentSlot,
@@ -1316,7 +1503,9 @@ export async function graduateToDuskMarket(params: {
       } catch (error) {
         lookupError = error;
         const message = error instanceof Error ? error.message : String(error);
-        if (!/not a recent slot/i.test(message)) throw error;
+        if (!/not a recent slot|invalid instruction data/i.test(message)) {
+          throw error;
+        }
         console.warn("[dusk] lookup table slot was not recent, retrying", {
           recentSlot,
         });
@@ -1332,8 +1521,6 @@ export async function graduateToDuskMarket(params: {
       plan.address,
       plan.addresses.length
     );
-    const { latestBlockhash } = await import("./txConfirmPoll");
-    const { blockhash } = await latestBlockhash(connection);
     // Always create idempotently. A non-token account at this address, or a
     // lookup-table entry that resolves before the ATA exists, makes
     // InitializeMarket fail with AccountNotInitialized.
@@ -1346,6 +1533,7 @@ export async function graduateToDuskMarket(params: {
       ),
     ];
     await sendLegacy(connection, wallet, treasurySetup);
+    const { blockhash } = await connection.getLatestBlockhash("confirmed");
     const createTx = marketCreationV0Transaction({
       payer: owner,
       recentBlockhash: blockhash,
@@ -1354,11 +1542,9 @@ export async function graduateToDuskMarket(params: {
       lookupTable,
     });
     lastSig = await sendVersioned(connection, wallet, createTx);
+  } else {
+    await releaseReserves(connection, wallet, mint);
   }
-
-  // Open the market before the curve vault is emptied. A failed initialize
-  // used to leave the SOL on the keeper with nowhere to sell.
-  await releaseReserves(connection, wallet, mint);
 
   // dusk-sdk's Market decoder is newer than the deployed account, so read the
   // LP mints from the live layout: each side is asset mint, one decimal byte,
@@ -1376,6 +1562,7 @@ export async function graduateToDuskMarket(params: {
   const baseReserve = BigInt(baseVaultBal?.value.amount ?? "0");
   const quoteReserve = BigInt(quoteVaultBal?.value.amount ?? "0");
   if (baseReserve === BigInt(0) && quoteReserve === BigInt(0)) {
+    await coverNativeFromWrappedSol(connection, wallet, DUSK_SEED_NATIVE_TARGET);
     const hookMints = [srlpMint, liveMarket.baseHlpMint, liveMarket.quoteHlpMint];
     const hookKinds = ["srlp", "hlp", "hlp"] as const;
     for (let i = 0; i < hookMints.length; i++) {
@@ -1404,21 +1591,22 @@ export async function graduateToDuskMarket(params: {
     if (wrappedNow < quoteNeeded) {
       const native = BigInt(await connection.getBalance(owner, "confirmed"));
       const feeReserve = BigInt(80_000_000);
-      const wrap = quoteNeeded - wrappedNow;
-      if (native <= feeReserve || native - feeReserve < wrap) {
-        throw new Error(
-          `Keeper needs ${Number(wrap) / 1e9} SOL wrapped to seed the market and only has ${Number(native) / 1e9} SOL`
-        );
+      const spare = native > feeReserve ? native - feeReserve : BigInt(0);
+      const wrap = quoteNeeded - wrappedNow < spare ? quoteNeeded - wrappedNow : spare;
+      // A short curve spends part of its SOL on Dusk's 0.2 creation fee.
+      // Spare native is wrapped in; the rest of the gap is handled by seeding
+      // fewer tokens at the same price.
+      if (wrap > BigInt(0)) {
+        lastSig = await sendLegacy(connection, wallet, [
+          createAssociatedTokenAccountIdempotentInstruction(owner, ownerQuote, owner, NATIVE_MINT),
+          SystemProgram.transfer({
+            fromPubkey: owner,
+            toPubkey: ownerQuote,
+            lamports: Number(wrap),
+          }),
+          createSyncNativeInstruction(ownerQuote),
+        ]);
       }
-      lastSig = await sendLegacy(connection, wallet, [
-        createAssociatedTokenAccountIdempotentInstruction(owner, ownerQuote, owner, NATIVE_MINT),
-        SystemProgram.transfer({
-          fromPubkey: owner,
-          toPubkey: ownerQuote,
-          lamports: wrap,
-        }),
-        createSyncNativeInstruction(ownerQuote),
-      ]);
     }
     const [baseBal, quoteBal] = await Promise.all([
       connection.getTokenAccountBalance(ownerBase, "confirmed"),
@@ -1518,10 +1706,26 @@ export async function graduateToDuskMarket(params: {
         },
       }
     );
+    const unseededBase = baseAvail - baseDeposit;
     lastSig = await sendLegacy(
       connection,
       wallet,
-      seedTx.instructions,
+      [
+        ...seedTx.instructions,
+        // Curve SOL used for the creation fee has no matching tokens to deposit.
+        ...(unseededBase > BigInt(0)
+          ? [
+              createBurnInstruction(
+                ownerBase,
+                mint,
+                owner,
+                unseededBase,
+                [],
+                TOKEN_PROGRAM_ID
+              ),
+            ]
+          : []),
+      ],
       [],
       1_400_000
     );
@@ -1561,7 +1765,7 @@ export async function graduateToDuskMarket(params: {
   if (linked.equals(PublicKey.default)) {
     const launchpad = getProgram(wallet, connection);
     const [platform] = getPlatformPDA();
-    lastSig = await (launchpad.methods as any)
+    const linkIx = await (launchpad.methods as any)
       .linkDuskMarket()
       .accounts({
         tokenState,
@@ -1571,7 +1775,8 @@ export async function graduateToDuskMarket(params: {
         deployer: owner,
         platform,
       })
-      .rpc();
+      .instruction();
+    lastSig = await sendLegacy(connection, wallet, [linkIx]);
   }
 
   // Push phase + gamm_pool into Supabase immediately so the directory indexes the market.
