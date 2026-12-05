@@ -34,6 +34,7 @@ type ChartTradeRow = {
   token_amount_raw?: string | null;
   side?: string | null;
   source?: string | null;
+  signature?: string | null;
 };
 
 /** Execution price from raw amounts. Ignores a stored price that used 6 decimals. */
@@ -56,6 +57,102 @@ function isSwapRow(row: ChartTradeRow): boolean {
 
 const candleMemo = new Map<string, { at: number; body: unknown }>();
 const chainFill = new Map<string, Promise<ChartTradeRow[]>>();
+const bondingBackfillAt = new Map<string, number>();
+
+function rowKey(row: ChartTradeRow): string {
+  if (row.signature) return row.signature;
+  return `${row.timestamp}:${row.sol_amount_raw}:${row.token_amount_raw}:${row.side}`;
+}
+
+/** Drop the same swap stored twice (viewer persist plus the vault scan). */
+function dedupeTrades(rows: ChartTradeRow[]): ChartTradeRow[] {
+  const seenSig = new Set<string>();
+  const seenPrint = new Set<string>();
+  const out: ChartTradeRow[] = [];
+  for (const row of rows) {
+    if (row.signature) {
+      if (seenSig.has(row.signature)) continue;
+      seenSig.add(row.signature);
+    }
+    const sec = Math.floor(Date.parse(row.timestamp) / 1000);
+    const print = `${sec}:${row.side ?? ""}:${row.price_sol.toPrecision(8)}`;
+    if (seenPrint.has(print)) continue;
+    seenPrint.add(print);
+    out.push(row);
+  }
+  return out;
+}
+
+/** One point per swap when a candle interval would hide the curve. Times stay unique. */
+function tradesToPoints(rows: ChartTradeRow[]): ReturnType<typeof aggregateTradesToCandles> {
+  const sorted = [...rows].sort(
+    (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
+  );
+  let lastTime = 0;
+  const points: ReturnType<typeof aggregateTradesToCandles> = [];
+  for (const row of sorted) {
+    let time = Math.floor(Date.parse(row.timestamp) / 1000);
+    if (!Number.isFinite(time)) continue;
+    if (time <= lastTime) time = lastTime + 1;
+    lastTime = time;
+    const price = row.price_sol;
+    points.push({
+      time,
+      open: price,
+      high: price,
+      low: price,
+      close: price,
+      volume_sol: Number(row.sol_amount_raw || "0") / 1e9,
+    });
+  }
+  return points;
+}
+
+/**
+ * Supabase often has only the viewer's own swap. Scan the curve vault for the
+ * rest, at most once a minute, and store them so the next read is complete.
+ */
+async function mergeBondingBackfill(
+  mint: string,
+  rows: ChartTradeRow[]
+): Promise<ChartTradeRow[]> {
+  const now = Date.now();
+  if ((bondingBackfillAt.get(mint) ?? 0) > now - 45_000) return rows;
+  bondingBackfillAt.set(mint, now);
+  try {
+    const known = new Set(
+      rows.map((row) => row.signature).filter((sig): sig is string => !!sig)
+    );
+    const bonding = await indexBondingTradesForMint(getIndexerRpcConnection(), mint, {
+      limit: 80,
+      knownSignatures: known,
+      deadlineMs: now + 8_000,
+      persist: true,
+    });
+    if (bonding.trades.length === 0) return rows;
+    const byKey = new Map<string, ChartTradeRow>();
+    for (const row of rows) byKey.set(rowKey(row), row);
+    for (const trade of bonding.trades) {
+      const row: ChartTradeRow = {
+        timestamp: trade.timestamp,
+        price_sol: trade.price_sol,
+        sol_amount_raw: trade.sol_amount_raw,
+        token_amount_raw: trade.token_amount_raw,
+        side: trade.side,
+        source: "bonding",
+        signature: trade.signature,
+      };
+      row.price_sol = chartPriceSol(row);
+      if (row.price_sol > 0 && isSwapRow(row)) byKey.set(trade.signature, row);
+    }
+    return [...byKey.values()].sort(
+      (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
+    );
+  } catch (e) {
+    console.warn("[candles] bonding backfill failed", mint, e);
+    return rows;
+  }
+}
 
 function candleResponse(key: string, body: unknown, source?: string) {
   candleMemo.set(key, { at: Date.now(), body });
@@ -186,14 +283,14 @@ export async function GET(request: NextRequest) {
 
     // Prefer warm Supabase — charts should not wait on RPC when DB is populated.
     try {
-      const tradeSelect = "timestamp, price_sol, sol_amount_raw, token_amount_raw, side, source";
+      const tradeSelect = "timestamp, price_sol, sol_amount_raw, token_amount_raw, side, source, signature";
       let { data, error } = await supabaseAdmin
         .from("trades")
         .select(tradeSelect)
         .eq("mint", mint)
         .order("timestamp", { ascending: true })
         .limit(Math.min(MAX_ROWS, 5_000));
-      if (error && /source/i.test(error.message)) {
+      if (error && /source|signature/i.test(error.message)) {
         const retry = await supabaseAdmin
           .from("trades")
           .select("timestamp, price_sol, sol_amount_raw, token_amount_raw, side")
@@ -236,6 +333,7 @@ export async function GET(request: NextRequest) {
     rows = [...rows].sort(
       (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
     );
+    rows = await mergeBondingBackfill(mint, rows);
 
     // Cold index: walk the chain once and store the prints. Charts share that walk.
     if (rows.length === 0) {
@@ -275,7 +373,13 @@ export async function GET(request: NextRequest) {
       interval = parsed;
     }
 
-    const candles = aggregateTradesToCandles(rows, interval);
+    rows = dedupeTrades(rows);
+    let candles = aggregateTradesToCandles(rows, interval);
+    // A 5m bucket hides buys that landed in the same few minutes. A short
+    // curve keeps one point per swap so those prints stay on the line.
+    if (rows.length > candles.length && rows.length <= 80) {
+      candles = tradesToPoints(rows);
+    }
 
     // Empty index → empty chart (never invent fake candles for real mints).
     if (candles.length === 0) {

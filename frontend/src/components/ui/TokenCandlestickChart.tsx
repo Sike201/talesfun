@@ -65,7 +65,7 @@ export default function TokenCandlestickChart({
   livePriceSol = null,
   totalSupply = null,
   /** Pin mcap headline to the same USD figure as the token stat strip. */
-  liveMarketCapUsd = null,
+  liveMarketCapUsd: _liveMarketCapUsd = null,
   market = null,
 }: {
   mint: string;
@@ -195,28 +195,22 @@ export default function TokenCandlestickChart({
     const supplyUi = supplyRef.current;
     const first = raw[0]!;
     const last = raw[raw.length - 1]!;
-    let lastScaled = scalePoint(last.close, metricMode, rate, supplyUi);
+    // Market cap is the same closes as price, times launch supply. Pinning the
+    // tip to a different spot (vault vs mark) made the two lines diverge.
+    const lastScaled = scalePoint(last.close, metricMode, rate, supplyUi);
     const firstScaled = scalePoint(first.close, metricMode, rate, supplyUi);
-    const pinMcap =
-      metricMode === "mcap" &&
-      liveMarketCapUsd != null &&
-      liveMarketCapUsd > 0;
-    if (pinMcap) lastScaled = liveMarketCapUsd;
     setLastClose(lastScaled);
     if (firstScaled > 0) {
       setChangePct(((lastScaled - firstScaled) / firstScaled) * 100);
     }
 
     if (!areaRef.current) return;
-    const points = raw.map(({ time, close }, i) => ({
+    const points = raw.map(({ time, close }) => ({
       time: time as UTCTimestamp,
-      value:
-        i === raw.length - 1 && pinMcap
-          ? liveMarketCapUsd!
-          : scalePoint(close, metricMode, rate, supplyUi),
+      value: scalePoint(close, metricMode, rate, supplyUi),
     }));
     areaRef.current.setData(points);
-  }, [scalePoint, liveMarketCapUsd]);
+  }, [scalePoint]);
 
   const load = useCallback(
     async (mode: "manual" | "auto", opts?: { silent?: boolean }) => {
@@ -370,6 +364,7 @@ export default function TokenCandlestickChart({
 
     chartRef.current = chart;
     let userMoved = false;
+    let fittedCount = 0;
     const markUser = () => {
       userMoved = true;
     };
@@ -377,17 +372,22 @@ export default function TokenCandlestickChart({
     el.addEventListener("wheel", markUser, { passive: true });
     const fitPlot = () => {
       const points = candlesSolRef.current.length;
-      if (points < 1 || userMoved) return;
-      // A handful of prints stay at the default bar width and leave a blank
-      // band on either side. Pin the range so the line uses the whole plot.
+      if (points < 1) return;
+      // A later backfill adds prints. Refit when the count changes so a
+      // two-point stretch cannot hide the rest of the curve.
+      if (userMoved && points === fittedCount) return;
       const plot = Math.max(chart.timeScale().width(), 1);
-      const spacing = Math.max(6, Math.min(plot / Math.max(points, 1), plot * 0.85));
+      const spacing = Math.max(3, Math.min(plot / points, 32));
       chart.timeScale().applyOptions({
         barSpacing: spacing,
         minBarSpacing: 0.5,
         rightOffset: 0,
       });
-      chart.timeScale().scrollToPosition(0, false);
+      chart.timeScale().setVisibleLogicalRange({
+        from: 0,
+        to: Math.max(points - 1, 1),
+      });
+      fittedCount = points;
     };
     fitPlotRef.current = fitPlot;
     applyAreaSeries(chart, metricRef.current);
@@ -523,13 +523,11 @@ export default function TokenCandlestickChart({
   // the tip must still equal header mcap.
   const headlineValue =
     metric === "mcap"
-      ? liveMarketCapUsd != null && liveMarketCapUsd > 0
-        ? liveMarketCapUsd
-        : supply > 0 && livePriceSol != null && livePriceSol > 0
-          ? scalePoint(livePriceSol, "mcap", solUsdRate, supply)
-          : supply > 0
-            ? lastClose
-            : null
+      ? supply > 0 && livePriceSol != null && livePriceSol > 0
+        ? scalePoint(livePriceSol, "mcap", solUsdRate, supply)
+        : supply > 0
+          ? lastClose
+          : null
       : livePriceSol != null && livePriceSol > 0
         ? scalePoint(livePriceSol, "price", solUsdRate, supply)
         : lastClose;
