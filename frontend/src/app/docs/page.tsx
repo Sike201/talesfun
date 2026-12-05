@@ -437,30 +437,42 @@ export default function DocsPage() {
               </li>
               <li>
                 <span className="text-[color:var(--op-short)]">Short</span> —
-                deposit / post margin, borrow the token, swap to SOL, hold SOL
-                as collateral.
+                deposit the token, borrow more of it, swap to SOL, hold SOL as
+                collateral.
               </li>
             </Ul>
             <P>
               Positions are <strong className="font-medium text-white/70">isolated</strong>
-              : the most you can lose is the margin in that position. Max
-              leverage is capped by pool depth, borrow headroom, and Omnipair’s
-              impact-aware collateral rules — the slider shows what this deposit
-              can actually clear on the live curve.
+              : the most you can lose is the margin in that position. The
+              slider is the multiple this deposit can open on this pool. A
+              larger deposit clears a lower multiple, because the borrow has to
+              fit the cash in the market and the fill has to clear initial
+              margin.
             </P>
+            <P>
+              The pool keeps two prices. The spot on the chart is the price a
+              swap would print right now. A new long or short is marked at the
+              pool&apos;s risk price, an EMA that can sit well below that spot
+              on a thin market. The slider uses the risk price, the pool&apos;s
+              swap fee, and the market&apos;s settlement buffer. The token
+              amount next to it is the swap the pool will fill. Confirming in
+              the wallet sends that same multiple — it is not lowered after you
+              sign.
+            </P>
+            <Callout>
+              If the risk price is far under the spot, max leverage looks low
+              even when the chart price is higher. That is the pool refusing
+              the extra borrow, not a display cap.
+            </Callout>
 
             <H3>Borrow</H3>
             <P>
-              Deposit one side of the pair as collateral and borrow the other
-              (for example: post tokens, borrow SOL) without opening a
-              directional leverage ticket. LTV is bounded by the market’s
-              liquidation threshold; stay healthy or add collateral.
+              The trade panel is Swap and Leverage. A standalone borrow — post
+              one side, borrow the other, with no directional ticket — is a
+              different Dusk account. If you already have one, it shows under
+              Positions and closes on its own. Closing a long does not repay
+              it.
             </P>
-            <Callout>
-              Leverage debt and public borrow are separate account shapes on
-              Dusk. Closing a long does not silently repay a borrow on the same
-              wallet, and the UI keeps those positions distinct.
-            </Callout>
 
             <H2 id="positions">Positions & risk</H2>
             <Ul>
@@ -478,8 +490,8 @@ export default function DocsPage() {
                 short interval for markets opened through this site.
               </li>
               <li>
-                Health is pool-native — what your collateral would actually sell
-                for in the market — not an off-chain mark price.
+                Health is pool-native. Collateral is valued at the market&apos;s
+                risk price, which can differ from the last swap print.
               </li>
             </Ul>
 
@@ -516,7 +528,7 @@ export default function DocsPage() {
                 },
                 {
                   label: "Tales overlay",
-                  value: `${PLATFORM_FEE_PCT_LABEL} on site-built post-pool trades`,
+                  value: `${PLATFORM_FEE_PCT_LABEL} of the SOL side on site-built pool trades`,
                 },
                 {
                   label: "Creator curve royalty",
@@ -525,10 +537,19 @@ export default function DocsPage() {
               ]}
             />
             <P>
-              The Tales overlay is a client SOL transfer on transactions this
-              site builds after the pool is open. It is not charged on the
-              bonding curve. A wallet that calls Omnipair directly does not pay
-              it.
+              The Tales overlay is a SOL transfer added to transactions this
+              site builds after the pool is open. Buys pay it on the SOL you
+              spend. Sells pay it on the SOL you receive. Opening or closing
+              leverage pays it on the SOL margin or the SOL left after
+              repayment. It sits on top of the Dusk swap fee, and it is not
+              charged on the bonding curve. A wallet that calls Omnipair
+              directly does not pay it.
+            </P>
+            <P>
+              Market cap on the site is the live price times the full{" "}
+              {FIXED_SUPPLY.toLocaleString()} supply. On a bonding curve that
+              price is the curve&apos;s virtual reserves. After graduation it is
+              the Dusk spot.
             </P>
 
             <H2 id="networks">Networks & programs</H2>
@@ -602,8 +623,8 @@ export default function DocsPage() {
             </P>
             <H3>Can I short before graduation?</H3>
             <P>
-              No. Bonding is buy/sell only. Long, short, and borrow unlock after
-              the Dusk market is open.
+              No. Bonding is buy/sell only. Long and short unlock after the Dusk
+              market is open.
             </P>
             <H3>Who opens the Omnipair market?</H3>
             <P>
