@@ -1,17 +1,13 @@
 import { PublicKey } from "@solana/web3.js";
-import { readDirectoryChainRows } from "@/lib/curveSpots";
-import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
+import { directoryVaultSpots, readDirectoryChainRows } from "@/lib/curveSpots";
 import { supabase } from "@/lib/supabase";
 import { supabaseAdmin } from "@/lib/supabase-server";
-import { getServerConnection } from "@/lib/serverConnection";
 import { publicCache } from "@/lib/readCache";
 import { fetchSolUsdFromDexscreener } from "@/lib/dexscreener-sol-usd";
-import { fdvUsd, headlineSpotSol } from "@/lib/directoryMcap";
+import { fdvUsd } from "@/lib/directoryMcap";
 
 export const dynamic = "force-dynamic";
 
-/** A few at a time. The RPC gateway still serializes the upstream calls. */
-const SPOT_CONCURRENCY = 3;
 const DEFAULT_PK = PublicKey.default.toBase58();
 /** Same window as the homepage token list. */
 const MAX_SPOTS = 200;
@@ -21,90 +17,67 @@ const SPOTS_TTL_MS = 15_000;
 let spotsCache: { at: number; body: unknown } | null = null;
 let spotsFlight: Promise<unknown> | null = null;
 
-function rpcConnection() {
-  return getServerConnection();
-}
-
 /**
  * GET /api/directory/spots
- * Live headline spot for every directory mint.
- * Pool addresses are read from the token account. Supabase `gamm_pool` is
- * often still null after graduation, and the stored price is the old curve.
+ * Live vault spot for directory mints. Pool addresses already stored in
+ * Supabase skip the token-account scan. Vault balances are one batched read.
  */
 async function loadSpots() {
   try {
-    const connection = rpcConnection();
+    const solUsdPromise = fetchSolUsdFromDexscreener().catch(() => null);
     const sbRes = await supabase
       .from("tokens")
       .select("mint, gamm_pool, phase")
       .order("created_at", { ascending: false })
       .limit(MAX_SPOTS);
 
-    const dbPoolByMint = new Map<string, string>();
-    const mints: string[] = [];
+    const listed: { mint: string; gammPool: string; phase: string }[] = [];
     for (const row of sbRes.data ?? []) {
-      const m = typeof row.mint === "string" ? row.mint.trim() : "";
-      if (!m) continue;
-      mints.push(m);
-      const p = typeof row.gamm_pool === "string" ? row.gamm_pool.trim() : "";
-      if (p && p !== DEFAULT_PK) dbPoolByMint.set(m, p);
+      const mint = typeof row.mint === "string" ? row.mint.trim() : "";
+      if (!mint) continue;
+      const pool = typeof row.gamm_pool === "string" ? row.gamm_pool.trim() : "";
+      listed.push({
+        mint,
+        gammPool: pool && pool !== DEFAULT_PK ? pool : "",
+        phase: typeof row.phase === "string" ? row.phase : "bonding",
+      });
     }
 
+    // Only accounts with no saved pool need a chain read. A saved pool is
+    // enough to derive the vaults.
+    const missingPool = listed.filter((row) => !row.gammPool).map((row) => row.mint);
     let chainRows: Awaited<ReturnType<typeof readDirectoryChainRows>> = [];
-    try {
-      chainRows = await readDirectoryChainRows(mints);
-    } catch (chainError) {
-      console.error("[directory/spots] chain read failed", chainError);
+    if (missingPool.length > 0) {
+      try {
+        chainRows = await readDirectoryChainRows(missingPool);
+      } catch (chainError) {
+        console.error("[directory/spots] chain read failed", chainError);
+      }
     }
     const chainByMint = new Map(chainRows.map((row) => [row.mint, row]));
 
     const poolTargets: { mint: string; gammPool: string }[] = [];
     const byMint: Record<string, number> = {};
-    for (const mint of mints) {
-      const chain = chainByMint.get(mint);
-      const pool = chain?.gammPool || dbPoolByMint.get(mint) || "";
-      const graduated = chain ? chain.phase === "graduated" : !!pool;
-      if (graduated && pool) {
-        poolTargets.push({ mint, gammPool: pool });
+    for (const row of listed) {
+      const chain = chainByMint.get(row.mint);
+      const pool = chain?.gammPool || row.gammPool;
+      if (pool) {
+        poolTargets.push({ mint: row.mint, gammPool: pool });
         continue;
       }
-      if (chain && chain.curveSpot > 0) byMint[mint] = chain.curveSpot;
-    }
-
-    let cursor = 0;
-
-    async function worker() {
-      while (cursor < poolTargets.length) {
-        const idx = cursor++;
-        const row = poolTargets[idx]!;
-        try {
-          const res = await fetchOmnipairPoolSnapshot(
-            connection,
-            row.gammPool,
-            row.mint,
-            null
-          );
-          const spot = res.ok ? headlineSpotSol(res.data) : 0;
-          if (spot > 0) byMint[row.mint] = spot;
-        } catch {
-          // skip mint
-        }
+      if (chain && chain.phase !== "graduated" && chain.curveSpot > 0) {
+        byMint[row.mint] = chain.curveSpot;
       }
     }
 
-    await Promise.all(
-      Array.from(
-        { length: Math.min(SPOT_CONCURRENCY, Math.max(poolTargets.length, 1)) },
-        () => worker()
-      )
-    );
-
-    let solUsd: number | null = null;
+    let vaultSpots = new Map<string, number>();
     try {
-      solUsd = await fetchSolUsdFromDexscreener();
-    } catch {
-      solUsd = null;
+      vaultSpots = await directoryVaultSpots(poolTargets);
+    } catch (error) {
+      console.error("[directory/spots] vault read failed", error);
     }
+    for (const [mint, spot] of vaultSpots) byMint[mint] = spot;
+    const solUsd = await solUsdPromise;
     const mcapUsdByMint: Record<string, number> = {};
     if (solUsd != null && solUsd > 0) {
       for (const [mint, spot] of Object.entries(byMint)) {

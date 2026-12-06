@@ -2,13 +2,12 @@ import { NextRequest } from "next/server";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
-import { mintsOnThisCluster } from "@/lib/clusterMints";
 import { publicCache, readThrough } from "@/lib/readCache";
 import { tokenListedForDirectory, walletCanLaunch } from "@/lib/launchAllowlist";
 import { supabase } from "@/lib/supabase";
 import { supabaseAdmin } from "@/lib/supabase-server";
 import { tokenIndexRowFromChain } from "@/lib/tokenIndexWrite";
-import { curveSpotsForMints } from "@/lib/curveSpots";
+import { readDirectoryChainRows } from "@/lib/curveSpots";
 
 // GET /api/tokens — list all tokens, filterable by ?phase=bonding|graduated
 export async function GET(request: NextRequest) {
@@ -63,36 +62,34 @@ async function loadTokenList(
     }
 
     const rows = data ?? [];
-    let onCluster: Set<string>;
+    // One account read covers both "is this mint on this cluster?" and the
+    // bonding curve spot. Those used to be two round trips before the grid painted.
+    let chain: Awaited<ReturnType<typeof readDirectoryChainRows>>;
     try {
-      onCluster = await mintsOnThisCluster(
+      chain = await readDirectoryChainRows(
         rows.map((row) => (typeof row.mint === "string" ? row.mint : ""))
       );
     } catch (chainError) {
-      console.error("[tokens] cluster filter failed", chainError);
+      console.error("[tokens] chain read failed", chainError);
       return [];
     }
+    const byMint = new Map(chain.map((row) => [row.mint, row]));
 
     const listed = rows.filter(
       (row) =>
-        onCluster.has(row.mint) &&
+        byMint.has(row.mint) &&
         tokenListedForDirectory(typeof row.creator === "string" ? row.creator : "")
     );
-    // Bonding market cap uses the live curve, same ratio as the token page.
-    // The DB virtual columns are still the schema defaults and price a 30 SOL book.
-    let spots = new Map<string, number>();
-    try {
-      spots = await curveSpotsForMints(
-        listed
-          .filter((row) => row.phase !== "graduated")
-          .map((row) => (typeof row.mint === "string" ? row.mint : ""))
-      );
-    } catch (chainError) {
-      console.error("[tokens] curve spots failed", chainError);
-    }
     return listed.map((row) => {
-      const spot = typeof row.mint === "string" ? spots.get(row.mint) : undefined;
-      return spot != null && spot > 0 ? { ...row, curve_price: spot } : row;
+      const onChain = typeof row.mint === "string" ? byMint.get(row.mint) : undefined;
+      if (
+        onChain &&
+        onChain.phase !== "graduated" &&
+        onChain.curveSpot > 0
+      ) {
+        return { ...row, curve_price: onChain.curveSpot };
+      }
+      return row;
     });
   } catch (error) {
     console.error("[tokens] list failed", error);

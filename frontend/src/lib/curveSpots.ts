@@ -1,4 +1,5 @@
 import { PublicKey } from "@solana/web3.js";
+import { NATIVE_MINT } from "@solana/spl-token";
 import {
   chainPhaseLabelFromTokenState,
   getReadOnlyProgram,
@@ -6,6 +7,7 @@ import {
 } from "@/lib/program";
 import { getServerConnection } from "@/lib/serverConnection";
 import { spotFromVirtualReserves } from "@/lib/directoryMcap";
+import { duskProgramPubkey } from "@/lib/duskProgramId";
 
 const DEFAULT_POOL = PublicKey.default.toBase58();
 
@@ -80,6 +82,70 @@ export async function readDirectoryChainRows(
  * Live bonding-curve spot (SOL per UI token) for a set of mints.
  * Graduated accounts are skipped — those market caps come from the pool.
  */
+const RESERVE_VAULT_SEED = Buffer.from("market_reserve");
+
+function reserveVault(market: PublicKey, mint: PublicKey): PublicKey {
+  return PublicKey.findProgramAddressSync(
+    [RESERVE_VAULT_SEED, market.toBuffer(), mint.toBuffer()],
+    duskProgramPubkey()
+  )[0];
+}
+
+function readU64LE(data: Uint8Array, offset: number): bigint {
+  let value = BigInt(0);
+  for (let i = 7; i >= 0; i--) {
+    value = value * BigInt(256) + BigInt(data[offset + i] ?? 0);
+  }
+  return value;
+}
+
+/**
+ * Vault spot for graduated markets. One batched account read.
+ * Both reserves are 9-decimal, so raw SOL / raw token is SOL per UI token.
+ * This is the same ratio as the pool snapshot's vault price, without the
+ * market decode and mark preview that were making the homepage wait.
+ */
+export async function directoryVaultSpots(
+  targets: { mint: string; gammPool: string }[]
+): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const rows: { mint: string; solVault: PublicKey; tokVault: PublicKey }[] = [];
+  for (const target of targets) {
+    try {
+      const market = new PublicKey(target.gammPool);
+      const project = new PublicKey(target.mint);
+      rows.push({
+        mint: target.mint,
+        solVault: reserveVault(market, NATIVE_MINT),
+        tokVault: reserveVault(market, project),
+      });
+    } catch {
+      /* skip a bad address */
+    }
+  }
+  if (rows.length === 0) return out;
+
+  const connection = getServerConnection();
+  const keys = rows.flatMap((row) => [row.solVault, row.tokVault]);
+  const infos: Awaited<ReturnType<typeof connection.getMultipleAccountsInfo>> = [];
+  for (let i = 0; i < keys.length; i += 100) {
+    const chunk = await connection.getMultipleAccountsInfo(keys.slice(i, i + 100));
+    infos.push(...chunk);
+  }
+
+  rows.forEach((row, i) => {
+    const solInfo = infos[i * 2]?.data;
+    const tokInfo = infos[i * 2 + 1]?.data;
+    if (!solInfo || solInfo.length < 72 || !tokInfo || tokInfo.length < 72) return;
+    const sol = readU64LE(solInfo, 64);
+    const tok = readU64LE(tokInfo, 64);
+    if (sol <= BigInt(0) || tok <= BigInt(0)) return;
+    const spot = Number(sol) / Number(tok);
+    if (Number.isFinite(spot) && spot > 0) out.set(row.mint, spot);
+  });
+  return out;
+}
+
 export async function curveSpotsForMints(
   mints: string[]
 ): Promise<Map<string, number>> {

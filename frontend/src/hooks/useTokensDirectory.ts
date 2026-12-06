@@ -28,6 +28,32 @@ function bondingProgressPct(t: Token): number {
   return (t.solRaised / t.targetSOL) * 100;
 }
 
+const DEFAULT_POOL = "11111111111111111111111111111111";
+
+function hasLinkedPool(token: Token): boolean {
+  const pool = token.gammPool?.trim();
+  return !!pool && pool !== DEFAULT_POOL;
+}
+
+/**
+ * Live spots replace the card price. A graduated token with no pool address
+ * and no live spot must not keep the frozen bonding price.
+ */
+function applyDirectorySpots(
+  tokens: Token[],
+  spotByMint: Record<string, number>,
+  su: number | undefined
+): Token[] {
+  return applySpotMapToTokens(tokens, spotByMint, su).map((token) => {
+    const live = spotByMint[token.mint];
+    if (live != null && live > 0) return token;
+    if (token.phase === "graduated" && !hasLinkedPool(token)) {
+      return applyTokenMarketCapUsd({ ...token, currentPrice: 0 }, su);
+    }
+    return token;
+  });
+}
+
 function lastTradeMs(
   mint: string,
   lastTradeByMint: Record<string, { timestamp: string }>
@@ -186,25 +212,14 @@ export function useTokensDirectory() {
                 .then(r => (r.ok ? r.json() : {}))
                 .catch(() => ({}))
             : Promise.resolve({});
-        // Wait for the token index, SOL/USD, and live graduated spots together
-        // so the first paint is not a stale bonding-curve market cap.
-        const [solUsdJson, sbJson, spotsJson] = await Promise.all([
-          solUsdPromise,
-          sbPromise,
-          spotsPromise,
-        ]);
+        // Paint the index as soon as the token list is back. Live vault
+        // spots fill in after that — they used to hold the whole grid.
+        const [solUsdJson, sbJson] = await Promise.all([solUsdPromise, sbPromise]);
         if (cancelled) return;
 
         let su: number | undefined;
         if (typeof solUsdJson.solUsd === "number" && solUsdJson.solUsd > 0) {
           su = solUsdJson.solUsd;
-        }
-        if (
-          !(su != null && su > 0) &&
-          typeof spotsJson?.solUsd === "number" &&
-          spotsJson.solUsd > 0
-        ) {
-          su = spotsJson.solUsd;
         }
         setSolUsd(su ?? null);
 
@@ -212,20 +227,7 @@ export function useTokensDirectory() {
         const quick = supabaseRowsToTokens(sbRows, su).filter(
           t => !isDemoMarketMint(t.mint) && tokenListedForDirectory(t.creator)
         );
-        const serverSpotByMint =
-          spotsJson?.byMint && typeof spotsJson.byMint === "object"
-            ? (spotsJson.byMint as Record<string, number>)
-            : {};
-        const priced = applySpotMapToTokens(quick, serverSpotByMint, su).map(
-          t => {
-            // A graduated card with no live pool spot must not keep the
-            // frozen bonding price stored in Supabase.
-            if (t.phase === "graduated" && !(serverSpotByMint[t.mint] > 0)) {
-              return applyTokenMarketCapUsd({ ...t, currentPrice: 0 }, su);
-            }
-            return t;
-          }
-        );
+        const firstPaint = applyDirectorySpots(quick, {}, su);
 
         const localRecent = readLocalTradeActivity();
         const mergedRecent: Record<string, { timestamp: string }> = {};
@@ -263,7 +265,7 @@ export function useTokensDirectory() {
         );
 
         let volCache: Record<string, string> = {};
-        const chainBacked = Object.keys(serverSpotByMint).length > 0;
+        let chainBacked = false;
         const writeCache = (toks: Token[], vol?: Record<string, string>) => {
           if (vol) volCache = vol;
           setExploreListCache({
@@ -274,10 +276,32 @@ export function useTokensDirectory() {
             chainBacked,
           });
         };
-        let merged = priced;
-        setTokens(priced);
+        let merged = firstPaint;
+        setTokens(firstPaint);
         setRankingReady(true);
-        writeCache(priced);
+        writeCache(firstPaint);
+
+        const spotsJson = await spotsPromise;
+        if (cancelled) return;
+        if (
+          !(su != null && su > 0) &&
+          typeof spotsJson?.solUsd === "number" &&
+          spotsJson.solUsd > 0
+        ) {
+          su = spotsJson.solUsd;
+          setSolUsd(spotsJson.solUsd);
+        }
+        const serverSpotByMint =
+          spotsJson?.byMint && typeof spotsJson.byMint === "object"
+            ? (spotsJson.byMint as Record<string, number>)
+            : {};
+        chainBacked = Object.keys(serverSpotByMint).length > 0;
+        setTokens(prev => {
+          const base = prev?.length ? prev : firstPaint;
+          merged = applyDirectorySpots(base, serverSpotByMint, su);
+          writeCache(merged);
+          return merged;
+        });
 
         void enrichTokensWithMetadata(merged, null)
           .then(withMeta => {
