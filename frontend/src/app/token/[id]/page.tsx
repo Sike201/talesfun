@@ -513,6 +513,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
   const {
     snapshot: omnipairSnapshot,
     error: omnipairPoolError,
+    quoted: omnipairQuoted,
   } = useOmnipairPoolState({
     pairAddress: token?.gammPool,
     projectMint: token?.mint,
@@ -1167,7 +1168,12 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
               mint={token.mint}
               ticker={token.ticker}
               solUsd={solUsd}
-              livePriceSol={displayPriceSol > 0 ? displayPriceSol : null}
+              livePriceSol={
+                omnipairQuoted && omnipairSpotLive
+                  ? headlineSpotSol(omnipairSnapshot)
+                  : null
+              }
+              awaitLivePrice={omnipairPoolLive && !omnipairQuoted}
               totalSupply={displaySupplyUi > 0 ? displaySupplyUi : null}
               liveMarketCapUsd={
                 displayMarketCapUsd > 0 ? displayMarketCapUsd : null

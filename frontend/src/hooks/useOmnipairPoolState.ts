@@ -11,6 +11,8 @@ export type UseOmnipairPoolStateResult = {
   snapshot: OmnipairPoolSnapshot | null;
   loading: boolean;
   error: string | null;
+  /** True after the first network read for this pair. Session cache can paint the header sooner. */
+  quoted: boolean;
   refresh: () => Promise<void>;
 };
 
@@ -25,7 +27,9 @@ export function useOmnipairPoolState(params: {
   const [snapshot, setSnapshot] = useState<OmnipairPoolSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [quoted, setQuoted] = useState(false);
   const mounted = useRef(true);
+  const quoteGen = useRef(0);
   const snapshotRef = useRef<OmnipairPoolSnapshot | null>(null);
   snapshotRef.current = snapshot;
 
@@ -40,11 +44,13 @@ export function useOmnipairPoolState(params: {
       setLoading(false);
       return;
     }
+    const gen = quoteGen.current;
     if (!snapshotRef.current) setLoading(true);
     setError(null);
     try {
       const res = await fetch(
-        `/api/markets/pool?pair=${encodeURIComponent(pairAddress)}&mint=${encodeURIComponent(projectMint)}${fresh ? "&fresh=1" : ""}`
+        `/api/markets/pool?pair=${encodeURIComponent(pairAddress)}&mint=${encodeURIComponent(projectMint)}${fresh ? "&fresh=1" : ""}`,
+        { cache: "no-store" }
       );
       const body = (await res.json()) as {
         ok?: boolean;
@@ -69,6 +75,7 @@ export function useOmnipairPoolState(params: {
       setError(error instanceof Error ? error.message : "Pool unavailable");
     }
     setLoading(false);
+    if (mounted.current && gen === quoteGen.current) setQuoted(true);
   }, [enabled, pairAddress, projectMint]);
 
   useEffect(() => {
@@ -79,6 +86,8 @@ export function useOmnipairPoolState(params: {
   }, []);
 
   useLayoutEffect(() => {
+    quoteGen.current += 1;
+    setQuoted(false);
     if (!pairAddress || !projectMint) return;
     const cached = readCachedPool(pairAddress, projectMint);
     if (cached) {
@@ -117,5 +126,5 @@ export function useOmnipairPoolState(params: {
     return () => window.removeEventListener("tales:trade-complete", onTrade);
   }, [refresh]);
 
-  return { snapshot, loading, error, refresh };
+  return { snapshot, loading, error, quoted, refresh };
 }

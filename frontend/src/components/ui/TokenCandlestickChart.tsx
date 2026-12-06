@@ -63,6 +63,7 @@ export default function TokenCandlestickChart({
   ticker,
   solUsd,
   livePriceSol = null,
+  awaitLivePrice = false,
   totalSupply = null,
   /** Pin mcap headline to the same USD figure as the token stat strip. */
   liveMarketCapUsd: _liveMarketCapUsd = null,
@@ -71,8 +72,10 @@ export default function TokenCandlestickChart({
   mint: string;
   ticker?: string;
   solUsd?: number | null;
-  /** Live curve / Omnipair mid (SOL per token) — pins chart tip + headline to current spot. */
+  /** Live curve / vault spot (SOL per token). The first drawn tip uses this, not the last trade. */
   livePriceSol?: number | null;
+  /** Keep the loading veil up until `livePriceSol` arrives, instead of flashing the last trade. */
+  awaitLivePrice?: boolean;
   /** Launch supply (UI units) for market-cap mode — pass 1B FDV, not post-burn mint. */
   totalSupply?: number | null;
   liveMarketCapUsd?: number | null;
@@ -89,8 +92,16 @@ export default function TokenCandlestickChart({
     async () => {}
   );
   const candlesSolRef = useRef<CandleOHLC[]>([]);
+  /** Trade candles only. The live tip is applied at paint time so a late quote cannot leave the last trade on screen. */
+  const historyRef = useRef<CandleOHLC[]>([]);
   const livePriceRef = useRef(livePriceSol);
   livePriceRef.current = livePriceSol;
+  const awaitLiveRef = useRef(awaitLivePrice);
+  awaitLiveRef.current = awaitLivePrice;
+  const loadSeqRef = useRef(0);
+  const revealedRef = useRef(false);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const commitSeriesRef = useRef<(opts?: { fit?: boolean }) => void>(() => {});
   const effectiveIntervalRef = useRef<CandleInterval>("5m");
   const autoActiveRef = useRef(false);
   const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -212,11 +223,66 @@ export default function TokenCandlestickChart({
     areaRef.current.setData(points);
   }, [scalePoint]);
 
+  const clearHold = useCallback(() => {
+    if (holdTimerRef.current) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+  }, []);
+
+  /** Paint trade history with the quote that is current right now, not the one from when the fetch started. */
+  const commitSeries = useCallback(
+    (opts?: { fit?: boolean }) => {
+      const spot = livePriceRef.current;
+      const history = historyRef.current;
+      candlesSolRef.current =
+        spot != null && spot > 0
+          ? mergeLiveSpotIntoCandles(history, spot, effectiveIntervalRef.current)
+          : history;
+      pushCandlesToSeries();
+      if (opts?.fit !== false) fitPlotRef.current();
+      revealedRef.current = history.length > 0 || (spot != null && spot > 0);
+    },
+    [pushCandlesToSeries]
+  );
+  commitSeriesRef.current = commitSeries;
+
+  const publishSeries = useCallback(
+    (opts?: { silent?: boolean }) => {
+      const spot = livePriceRef.current;
+      const hasSpot = spot != null && spot > 0;
+      if (!hasSpot && historyRef.current.length > 0) {
+        if (awaitLiveRef.current) return;
+        // No live quote yet. Keep the veil for the first paint, then follow new trades.
+        if (opts?.silent) {
+          if (!revealedRef.current) return;
+          commitSeries({ fit: false });
+          return;
+        }
+        clearHold();
+        holdTimerRef.current = setTimeout(() => {
+          holdTimerRef.current = null;
+          if (awaitLiveRef.current && !(livePriceRef.current != null && livePriceRef.current > 0)) {
+            return;
+          }
+          commitSeries({ fit: true });
+          setLoading(false);
+        }, 1500);
+        return;
+      }
+      clearHold();
+      commitSeries({ fit: !opts?.silent || !revealedRef.current });
+      setLoading(false);
+    },
+    [clearHold, commitSeries]
+  );
+
   const load = useCallback(
     async (mode: "manual" | "auto", opts?: { silent?: boolean }) => {
       const chart = chartRef.current;
       if (!chart) return;
       const silent = opts?.silent === true;
+      const seq = ++loadSeqRef.current;
       if (!silent) {
         setLoading(true);
         setError(null);
@@ -226,11 +292,12 @@ export default function TokenCandlestickChart({
           mode === "auto"
             ? `/api/candles?mint=${encodeURIComponent(mint)}&auto=1`
             : `/api/candles?mint=${encodeURIComponent(mint)}&interval=${interval}`;
-        const res = await fetch(url);
+        const res = await fetch(url, { cache: "no-store" });
         const body = (await res.json()) as CandlesResponse & {
           error?: string;
           unavailable?: boolean;
         };
+        if (seq !== loadSeqRef.current) return;
         if (!res.ok && body.unavailable !== true) {
           throw new Error(body.error || `HTTP ${res.status}`);
         }
@@ -257,28 +324,19 @@ export default function TokenCandlestickChart({
           close: c.close,
           volume_sol: c.volume_sol ?? 0,
         }));
+        if (seq !== loadSeqRef.current) return;
         effectiveIntervalRef.current = effectiveInterval;
-        if (livePriceSol != null && livePriceSol > 0) {
-          mapped = mergeLiveSpotIntoCandles(
-            mapped,
-            livePriceSol,
-            effectiveInterval
-          );
-        }
-        candlesSolRef.current = mapped;
-        pushCandlesToSeries();
-        fitPlotRef.current();
+        historyRef.current = mapped;
+        publishSeries({ silent });
       } catch (e) {
+        if (seq !== loadSeqRef.current) return;
         if (!silent) {
           setError(e instanceof Error ? e.message : "Failed to load chart");
-        }
-      } finally {
-        if (!silent) {
           setLoading(false);
         }
       }
     },
-    [mint, interval, livePriceSol, pushCandlesToSeries]
+    [mint, interval, publishSeries]
   );
 
   loadRef.current = load;
@@ -298,17 +356,28 @@ export default function TokenCandlestickChart({
     return () => window.clearInterval(id);
   }, [mint]);
 
-  // Bonding charts follow the curve quote. A graduated chart follows the pool price.
+  // Quote arrived after the candles. Pin the tip before the veil drops so the
+  // last trade is never the first thing on screen.
   useEffect(() => {
     if (!(livePriceSol != null && livePriceSol > 0)) return;
     if (!chartRef.current) return;
-    candlesSolRef.current = mergeLiveSpotIntoCandles(
-      candlesSolRef.current,
-      livePriceSol,
-      effectiveIntervalRef.current
-    );
-    pushCandlesToSeries();
-  }, [livePriceSol, pushCandlesToSeries]);
+    if (historyRef.current.length === 0 && !revealedRef.current) return;
+    clearHold();
+    const first = !revealedRef.current;
+    commitSeries({ fit: first });
+    setLoading(false);
+  }, [livePriceSol, commitSeries, clearHold]);
+
+  useEffect(() => {
+    if (awaitLivePrice) return;
+    if (!chartRef.current) return;
+    if (revealedRef.current) return;
+    if (historyRef.current.length === 0) return;
+    if (livePriceRef.current != null && livePriceRef.current > 0) return;
+    clearHold();
+    commitSeries({ fit: true });
+    setLoading(false);
+  }, [awaitLivePrice, commitSeries, clearHold]);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -391,7 +460,6 @@ export default function TokenCandlestickChart({
     };
     fitPlotRef.current = fitPlot;
     applyAreaSeries(chart, metricRef.current);
-    void loadRef.current("manual");
 
     const ro = new ResizeObserver(() => {
       if (!wrapRef.current) return;
@@ -424,6 +492,14 @@ export default function TokenCandlestickChart({
       chart.remove();
       chartRef.current = null;
       areaRef.current = null;
+      loadSeqRef.current += 1;
+      historyRef.current = [];
+      candlesSolRef.current = [];
+      revealedRef.current = false;
+      if (holdTimerRef.current) {
+        clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
     };
   }, [mint, applyAreaSeries]);
 
@@ -469,7 +545,7 @@ export default function TokenCandlestickChart({
 
       if (hasTick) {
         const iv = effectiveIntervalRef.current;
-        const prev = candlesSolRef.current;
+        const prev = historyRef.current;
         const merged = mergeTradeIntoCandles(
           prev,
           {
@@ -485,20 +561,19 @@ export default function TokenCandlestickChart({
           return;
         }
 
-        candlesSolRef.current = merged;
-        const last = merged[merged.length - 1]!;
-        const value = scalePoint(
-          last.close,
-          metricRef.current,
-          solUsdRateRef.current,
-          supplyRef.current
-        );
-
-        areaRef.current?.update({
-          time: last.time as UTCTimestamp,
-          value,
-        });
-        setLastClose(value);
+        historyRef.current = merged;
+        commitSeriesRef.current({ fit: false });
+        const last = candlesSolRef.current[candlesSolRef.current.length - 1];
+        if (last) {
+          setLastClose(
+            scalePoint(
+              last.close,
+              metricRef.current,
+              solUsdRateRef.current,
+              supplyRef.current
+            )
+          );
+        }
 
         if (reconcileTimerRef.current) clearTimeout(reconcileTimerRef.current);
         reconcileTimerRef.current = setTimeout(() => {
