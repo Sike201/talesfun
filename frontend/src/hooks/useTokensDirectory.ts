@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { applyTokenMarketCapUsd, hasRealOmnipairPoolOnChain } from "@/lib/program";
+import { applyTokenMarketCapUsd } from "@/lib/program";
 import { enrichTokensWithMetadata } from "@/lib/metadata";
 import { applySpotMapToTokens } from "@/lib/directoryTokens";
 import {
@@ -218,11 +218,9 @@ export function useTokensDirectory() {
             : {};
         const priced = applySpotMapToTokens(quick, serverSpotByMint, su).map(
           t => {
-            // Linked pool without a live spot: hide the wrong bonding FDV.
-            if (
-              hasRealOmnipairPoolOnChain(t) &&
-              !(serverSpotByMint[t.mint] > 0)
-            ) {
+            // A graduated card with no live pool spot must not keep the
+            // frozen bonding price stored in Supabase.
+            if (t.phase === "graduated" && !(serverSpotByMint[t.mint] > 0)) {
               return applyTokenMarketCapUsd({ ...t, currentPrice: 0 }, su);
             }
             return t;
@@ -265,7 +263,7 @@ export function useTokensDirectory() {
         );
 
         let volCache: Record<string, string> = {};
-        let chainBacked = Object.keys(serverSpotByMint).length > 0;
+        const chainBacked = Object.keys(serverSpotByMint).length > 0;
         const writeCache = (toks: Token[], vol?: Record<string, string>) => {
           if (vol) volCache = vol;
           setExploreListCache({

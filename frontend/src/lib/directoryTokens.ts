@@ -9,6 +9,7 @@ import {
   mergeTokenMetadataFromSupabaseRow,
   type SupabaseTokenRow,
 } from "./metadata";
+import { headlineSpotSol } from "./directoryMcap";
 
 /** Headline supply is the 1B launch supply (FDV), not post-burn float. */
 function headlineSupplyUi(a: Token, b?: Token): number {
@@ -176,9 +177,8 @@ export async function fetchDirectoryOmnipairSpots(
           null,
           DIRECTORY_SPOT_TTL_MS
         );
-        if (res.ok && res.data.spotPriceSol > 0) {
-          spotByMint.set(t.mint, res.data.spotPriceSol);
-        }
+        const spot = res.ok ? headlineSpotSol(res.data) : 0;
+        if (spot > 0) spotByMint.set(t.mint, spot);
       } catch {
         // Keep bonding-curve fallback for this mint.
       }

@@ -27,6 +27,22 @@ export function fdvUsd(spotSol: number, solUsd: number): number {
 }
 
 /**
+ * Spot used for the price and market-cap labels.
+ * The vault ratio is the price a swap just moved. Dusk's risk mark can sit
+ * on a round floor well below that, so the headline must not use the mark.
+ */
+export function headlineSpotSol(snapshot: {
+  vaultPriceSol?: number | null;
+  spotPriceSol?: number | null;
+} | null | undefined): number {
+  const vault = snapshot?.vaultPriceSol;
+  if (vault != null && Number.isFinite(vault) && vault > 0) return vault;
+  const mark = snapshot?.spotPriceSol;
+  if (mark != null && Number.isFinite(mark) && mark > 0) return mark;
+  return 0;
+}
+
+/**
  * Recover spot from a stored USD mcap. Always divides by the 1B launch
  * supply so a legacy circulating mcap cannot inflate the landing price.
  */

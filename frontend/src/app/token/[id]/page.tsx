@@ -53,6 +53,7 @@ import { Copy, CheckCircle2 } from "lucide-react";
 import toast from "react-hot-toast";
 import { logTokenStateChainVsSupabase } from "@/lib/debugChainVsSupabase";
 import { logBondingPanelDebug } from "@/lib/bondingCurveQuote";
+import { headlineSpotSol } from "@/lib/directoryMcap";
 import {
   bondingLiquidityUsd,
   graduatedLiquidityUsd,
@@ -993,10 +994,10 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     graduated &&
     omnipairPoolLive &&
     omnipairSnapshot != null &&
-    omnipairSnapshot.spotPriceSol > 0;
-  // Last known spot until the live pool price arrives, then that price.
+    headlineSpotSol(omnipairSnapshot) > 0;
+  // Vault price, same figure as the chart. The risk mark can sit far below it.
   const displayPriceSol = omnipairSpotLive
-    ? omnipairSnapshot!.spotPriceSol
+    ? headlineSpotSol(omnipairSnapshot)
     : token.currentPrice > 0
       ? token.currentPrice
       : 0;
@@ -1166,13 +1167,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
               mint={token.mint}
               ticker={token.ticker}
               solUsd={solUsd}
-              livePriceSol={
-                omnipairSnapshot?.vaultPriceSol && omnipairSnapshot.vaultPriceSol > 0
-                  ? omnipairSnapshot.vaultPriceSol
-                  : displayPriceSol > 0
-                    ? displayPriceSol
-                    : null
-              }
+              livePriceSol={displayPriceSol > 0 ? displayPriceSol : null}
               totalSupply={displaySupplyUi > 0 ? displaySupplyUi : null}
               liveMarketCapUsd={
                 displayMarketCapUsd > 0 ? displayMarketCapUsd : null

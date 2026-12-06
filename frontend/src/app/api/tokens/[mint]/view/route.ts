@@ -10,6 +10,7 @@ import { getServerConnection } from "@/lib/serverConnection";
 import { publicCache } from "@/lib/readCache";
 import { fetchOmnipairPoolSnapshot } from "@/lib/omnipairPoolState";
 import { fetchSolUsdFromDexscreener } from "@/lib/dexscreener-sol-usd";
+import { headlineSpotSol } from "@/lib/directoryMcap";
 import type { Token } from "@/types";
 
 export const dynamic = "force-dynamic";
@@ -45,9 +46,10 @@ async function readChain(mint: string): Promise<Token> {
         token.mint,
         null
       );
-      if (pool.ok && pool.data.spotPriceSol > 0) {
+      const spot = pool.ok ? headlineSpotSol(pool.data) : 0;
+      if (spot > 0) {
         token = applyTokenMarketCapUsd(
-          { ...token, currentPrice: pool.data.spotPriceSol },
+          { ...token, currentPrice: spot },
           solUsd
         );
       }
