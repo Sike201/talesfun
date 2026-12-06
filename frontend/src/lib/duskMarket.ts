@@ -1092,9 +1092,9 @@ async function releaseReserves(
  * creation fee, market-account rent, lookup-table and LP-mint rent, and
  * enough left over to seed the market afterwards.
  */
-const DUSK_MARKET_CREATE_NATIVE_TARGET = 360_000_000n;
+const DUSK_MARKET_CREATE_NATIVE_TARGET = BigInt(360_000_000);
 /** Left after creation so hook accounts, the srLP account, and linking can pay rent. */
-const DUSK_SEED_NATIVE_TARGET = 40_000_000n;
+const DUSK_SEED_NATIVE_TARGET = BigInt(40_000_000);
 
 /**
  * `initialize_market` pulls 0.2 SOL from the payer. Curve fees on a short
