@@ -67,7 +67,6 @@ import {
 } from "@/lib/leverageSizePreview";
 import {
   dismissOpenPosition,
-  effectiveLeverageFromParts,
   listOpenPositions,
   markPositionValueUsd,
   upsertOpenPosition,
@@ -1366,7 +1365,21 @@ function LeveragePanel({
       : 1;
   // This is the multiple the deposit can actually open (round-trip IM).
   // Submit it unchanged — a second haircut made the thumb lie again.
-  const maxLev = clampLeverage(maxLevRaw, maxLevRaw);
+  const maxLevRawClamped = clampLeverage(maxLevRaw, maxLevRaw);
+  const [stableMax, setStableMax] = useState(maxLevRawClamped);
+  const marginKeyRef = useRef(`${direction}|${marginNum}`);
+  useEffect(() => {
+    const key = `${direction}|${marginNum}`;
+    const marginChanged = marginKeyRef.current !== key;
+    marginKeyRef.current = key;
+    setStableMax(prev => {
+      if (marginChanged) return maxLevRawClamped;
+      if (Math.abs(maxLevRawClamped - prev) < 0.15) return prev;
+      return maxLevRawClamped;
+    });
+  }, [maxLevRawClamped, direction, marginNum]);
+  // Pool polls every 2s. A 0.1 wobble was snapping the thumb off 2.6×.
+  const maxLev = stableMax;
   const [leverage, setLeverage] = useState(() =>
     clampLeverage(Math.min(3, maxLev), maxLev)
   );
@@ -1426,13 +1439,6 @@ function LeveragePanel({
           : notionalToken * currentPriceUSD
       : 0;
   const hasSize = sizeNum > 0;
-  /** What the open will actually deliver (may be below the slider if clipped). */
-  const displayLev = clampLeverage(
-    direction === "long"
-      ? (longFlows?.effectiveLeverage ?? lockedLev)
-      : (shortFlows?.effectiveLeverage ?? lockedLev),
-    maxLev
-  );
   const marginValueUsd =
     direction === "long"
       ? marginRequiredSol * usd
@@ -1877,6 +1883,7 @@ function LeveragePanel({
           Boolean(p.positionId)
       );
       const addedToExisting = Boolean(existing?.positionId);
+      let filledLev = levUsed;
       if (existing?.positionId) {
         const added = await sendDuskAddToLeverageTx({
           connection,
@@ -1893,6 +1900,12 @@ function LeveragePanel({
         collateralRaw = added.collateralRaw;
         duskPositionId = added.positionId;
         repaidDebt = Boolean(added.repaidDebt);
+        filledLev = existing.leverage > 0 ? existing.leverage : added.leverage;
+        if (added.leverage + 0.05 < levUsed) {
+          toast(
+            `Added at ${added.leverage.toFixed(1)}x. ${levUsed.toFixed(1)}x would push this pool's price through zero.`
+          );
+        }
       } else {
         const opened = await sendDuskOpenLeverageTx({
           connection,
@@ -1907,6 +1920,13 @@ function LeveragePanel({
         debtRaw = opened.debtRaw;
         collateralRaw = opened.collateralRaw;
         duskPositionId = opened.positionId;
+        filledLev = opened.leverage;
+        if (opened.leverage + 0.05 < levUsed) {
+          setLeverage(opened.leverage);
+          toast(
+            `Opened at ${opened.leverage.toFixed(1)}x. ${levUsed.toFixed(1)}x would push this pool's price through zero.`
+          );
+        }
       }
       const primarySig = sigs[sigs.length - 1] || sigs[0];
       // Combined margin when topping up the same PDA.
@@ -1916,25 +1936,9 @@ function LeveragePanel({
           : addedToExisting
             ? (existing?.marginUi ?? 0) + marginUi
             : marginUi;
-      // Persist effective leverage from live debt / total margin — not the
-      // open multiplier (that stays on-chain after add-margin).
-      let effLev = displayLev;
-      if (debtRaw != null && totalMarginUi > 0) {
-        const debtUi =
-          direction === "long"
-            ? Number(debtRaw) / 1e9
-            : Number(debtRaw) /
-              10 ** (omnipairPoolSnapshot.projectTokenDecimals || 6);
-        if (debtUi >= 0) {
-          effLev = clampLeverage(
-            effectiveLeverageFromParts({
-              marginUi: totalMarginUi,
-              debtUi,
-            }),
-            Math.max(maxLev, 10)
-          );
-        }
-      }
+      // Keep the multiple that was submitted. Recomputing from debt after the
+      // swap marked the position down (2.6× became ~2.1×) and the card flickered.
+      const effLev = filledLev;
       const entrySpotSol = addedToExisting
         ? existing!.entrySpotSol > 0
           ? existing!.entrySpotSol
@@ -2409,7 +2413,7 @@ function LeveragePanel({
                 />
               </span>
               <span className="text-[10px] tabular-nums text-white/35">
-                {hasSize ? `${displayLev.toFixed(1)}x` : "—"}
+                {hasSize ? `${lockedLev.toFixed(1)}x` : "—"}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -2601,9 +2605,9 @@ function LeveragePanel({
                     ? `Add to Long · ${marginRequiredSol.toFixed(4)} SOL`
                     : `Add to Short · ${formatNumberCompact(marginRequiredToken)} ${displayTicker}`
                   : direction === "long"
-                    ? `Long ${displayLev.toFixed(1)}x · ${marginRequiredSol.toFixed(4)} SOL`
-                    : `Short ${displayLev.toFixed(1)}x · ${formatNumberCompact(marginRequiredToken)} ${displayTicker}`
-                : `Open ${displayLev.toFixed(1)}x ${direction === "long" ? "Long" : "Short"}`}
+                    ? `Long ${lockedLev.toFixed(1)}x · ${marginRequiredSol.toFixed(4)} SOL`
+                    : `Short ${lockedLev.toFixed(1)}x · ${formatNumberCompact(marginRequiredToken)} ${displayTicker}`
+                : `Open ${lockedLev.toFixed(1)}x ${direction === "long" ? "Long" : "Short"}`}
           </button>
         )
       ) : (

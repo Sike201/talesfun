@@ -17,7 +17,6 @@ import { cn, formatNumber, formatUSD, shortenAddress, solscanTxUrl } from "@/lib
 import { OmnipairSideCoin } from "@/components/ui/OmnipairSideIcons";
 import {
   dismissOpenPosition,
-  duskMarkLeverage,
   effectiveLeverageFromExposure,
   effectiveLeverageFromParts,
   listOpenPositions,
@@ -544,6 +543,12 @@ export default function TokenPositionsList({
     .map(p => `${p.id}:${p.positionId}:${p.marginUi}:${p.leverage}`)
     .join("|");
 
+  const [quoteTick, setQuoteTick] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setQuoteTick(n => n + 1), 12_000);
+    return () => window.clearInterval(id);
+  }, []);
+
   useEffect(() => {
     const rows = displayTrades.filter(
       p =>
@@ -589,10 +594,10 @@ export default function TokenPositionsList({
       })
     )
       .then(pairs => {
-        if (!cancelled) setDuskQuotes(Object.fromEntries(pairs));
+        if (!cancelled) setDuskQuotes(prev => ({ ...prev, ...Object.fromEntries(pairs) }));
       })
       .catch(() => {
-        if (!cancelled) setDuskQuotes({});
+        /* keep the last quote — clearing it blanks the leverage label */
       });
     return () => {
       cancelled = true;
@@ -601,9 +606,7 @@ export default function TokenPositionsList({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     duskPositionKey,
-    spotSol,
-    usd,
-    supply,
+    quoteTick,
     connectedWallet,
     omnipairPoolSnapshot?.pair?.toBase58?.(),
     connection,
@@ -636,26 +639,17 @@ export default function TokenPositionsList({
         }
         for (const row of result.open) {
           const cur = known.find(p => p.positionId === row.positionId);
-          const markLev = duskMarkLeverage({
-            direction: row.direction,
-            collateralRaw: row.collateralRaw,
-            debtRaw: row.debtRaw,
-            spotSol,
-            projectDecimals: omnipairPoolSnapshot.projectTokenDecimals || 9,
-          });
-          const shownLev =
-            markLev > 0
-              ? Math.round(markLev * 10) / 10
-              : cur
-                ? cur.leverage
-                : Math.round(row.leverage * 10) / 10;
+          const ticket =
+            row.multiplier > 0
+              ? row.multiplier
+              : Math.round(row.leverage * 10) / 10;
           if (!cur) {
             upsertOpenPosition({
               mint,
               wallet: connectedWallet,
               kind: "trade",
               direction: row.direction,
-              leverage: shownLev,
+              leverage: ticket,
               marginUi: row.marginUi,
               entrySpotSol: spotSol > 0 ? spotSol : 0,
               entrySolUsd: usd,
@@ -667,19 +661,19 @@ export default function TokenPositionsList({
             });
             continue;
           }
-          // marginAmount and multiplierBps stay at the opening ticket.
-          // A later 1x deposit only grows collateral, so keep the larger
-          // local margin and the mark leverage from collateral / debt.
+          // The slider multiple stays put. A swap moves the mark, and writing
+          // that mark back was dropping 2.6× and redrawing the row every tick.
+          const leverage = Math.max(cur.leverage, ticket);
           const marginUi = Math.max(row.marginUi, cur.marginUi);
           const marginOff = Math.abs(marginUi - cur.marginUi) > 1e-6;
-          const levOff = Math.abs(shownLev - cur.leverage) > 0.05;
+          const levOff = Math.abs(leverage - cur.leverage) > 0.05;
           const bookOff =
             cur.debtRaw !== row.debtRaw ||
             cur.collateralRaw !== row.collateralRaw;
           if (marginOff || levOff || bookOff) {
             upsertOpenPosition({
               ...cur,
-              leverage: shownLev,
+              leverage,
               marginUi,
               debtRaw: row.debtRaw,
               collateralRaw: row.collateralRaw,
@@ -1335,43 +1329,8 @@ export default function TokenPositionsList({
     const expanded = expandedId === p.id;
     const busy = busyId === p.id;
     const sideLabel = p.direction === "long" ? "Long" : "Short";
-    // Collateral value / equity. Opening multiplier stays at 2.6x after a 1x add.
-    const quotedLev =
-      live && live.grossSwapOutUi > 0
-        ? effectiveLeverageFromExposure({
-            collateralValueUi: live.grossSwapOutUi,
-            debtUi: live.debtUi,
-          })
-        : duskMarkLeverage({
-            direction: p.direction,
-            collateralRaw: p.collateralRaw,
-            debtRaw: p.debtRaw,
-            spotSol,
-            projectDecimals: omnipairPoolSnapshot?.projectTokenDecimals || 9,
-          });
-    const accountingLev =
-      quotedLev > 0
-        ? quotedLev
-        : live && live.marginCostUi > 0
-          ? effectiveLeverageFromParts({
-              marginUi: live.marginCostUi,
-              debtUi: live.debtUi,
-            })
-          : 0;
-    const liveLev =
-      accountingLev > 0
-        ? accountingLev
-        : equityFromRisk > 0 && collUsd > equityFromRisk
-          ? collUsd / equityFromRisk
-          : debtUsd > 0 && execMark.entryUsd > 0
-            ? (execMark.entryUsd + debtUsd) / execMark.entryUsd
-            : p.leverage;
     const lev =
-      duskRow && !live
-        ? ""
-        : liveLev > 0
-          ? `${Math.min(liveLev, 50).toFixed(1)}x `
-          : "";
+      p.leverage > 0 ? `${Math.min(p.leverage, 50).toFixed(1)}x ` : "";
 
     return (
       <div
@@ -2064,53 +2023,7 @@ export default function TokenPositionsList({
           direction={
             closeTarget.kind === "loan" ? "borrow" : closeTarget.direction
           }
-          leverage={(() => {
-            if (closeTarget.kind === "loan") return closeTarget.leverage;
-            const q = pdaCloseQuote(closeTarget.id);
-            if (q && q.grossSwapOutUi > 0) {
-              return Math.min(
-                50,
-                effectiveLeverageFromExposure({
-                  collateralValueUi: q.grossSwapOutUi,
-                  debtUi: q.debtUi,
-                })
-              );
-            }
-            if (q && q.marginCostUi > 0) {
-              return Math.min(
-                50,
-                effectiveLeverageFromParts({
-                  marginUi: q.marginCostUi,
-                  debtUi: q.debtUi,
-                })
-              );
-            }
-            const fromBook = duskMarkLeverage({
-              direction: closeTarget.direction,
-              collateralRaw: closeTarget.collateralRaw,
-              debtRaw: closeTarget.debtRaw,
-              spotSol,
-              projectDecimals: omnipairPoolSnapshot?.projectTokenDecimals || 9,
-            });
-            if (fromBook > 0) return Math.min(50, fromBook);
-            if (closeTarget.debtRaw && closeTarget.marginUi > 0) {
-              try {
-                const dec =
-                  closeTarget.direction === "long"
-                    ? 9
-                    : omnipairPoolSnapshot?.projectTokenDecimals || 9;
-                const debtUi = Number(BigInt(closeTarget.debtRaw)) / 10 ** dec;
-                const eff = effectiveLeverageFromParts({
-                  marginUi: closeTarget.marginUi,
-                  debtUi,
-                });
-                if (eff > 0) return Math.min(50, eff);
-              } catch {
-                /* fall through */
-              }
-            }
-            return closeTarget.leverage;
-          })()}
+          leverage={closeTarget.leverage}
           sizeUi={
             closeTarget.kind === "loan"
               ? closeTarget.marginUi

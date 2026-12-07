@@ -8,6 +8,7 @@
  * NOT by public-borrow CF × margin (that flattened the UI at ~1.5× on thin pools).
  */
 import type { OmnipairPoolSnapshot } from "./omnipairPoolState";
+import { maxSettlementLeverage } from "./duskSellLimit";
 import {
   BORROW_CASH_FRAC,
   MAX_BORROW_CF,
@@ -344,6 +345,11 @@ export function maxLeverageFromBorrowHeadroom(params: {
     }
   }
 
+  const settleFit = maxSettlementLeverage({
+    direction: params.direction,
+    marginUi: m,
+    snapshot: params.snapshot,
+  });
   if (params.protocol === "v1") {
     const cf = impactAwareBorrowCf({
       reserveSol,
@@ -352,9 +358,9 @@ export function maxLeverageFromBorrowHeadroom(params: {
       fixedCfBps: params.snapshot.fixedCfBps,
     });
     const cfCeil = recursiveCfLeverageCeiling(cf);
-    return Math.max(1, Math.min(roundTripFit, sizeFit, cfCeil));
+    return Math.max(1, Math.min(roundTripFit, sizeFit, cfCeil, settleFit));
   }
-  return Math.max(1, Math.min(roundTripFit, sizeFit));
+  return Math.max(1, Math.min(roundTripFit, sizeFit, settleFit));
 }
 
 export type LongOpenFlows = {

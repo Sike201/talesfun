@@ -102,6 +102,8 @@ export type OwnerDuskLeverageRow = {
    * Not `multiplierBps` — that stays at the open multiple after add-margin.
    */
   leverage: number;
+  /** On-chain open multiple. This is the number the slider submitted. */
+  multiplier: number;
   /** Posted margin in debt-asset units (SOL long / TOKEN short). */
   marginUi: number;
   debtRaw: string;
@@ -184,6 +186,7 @@ export async function fetchOwnerDuskLeveragePositions(params: {
       positionId: acct.positionId.toBase58(),
       direction,
       leverage,
+      multiplier: Math.round(openMult * 10) / 10,
       marginUi,
       debtRaw: debtRaw.toString(),
       collateralRaw: collRaw.toString(),
@@ -821,8 +824,8 @@ export async function sendDuskSwapTx(params: {
       exactAssetIn: new BN(amountIn.toString()),
     });
   } catch (err) {
-    if (side !== "sell" || !isInvalidSettlementPrice(err)) throw err;
-    // Thin SOL book: walk the size down until Dusk accepts the end price.
+    if (!isInvalidSettlementPrice(err)) throw err;
+    // Thin book: walk the size down until Dusk's end price stays above zero.
     let lo = BigInt(1);
     let hi = amountIn - BigInt(1);
     let best = BigInt(0);
@@ -846,10 +849,10 @@ export async function sendDuskSwapTx(params: {
     }
     if (!bestQuote || best <= BigInt(0)) {
       throw new Error(
-        "This sell is too large for the pool's SOL liquidity. Try a smaller amount."
+        "This trade pushes the pool price through zero. Try a smaller amount."
       );
     }
-    console.info("[dusk] sell binary-capped after InvalidSettlementPrice", {
+    console.info("[dusk] swap binary-capped after InvalidSettlementPrice", {
       requested: amountIn.toString(),
       cappedTo: best.toString(),
     });
@@ -1811,6 +1814,49 @@ export async function isDuskMarket(
 }
 
 /**
+ * Largest multiple whose swap (margin × L) still previews.
+ * Dusk reverts the whole open when the swap's end price truncates to 0 nad.
+ */
+async function highestSettlingLeverage(
+  preview: (swapIn: bigint) => Promise<unknown>,
+  marginRaw: bigint,
+  target: number
+): Promise<number> {
+  const tenthsOf = (lev: number) =>
+    Math.max(10, Math.min(200, Math.round(lev * 10)));
+  const swapInFor = (tenth: number) => (marginRaw * BigInt(tenth)) / BigInt(10);
+  const ok = async (tenth: number): Promise<boolean> => {
+    try {
+      await preview(swapInFor(tenth));
+      return true;
+    } catch (err) {
+      if (!isInvalidSettlementPrice(err)) throw err;
+      return false;
+    }
+  };
+  const hi = tenthsOf(target);
+  if (await ok(hi)) return hi / 10;
+  let lo = 10;
+  let high = hi - 1;
+  let best = 0;
+  while (lo <= high) {
+    const mid = Math.floor((lo + high) / 2);
+    if (await ok(mid)) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  if (best < 10) {
+    throw new Error(
+      "This deposit pushes the pool price through zero. Try a smaller amount."
+    );
+  }
+  return best / 10;
+}
+
+/**
  * Dusk V2 open_leverage — size / multiplier are enforced on-chain.
  * Long: debt=quote (SOL), collateral=project. Short: debt=project, collateral=SOL.
  */
@@ -1826,6 +1872,8 @@ export async function sendDuskOpenLeverageTx(params: {
   sigs: string[];
   positionId: string;
   leveragePosition: string;
+  /** Multiple that simulated. Lower than requested when 2.6× would zero the price. */
+  leverage: number;
   debtRaw: bigint;
   collateralRaw?: bigint;
 }> {
@@ -1840,8 +1888,6 @@ export async function sendDuskOpenLeverageTx(params: {
   } = params;
   const owner = wallet.publicKey;
   if (!(marginUi > 0)) throw new Error("Enter margin");
-  // Slider max is already the executable multiple. Do not haircut again
-  // (that turned a 3.0× pick into 2.8× after the user confirmed).
   let lev = Math.max(1, leverage);
   const dusk = duskFor(connection, wallet);
   const { latestBlockhash } = await import("./txConfirmPoll");
@@ -2019,6 +2065,7 @@ export async function sendDuskOpenLeverageTx(params: {
     ok: boolean;
     imTooLow: boolean;
     needsIncomeRoll: boolean;
+    settlement: boolean;
     logs: string[];
     blockhash: BlockhashWithExpiryBlockHeight;
   }> {
@@ -2034,17 +2081,37 @@ export async function sendDuskOpenLeverageTx(params: {
     const logs = sim.value.logs ?? [];
     const err = sim.value.err;
     if (!err) {
-      return { ok: true, imTooLow: false, needsIncomeRoll: false, logs, blockhash: hash };
+      return {
+        ok: true,
+        imTooLow: false,
+        needsIncomeRoll: false,
+        settlement: false,
+        logs,
+        blockhash: hash,
+      };
     }
     const blob = logs.join("\n") + JSON.stringify(err);
     return {
       ok: false,
       imTooLow: /LeverageInitialMarginTooLow|0x17ea/i.test(blob),
       needsIncomeRoll: /IncomeEpochNeedsRollover|0x17fb/i.test(blob),
+      settlement: isInvalidSettlementPrice(blob),
       logs,
       blockhash: hash,
     };
   }
+
+  lev = await highestSettlingLeverage(
+    (swapIn) =>
+      dusk.get.previewSwap({
+        market: snapshot.pair,
+        assetInMint: debtMint,
+        assetOutMint: collateralMint,
+        exactAssetIn: new BN(swapIn.toString()),
+      }),
+    marginRaw,
+    lev
+  );
 
   let built = await buildOpenIxs(lev);
   let sim = await simulateOk(built.ixs);
@@ -2058,8 +2125,19 @@ export async function sendDuskOpenLeverageTx(params: {
     built = await buildOpenIxs(lev);
     sim = await simulateOk(built.ixs);
   }
+  if (!sim.ok && sim.settlement) {
+    for (let step = 0; step < 4 && !sim.ok && sim.settlement; step++) {
+      const next = Math.round((lev - 0.1) * 10) / 10;
+      if (next < 1) break;
+      lev = next;
+      built = await buildOpenIxs(lev);
+      sim = await simulateOk(built.ixs);
+    }
+  }
   if (!sim.ok) {
-    const tip = sim.imTooLow
+    const tip = sim.settlement
+      ? "This size pushes the pool price through zero. Try a smaller deposit."
+      : sim.imTooLow
       ? "Leverage too high for current pool IM — try a lower multiple or smaller size."
       : sim.needsIncomeRoll
         ? "Market income epoch needs rollover — retry in a moment."
@@ -2080,6 +2158,7 @@ export async function sendDuskOpenLeverageTx(params: {
     sigs: [signature],
     positionId: positionId.toBase58(),
     leveragePosition: leveragePosition.toBase58(),
+    leverage: lev,
     debtRaw:
       (marginRaw * (built.multiplierBps - BigInt(10_000))) / BigInt(10_000),
   };
@@ -2111,6 +2190,8 @@ export async function sendDuskAddToLeverageTx(params: {
   debtRaw: bigint;
   collateralRaw?: bigint;
   marginRaw: bigint;
+  /** Multiple this deposit simulated at. */
+  leverage: number;
   /** True when the deposit repaid debt instead of increasing size. */
   repaidDebt?: boolean;
   simulated?: boolean;
@@ -2179,13 +2260,24 @@ export async function sendDuskAddToLeverageTx(params: {
     (pos as { multiplierBps?: { toString(): string } }).multiplierBps?.toString?.() ??
       "10000"
   );
-  const sliceLev = Math.max(
+  let sliceLev = Math.max(
     1,
     params.leverage ?? (onChainBps > 0 ? onChainBps / 10_000 : 1)
   );
-  const sliceBps = BigInt(Math.max(10_000, Math.round(sliceLev * 10_000)));
+  sliceLev = await highestSettlingLeverage(
+    (swapIn) =>
+      dusk.get.previewSwap({
+        market: snapshot.pair,
+        assetInMint: debtMint,
+        assetOutMint: collateralMint,
+        exactAssetIn: new BN(swapIn.toString()),
+      }),
+    marginRaw,
+    sliceLev
+  );
   let debtAmount =
-    (marginRaw * (sliceBps - BigInt(10_000))) / BigInt(10_000);
+    (marginRaw * (BigInt(Math.round(sliceLev * 10_000)) - BigInt(10_000))) /
+    BigInt(10_000);
 
   const ownerDebtAta = getAssociatedTokenAddressSync(
     debtMint,
@@ -2304,6 +2396,7 @@ export async function sendDuskAddToLeverageTx(params: {
     ok: boolean;
     imTooLow: boolean;
     needsIncomeRoll: boolean;
+    settlement: boolean;
     logs: string[];
     blockhash: BlockhashWithExpiryBlockHeight;
   }> {
@@ -2317,13 +2410,21 @@ export async function sendDuskAddToLeverageTx(params: {
     const logs = sim.value.logs ?? [];
     const err = sim.value.err;
     if (!err) {
-      return { ok: true, imTooLow: false, needsIncomeRoll: false, logs, blockhash: hash };
+      return {
+        ok: true,
+        imTooLow: false,
+        needsIncomeRoll: false,
+        settlement: false,
+        logs,
+        blockhash: hash,
+      };
     }
     const blob = logs.join("\n") + JSON.stringify(err);
     return {
       ok: false,
       imTooLow: /LeverageInitialMarginTooLow|0x17ea/i.test(blob),
       needsIncomeRoll: /IncomeEpochNeedsRollover|0x17fb/i.test(blob),
+      settlement: isInvalidSettlementPrice(blob),
       logs,
       blockhash: hash,
     };
@@ -2340,6 +2441,18 @@ export async function sendDuskAddToLeverageTx(params: {
     });
     ixs = await buildAddIxs(debtAmount);
     sim = await simulateOk(ixs);
+  }
+  if (!sim.ok && sim.settlement) {
+    for (let step = 0; step < 4 && !sim.ok && sim.settlement; step++) {
+      const next = Math.round((sliceLev - 0.1) * 10) / 10;
+      if (next < 1) break;
+      sliceLev = next;
+      debtAmount =
+        (marginRaw * (BigInt(Math.round(sliceLev * 10_000)) - BigInt(10_000))) /
+        BigInt(10_000);
+      ixs = await buildAddIxs(debtAmount);
+      sim = await simulateOk(ixs);
+    }
   }
   // increase_leverage re-checks IM on the whole position. repay_leverage
   // does not — Omnipair uses it to pay debt down at any size.
@@ -2387,7 +2500,9 @@ export async function sendDuskAddToLeverageTx(params: {
     sim = repaySim;
   }
   if (!sim.ok) {
-    const tip = sim.needsIncomeRoll
+    const tip = sim.settlement
+      ? "This size pushes the pool price through zero. Try a smaller deposit."
+      : sim.needsIncomeRoll
       ? "Market income epoch needs rollover — retry in a moment."
       : sim.logs.slice(-8).join(" | ") || "Add simulation failed";
     throw new Error(tip);
@@ -2400,6 +2515,7 @@ export async function sendDuskAddToLeverageTx(params: {
       leveragePosition: leveragePosition.toBase58(),
       debtRaw: debtAmount,
       marginRaw,
+      leverage: sliceLev,
       repaidDebt,
       simulated: true,
     };
@@ -2443,6 +2559,7 @@ export async function sendDuskAddToLeverageTx(params: {
     collateralRaw:
       collateralRaw && collateralRaw > BigInt(0) ? collateralRaw : undefined,
     marginRaw,
+    leverage: sliceLev,
     repaidDebt,
   };
 }
