@@ -1,6 +1,7 @@
 import {
   PublicKey,
   SystemProgram,
+  Transaction,
   type TransactionInstruction,
 } from "@solana/web3.js";
 import {
@@ -9,7 +10,7 @@ import {
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import { BN, type Program } from "@coral-xyz/anchor";
-import { TOTAL_FEE_BPS } from "@/types";
+import { INITIAL_VIRTUAL_SOL_LAMPORTS, TOTAL_FEE_BPS } from "@/types";
 import { priceSolFromRaw } from "@/lib/utils";
 import {
   calculateSolOut,
@@ -25,8 +26,8 @@ import {
   maxBuyGrossLamportsWithinInventory,
 } from "@/lib/bondingCurveQuote";
 
-/** Matches `create_token` initial virtual SOL (30 SOL). */
-export const INITIAL_VIRTUAL_SOL_LAMPORTS = "30000000000";
+/** Matches `create_token` initial virtual SOL. Re-exported from `@/types`. */
+export { INITIAL_VIRTUAL_SOL_LAMPORTS };
 /** Matches `VIRTUAL_TOKEN_RESERVE_INITIAL` on-chain. */
 export const INITIAL_VIRTUAL_TOKEN_RAW = "1073000191000000000";
 /** Matches `BONDING_CURVE_ALLOCATION` on-chain. */
@@ -172,6 +173,56 @@ export async function buildOpeningBuyInstruction(params: {
 }
 
 /**
+ * Sign, send, and unlock as soon as the transaction is in a block.
+ * Anchor's `.rpc()` waits on a websocket confirm and was surfacing a timeout
+ * ~30s after the buy or sell had already landed.
+ */
+async function submitBondingTx(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  build: { transaction: () => Promise<Transaction> },
+  user: PublicKey,
+  program: Program<any> | BondingProgram
+): Promise<string> {
+  const full = program as Program<any>;
+  const connection = full.provider.connection;
+  const wallet = full.provider.wallet;
+  if (!wallet?.signTransaction) {
+    throw new Error("Wallet cannot sign");
+  }
+  const tx = await build.transaction();
+  const { blockhash, lastValidBlockHeight } =
+    await connection.getLatestBlockhash("processed");
+  tx.feePayer = user;
+  tx.recentBlockhash = blockhash;
+  tx.lastValidBlockHeight = lastValidBlockHeight;
+  const signed = await wallet.signTransaction(tx);
+  const signature = await connection.sendRawTransaction(signed.serialize(), {
+    skipPreflight: false,
+    maxRetries: 2,
+  });
+  // Unlock the button once the cluster has the bytes. Landing continues in
+  // the background — waiting 20s here left Buy/Sell spinning after Phantom.
+  void (async () => {
+    try {
+      const { pollSignatureUntilConfirmed } = await import("./txConfirmPoll");
+      await pollSignatureUntilConfirmed(connection, signature, {
+        timeoutMs: 25_000,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/failed on-chain/i.test(message) && typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("tales:tx-failed", {
+            detail: { signature, message },
+          })
+        );
+      }
+    }
+  })();
+  return signature;
+}
+
+/**
  * Execute a bonding-curve buy or sell via the launchpad program.
  * `amountUi` is SOL for buys and project tokens for sells.
  */
@@ -217,10 +268,11 @@ export async function sendBondingSwapTx(params: {
       realTokRem
     );
 
-    const signature: string = await program.methods
-      .buy(solLamports, minTokensOut)
-      .accountsPartial(tradeAccounts)
-      .rpc();
+    const signature = await submitBondingTx(
+      program.methods.buy(solLamports, minTokensOut).accountsPartial(tradeAccounts),
+      user,
+      program
+    );
 
     return {
       signature,
@@ -251,10 +303,11 @@ export async function sendBondingSwapTx(params: {
   );
   const minSolOut = expectedSolOut.mul(new BN(99)).div(new BN(100));
 
-  const signature: string = await program.methods
-    .sell(tokenRaw, minSolOut)
-    .accountsPartial(tradeAccounts)
-    .rpc();
+  const signature = await submitBondingTx(
+    program.methods.sell(tokenRaw, minSolOut).accountsPartial(tradeAccounts),
+    user,
+    program
+  );
 
   return {
     signature,

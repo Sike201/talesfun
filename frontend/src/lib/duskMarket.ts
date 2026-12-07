@@ -59,6 +59,7 @@ import { buildPlatformFeeTransferIx } from "./platformFee";
 import {
   isInvalidSettlementPrice,
   maxDuskSellRaw,
+  maxSettlementLeverage,
 } from "./duskSellLimit";
 
 export { maxDuskSellRaw } from "./duskSellLimit";
@@ -825,26 +826,25 @@ export async function sendDuskSwapTx(params: {
     });
   } catch (err) {
     if (!isInvalidSettlementPrice(err)) throw err;
-    // Thin book: walk the size down until Dusk's end price stays above zero.
-    let lo = BigInt(1);
-    let hi = amountIn - BigInt(1);
+    // Thin book: at most eight tries. A full binary walk used to spin the
+    // Buy/Sell button for tens of seconds before Phantom even opened.
+    let candidate = (amountIn * BigInt(85)) / BigInt(100);
     let best = BigInt(0);
     let bestQuote: typeof quote | null = null;
-    while (lo <= hi) {
-      const mid = (lo + hi) / BigInt(2);
+    for (let i = 0; i < 8 && candidate > BigInt(0); i++) {
       try {
         const q = await dusk.get.previewSwap({
           market: snapshot.pair,
           assetInMint: assetIn,
           assetOutMint: assetOut,
-          exactAssetIn: new BN(mid.toString()),
+          exactAssetIn: new BN(candidate.toString()),
         });
-        best = mid;
+        best = candidate;
         bestQuote = q;
-        lo = mid + BigInt(1);
+        break;
       } catch (inner) {
         if (!isInvalidSettlementPrice(inner)) throw inner;
-        hi = mid - BigInt(1);
+        candidate = (candidate * BigInt(80)) / BigInt(100);
       }
     }
     if (!bestQuote || best <= BigInt(0)) {
@@ -852,7 +852,7 @@ export async function sendDuskSwapTx(params: {
         "This trade pushes the pool price through zero. Try a smaller amount."
       );
     }
-    console.info("[dusk] swap binary-capped after InvalidSettlementPrice", {
+    console.info("[dusk] swap capped after InvalidSettlementPrice", {
       requested: amountIn.toString(),
       cappedTo: best.toString(),
     });
@@ -871,7 +871,10 @@ export async function sendDuskSwapTx(params: {
   const cleanup: TransactionInstruction[] = [];
 
   // Unwrap any leftover WSOL first so Phantom doesn't show "Unknown" / wrapped SOL.
-  const wsolInfo = await connection.getAccountInfo(userWsol);
+  const [wsolInfo, tokenInfo] = await Promise.all([
+    connection.getAccountInfo(userWsol, "processed"),
+    connection.getAccountInfo(userToken, "processed"),
+  ]);
   if (wsolInfo) {
     setup.push(
       createCloseAccountInstruction(userWsol, owner, owner, [], TOKEN_PROGRAM_ID)
@@ -886,7 +889,7 @@ export async function sendDuskSwapTx(params: {
       TOKEN_PROGRAM_ID
     )
   );
-  if (!(await connection.getAccountInfo(userToken))) {
+  if (!tokenInfo) {
     setup.push(
       createAssociatedTokenAccountIdempotentInstruction(
         owner,
@@ -925,19 +928,21 @@ export async function sendDuskSwapTx(params: {
   const sellFeeIx =
     side === "sell" ? overlayFeeIx(owner, Number(minOut) / 1e9) : null;
 
-  const signature = await sendLegacy(connection, wallet, [
-    ...setup,
-    ...swapTx.instructions,
-    ...cleanup,
-    ...(sellFeeIx ? [sellFeeIx] : []),
-  ]);
-
-  // Never leave sell proceeds / buy dust as wrapped SOL.
-  try {
-    await unwrapWsolAta({ connection, wallet });
-  } catch (e) {
-    console.warn("[dusk] post-swap WSOL unwrap", e);
-  }
+  // Unlock the button as soon as the cluster accepts the signed bytes.
+  // Waiting on confirmed + a second unwrap was leaving Buy/Sell spinning.
+  const signature = await sendLegacy(
+    connection,
+    wallet,
+    [
+      ...setup,
+      ...swapTx.instructions,
+      ...cleanup,
+      ...(sellFeeIx ? [sellFeeIx] : []),
+    ],
+    [],
+    400_000,
+    { settle: "sent", skipPreflight: true }
+  );
 
   const solRaw = side === "buy" ? amountIn : minOut;
   const tokenRaw = side === "buy" ? minOut : amountIn;
@@ -1814,49 +1819,6 @@ export async function isDuskMarket(
 }
 
 /**
- * Largest multiple whose swap (margin × L) still previews.
- * Dusk reverts the whole open when the swap's end price truncates to 0 nad.
- */
-async function highestSettlingLeverage(
-  preview: (swapIn: bigint) => Promise<unknown>,
-  marginRaw: bigint,
-  target: number
-): Promise<number> {
-  const tenthsOf = (lev: number) =>
-    Math.max(10, Math.min(200, Math.round(lev * 10)));
-  const swapInFor = (tenth: number) => (marginRaw * BigInt(tenth)) / BigInt(10);
-  const ok = async (tenth: number): Promise<boolean> => {
-    try {
-      await preview(swapInFor(tenth));
-      return true;
-    } catch (err) {
-      if (!isInvalidSettlementPrice(err)) throw err;
-      return false;
-    }
-  };
-  const hi = tenthsOf(target);
-  if (await ok(hi)) return hi / 10;
-  let lo = 10;
-  let high = hi - 1;
-  let best = 0;
-  while (lo <= high) {
-    const mid = Math.floor((lo + high) / 2);
-    if (await ok(mid)) {
-      best = mid;
-      lo = mid + 1;
-    } else {
-      high = mid - 1;
-    }
-  }
-  if (best < 10) {
-    throw new Error(
-      "This deposit pushes the pool price through zero. Try a smaller amount."
-    );
-  }
-  return best / 10;
-}
-
-/**
  * Dusk V2 open_leverage — size / multiplier are enforced on-chain.
  * Long: debt=quote (SOL), collateral=project. Short: debt=project, collateral=SOL.
  */
@@ -2101,17 +2063,16 @@ export async function sendDuskOpenLeverageTx(params: {
     };
   }
 
-  lev = await highestSettlingLeverage(
-    (swapIn) =>
-      dusk.get.previewSwap({
-        market: snapshot.pair,
-        assetInMint: debtMint,
-        assetOutMint: collateralMint,
-        exactAssetIn: new BN(swapIn.toString()),
-      }),
-    marginRaw,
-    lev
+  // Local cash/settlement cap — no RPC walk. Sim below still steps down if needed.
+  lev = Math.min(
+    lev,
+    maxSettlementLeverage({ direction, marginUi, snapshot })
   );
+  if (lev < 1.05) {
+    throw new Error(
+      "This deposit pushes the pool price through zero. Try a smaller amount."
+    );
+  }
 
   let built = await buildOpenIxs(lev);
   let sim = await simulateOk(built.ixs);
@@ -2264,16 +2225,9 @@ export async function sendDuskAddToLeverageTx(params: {
     1,
     params.leverage ?? (onChainBps > 0 ? onChainBps / 10_000 : 1)
   );
-  sliceLev = await highestSettlingLeverage(
-    (swapIn) =>
-      dusk.get.previewSwap({
-        market: snapshot.pair,
-        assetInMint: debtMint,
-        assetOutMint: collateralMint,
-        exactAssetIn: new BN(swapIn.toString()),
-      }),
-    marginRaw,
-    sliceLev
+  sliceLev = Math.min(
+    sliceLev,
+    maxSettlementLeverage({ direction, marginUi, snapshot })
   );
   let debtAmount =
     (marginRaw * (BigInt(Math.round(sliceLev * 10_000)) - BigInt(10_000))) /
@@ -2791,21 +2745,21 @@ export async function sendDuskCloseLeverageTx(params: {
   }
   const closeFeeIx = overlayFeeIx(owner, closeFeeSol);
 
-  const signature = await sendLegacy(connection, wallet, [
-    ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
-    ...setup,
-    ...repayIxs,
-    ...closeTx.instructions,
-    ...cleanup,
-    ...(closeFeeIx ? [closeFeeIx] : []),
-  ]);
-
-  // Belt-and-suspenders: if anything left WSOL behind, unwrap in a follow-up.
-  try {
-    await unwrapWsolAta({ connection, wallet });
-  } catch (e) {
-    console.warn("[dusk] post-close WSOL unwrap", e);
-  }
+  const signature = await sendLegacy(
+    connection,
+    wallet,
+    [
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+      ...setup,
+      ...repayIxs,
+      ...closeTx.instructions,
+      ...cleanup,
+      ...(closeFeeIx ? [closeFeeIx] : []),
+    ],
+    [],
+    1_400_000,
+    { settle: "sent", skipPreflight: true }
+  );
 
   let receivedUi: number | undefined;
   const receivedSymbol: "SOL" | "TOKEN" = debtMint.equals(NATIVE_MINT)
@@ -2937,12 +2891,14 @@ export async function sendDuskBorrowTx(params: {
     owner,
     collateralTokenUi * Math.max(snapshot.spotPriceSol, 0)
   );
-  const signature = await sendLegacy(connection, wallet, [
-    ...(borrowFee ? [borrowFee] : []),
-    ...setup,
-    depositIx,
-    borrowIx,
-  ]);
+  const signature = await sendLegacy(
+    connection,
+    wallet,
+    [...(borrowFee ? [borrowFee] : []), ...setup, depositIx, borrowIx],
+    [],
+    400_000,
+    { settle: "sent", skipPreflight: true }
+  );
 
   return {
     signature,
@@ -3175,13 +3131,20 @@ export async function sendDuskBorrowAgainstSolTx(params: {
   });
 
   const borrowFee = overlayFeeIx(owner, collateralSolUi);
-  const signature = await sendLegacy(connection, wallet, [
-    ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
-    ...(borrowFee ? [borrowFee] : []),
-    ...setup,
-    depositIx,
-    borrowIx,
-  ]);
+  const signature = await sendLegacy(
+    connection,
+    wallet,
+    [
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+      ...(borrowFee ? [borrowFee] : []),
+      ...setup,
+      depositIx,
+      borrowIx,
+    ],
+    [],
+    1_400_000,
+    { settle: "sent", skipPreflight: true }
+  );
 
   return {
     signature,
@@ -3351,12 +3314,19 @@ export async function sendDuskCloseBorrowTx(params: {
     minQuoteOut: "0",
   });
 
-  const signature = await sendLegacy(connection, wallet, [
-    ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
-    ...setup,
-    repayIx,
-    withdrawIx,
-  ]);
+  const signature = await sendLegacy(
+    connection,
+    wallet,
+    [
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+      ...setup,
+      repayIx,
+      withdrawIx,
+    ],
+    [],
+    1_400_000,
+    { settle: "sent", skipPreflight: true }
+  );
   return { signature };
 }
 
