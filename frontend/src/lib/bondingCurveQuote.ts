@@ -142,6 +142,44 @@ export function quoteBondingSellSolUi(
   return { solOutRaw: realSol, capped: true };
 }
 
+/**
+ * Largest token amount whose SOL out still fits in `real_sol_reserve`.
+ * Selling the whole wallet can price above the SOL the vault is allowed to pay,
+ * and the program rejects that as InsufficientLiquidity (0x1776).
+ */
+export function maxBondingSellRaw(params: {
+  virtualSol: BN;
+  virtualToken: BN;
+  realSol: BN;
+  balanceRaw: BN;
+}): BN {
+  const { virtualSol, virtualToken, realSol, balanceRaw } = params;
+  if (
+    balanceRaw.lte(new BN(0)) ||
+    realSol.lte(new BN(0)) ||
+    virtualSol.lte(new BN(0)) ||
+    virtualToken.lte(new BN(0))
+  ) {
+    return new BN(0);
+  }
+  const fullOut = calculateSolOut(virtualSol, virtualToken, balanceRaw);
+  if (fullOut.gt(new BN(0)) && fullOut.lte(realSol)) return balanceRaw;
+  let lo = new BN(1);
+  let hi = balanceRaw.sub(new BN(1));
+  let best = new BN(0);
+  while (lo.lte(hi)) {
+    const mid = lo.add(hi).div(new BN(2));
+    const out = calculateSolOut(virtualSol, virtualToken, mid);
+    if (out.gt(realSol)) {
+      hi = mid.sub(new BN(1));
+    } else {
+      if (out.gt(new BN(0))) best = mid;
+      lo = mid.add(new BN(1));
+    }
+  }
+  return best;
+}
+
 function clampSub(value: bigint, delta: bigint): bigint {
   return value > delta ? value - delta : BigInt(0);
 }

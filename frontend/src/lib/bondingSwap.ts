@@ -23,6 +23,7 @@ import {
 } from "@/lib/program";
 import {
   lamportsFromSolUiSafe,
+  maxBondingSellRaw,
   maxBuyGrossLamportsWithinInventory,
 } from "@/lib/bondingCurveQuote";
 
@@ -40,6 +41,8 @@ export type BondingSwapFill = {
   token_amount_raw: string;
   price_sol: number;
   timestamp: string;
+  /** Sell was cut down so the SOL out fits in the curve's tradable reserve. */
+  capped?: boolean;
 };
 
 export type BondingBuyIxPreview = {
@@ -285,7 +288,11 @@ export async function sendBondingSwapTx(params: {
   });
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const onChain = await (program.account as any).tokenState.fetch(tokenState);
+  // Match the processed preflight. A confirmed read can still be the pre-buy curve.
+  const onChain = await (program.account as any).tokenState.fetch(
+    tokenState,
+    "processed"
+  );
   const virtualSolReserve = new BN(onChain.virtualSolReserve.toString());
   const virtualTokenReserve = new BN(onChain.virtualTokenReserve.toString());
 
@@ -323,8 +330,22 @@ export async function sendBondingSwapTx(params: {
     if (!(raw > 0)) throw new Error("Invalid token amount");
     rawStr = String(raw);
   }
-  const tokenRaw = new BN(rawStr);
-  if (tokenRaw.lte(new BN(0))) throw new Error("Enter an amount");
+  const requested = new BN(rawStr);
+  if (requested.lte(new BN(0))) throw new Error("Enter an amount");
+
+  const realSol = new BN(onChain.realSolReserve.toString());
+  const tokenRaw = maxBondingSellRaw({
+    virtualSol: virtualSolReserve,
+    virtualToken: virtualTokenReserve,
+    realSol,
+    balanceRaw: requested,
+  });
+  if (tokenRaw.lte(new BN(0))) {
+    throw new Error(
+      "The curve can't pay SOL for that sell. Try a smaller amount."
+    );
+  }
+  const capped = tokenRaw.lt(requested);
 
   const expectedSolOut = calculateSolOut(
     virtualSolReserve,
@@ -349,5 +370,6 @@ export async function sendBondingSwapTx(params: {
       tokenRaw.toString()
     ),
     timestamp: new Date().toISOString(),
+    capped,
   };
 }

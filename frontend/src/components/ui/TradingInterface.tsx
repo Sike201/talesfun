@@ -39,6 +39,7 @@ import { sendBondingSwapTx } from "@/lib/bondingSwap";
 import { hasRealOmnipairPoolOnChain } from "@/lib/program";
 import { useProgram } from "@/hooks/useProgram";
 import {
+  maxBondingSellRaw,
   quoteBondingBuy,
   quoteBondingSellSolUi,
 } from "@/lib/bondingCurveQuote";
@@ -49,6 +50,29 @@ import {
   uiToRaw,
 } from "@/lib/tokenUnits";
 import { BN } from "@coral-xyz/anchor";
+
+/** Wallet slice the bonding vault can actually pay SOL for. */
+function bondingCurveMaxSell(token: Token, balanceRaw: bigint): bigint {
+  if (
+    !token.chainVirtualSolLamports ||
+    !token.chainVirtualTokenReserveRaw ||
+    token.chainRealSolReserveLamports == null
+  ) {
+    return balanceRaw;
+  }
+  try {
+    return BigInt(
+      maxBondingSellRaw({
+        virtualSol: new BN(token.chainVirtualSolLamports),
+        virtualToken: new BN(token.chainVirtualTokenReserveRaw),
+        realSol: new BN(token.chainRealSolReserveLamports),
+        balanceRaw: new BN(balanceRaw.toString()),
+      }).toString()
+    );
+  } catch {
+    return balanceRaw;
+  }
+}
 import { useSolUsd } from "@/hooks/useSolUsd";
 import {
   clampLeverage,
@@ -785,6 +809,10 @@ function SwapPanel({
     try {
       const bal = BigInt(tokenBalanceRaw || "0");
       if (sellRaw > bal) sellRaw = bal;
+      if (!omnipairPoolSnapshot) {
+        const curveMax = bondingCurveMaxSell(token, bal);
+        if (curveMax > BigInt(0) && sellRaw > curveMax) sellRaw = curveMax;
+      }
     } catch {
       sellRaw = BigInt(0);
     }
@@ -850,6 +878,9 @@ function SwapPanel({
       if (omnipairPoolSnapshot) {
         const poolMax = maxDuskSellRaw(omnipairPoolSnapshot);
         if (poolMax > BigInt(0) && slice > poolMax) slice = poolMax;
+      } else {
+        const curveMax = bondingCurveMaxSell(token, raw);
+        if (curveMax > BigInt(0) && slice > curveMax) slice = curveMax;
       }
       setAmount(rawToUiString(slice, Math.max(0, tokenDecimals || 9)));
     }
@@ -961,7 +992,9 @@ function SwapPanel({
           tokenAmountRaw: side === "sell" ? sellRaw.toString() : undefined,
         });
         toast.success(
-          `${side === "buy" ? "Bought" : "Sold"} ${token.ticker}`
+          fill.capped
+            ? `Sold the most ${token.ticker} the curve can pay for right now`
+            : `${side === "buy" ? "Bought" : "Sold"} ${token.ticker}`
         );
         void persistLaunchpadTrade({
           mint: token.mint,
