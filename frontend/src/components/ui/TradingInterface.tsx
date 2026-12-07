@@ -940,12 +940,13 @@ function SwapPanel({
                 price_sol: fill.price_sol,
                 sol_amount_raw: fill.sol_amount_raw,
                 token_amount_raw: fill.token_amount_raw,
+                side,
                 source: "omnipair" as const,
               },
             })
           );
         }
-        void refreshBalances();
+        void refreshBalances({ quiet: true });
         console.info("[omnipair:swap] done", { signature, side });
       } else if (program && walletAdapter.publicKey) {
         if (side === "sell" && sellRaw <= BigInt(0)) {
@@ -982,12 +983,13 @@ function SwapPanel({
                 price_sol: fill.price_sol,
                 sol_amount_raw: fill.sol_amount_raw,
                 token_amount_raw: fill.token_amount_raw,
+                side,
                 source: "bonding" as const,
               },
             })
           );
         }
-        void refreshBalances();
+        void refreshBalances({ quiet: true });
       } else {
         toast.error("Connect your wallet to trade");
         return;

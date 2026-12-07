@@ -198,10 +198,15 @@ async function submitBondingTx(
   const signed = await wallet.signTransaction(tx);
   const signature = await connection.sendRawTransaction(signed.serialize(), {
     skipPreflight: false,
+    preflightCommitment: "processed",
     maxRetries: 2,
   });
-  // Unlock the button once the cluster has the bytes. Landing continues in
-  // the background — waiting 20s here left Buy/Sell spinning after Phantom.
+  // `confirmed` trails the leader by long enough that a sell built immediately
+  // after a buy still sees the old balance. `processed` is in the next poll.
+  const processed = await waitUntilProcessed(connection, signature);
+  if (processed === "failed") {
+    throw new Error("Transaction failed on-chain");
+  }
   void (async () => {
     try {
       const { pollSignatureUntilConfirmed } = await import("./txConfirmPoll");
@@ -220,6 +225,31 @@ async function submitBondingTx(
     }
   })();
   return signature;
+}
+
+/** Return once the leader has the tx, or "timeout" after a short wait. */
+async function waitUntilProcessed(
+  connection: {
+    getSignatureStatuses: (
+      signatures: string[]
+    ) => Promise<{ value: Array<{ err: unknown; confirmationStatus?: string } | null> }>;
+  },
+  signature: string
+): Promise<"ok" | "timeout" | "failed"> {
+  const start = Date.now();
+  while (Date.now() - start < 4_000) {
+    try {
+      const { value } = await connection.getSignatureStatuses([signature]);
+      const st = value[0];
+      if (st?.err) return "failed";
+      const c = st?.confirmationStatus;
+      if (c === "processed" || c === "confirmed" || c === "finalized") return "ok";
+    } catch {
+      /* the next poll retries */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return "timeout";
 }
 
 /**

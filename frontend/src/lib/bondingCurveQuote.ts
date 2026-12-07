@@ -142,6 +142,70 @@ export function quoteBondingSellSolUi(
   return { solOutRaw: realSol, capped: true };
 }
 
+function clampSub(value: bigint, delta: bigint): bigint {
+  return value > delta ? value - delta : BigInt(0);
+}
+
+/**
+ * Move the displayed curve the same way the program moves reserves, so a sell
+ * can be quoted before the confirmed account read catches up.
+ */
+export function applyBondingFillToToken(
+  token: Token,
+  fill: { side: "buy" | "sell"; solAmountRaw: string; tokenAmountRaw: string }
+): Token {
+  const vSol = BigInt(token.chainVirtualSolLamports || "0");
+  const vTok = BigInt(token.chainVirtualTokenReserveRaw || "0");
+  if (vSol <= BigInt(0) || vTok <= BigInt(0)) return token;
+  const solRaw = BigInt(fill.solAmountRaw || "0");
+  const tokRaw = BigInt(fill.tokenAmountRaw || "0");
+  if (tokRaw <= BigInt(0)) return token;
+
+  const rSol = BigInt(token.chainRealSolReserveLamports || "0");
+  const rTok = BigInt(token.chainRealTokenReserveRaw || "0");
+  let nextVSol = vSol;
+  let nextVTok = vTok;
+  let nextRSol = rSol;
+  let nextRTok = rTok;
+  let raised = BigInt(Math.max(0, Math.round(token.solRaised * 1e9)));
+  let sold = BigInt(Math.max(0, Math.round(token.tokensSold * 1e9)));
+  let feesLamports = BigInt(
+    Math.max(0, Math.round((token.creatorFeesEarned ?? 0) * 1e9))
+  );
+
+  if (fill.side === "buy") {
+    const fee = (solRaw * BigInt(TOTAL_FEE_BPS)) / BigInt(10_000);
+    const net = solRaw > fee ? solRaw - fee : BigInt(0);
+    nextVSol = vSol + net;
+    nextVTok = clampSub(vTok, tokRaw);
+    nextRSol = rSol + net;
+    nextRTok = clampSub(rTok, tokRaw);
+    raised += net;
+    sold += tokRaw;
+    feesLamports += fee;
+  } else {
+    nextVSol = clampSub(vSol, solRaw);
+    nextVTok = vTok + tokRaw;
+    nextRSol = clampSub(rSol, solRaw);
+    nextRTok = rTok + tokRaw;
+    raised = clampSub(raised, solRaw);
+    sold = clampSub(sold, tokRaw);
+  }
+  if (nextVTok <= BigInt(0) || nextVSol <= BigInt(0)) return token;
+  return {
+    ...token,
+    solRaised: Number(raised) / 1e9,
+    tokensSold: Number(sold) / 1e9,
+    currentPrice: Number(nextVSol) / Number(nextVTok),
+    creatorFeesEarned: Number(feesLamports) / 1e9,
+    chainVirtualSolLamports: nextVSol.toString(),
+    chainVirtualTokenReserveRaw: nextVTok.toString(),
+    chainRealSolReserveLamports: nextRSol.toString(),
+    chainRealSolReserveSol: Number(nextRSol) / 1e9,
+    chainRealTokenReserveRaw: nextRTok.toString(),
+  };
+}
+
 export function logBondingQuoteDebug(
   label: string,
   q: BondingBuyQuote,

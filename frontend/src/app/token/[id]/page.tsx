@@ -19,6 +19,7 @@ import {
   hasRealOmnipairPoolOnChain,
 } from "@/lib/program";
 import { fetchTokenView } from "@/lib/tokenView";
+import { applyBondingFillToToken } from "@/lib/bondingCurveQuote";
 import {
   enrichTokenWithFetchedMetadata,
   mergeTokenMetadataFromSupabaseRow,
@@ -266,6 +267,40 @@ function TokenWalletBalancesRow({ mint, ticker }: { mint: string; ticker: string
   );
 }
 
+/** A confirmed curve read can trail the fill. Keep the local reserves until it catches up. */
+function preferOptimisticCurve(
+  prev: Token,
+  next: Token,
+  lock: { current: { until: number; virtualSol: string } | null }
+): Token {
+  const held = lock.current;
+  if (!held || Date.now() > held.until) {
+    lock.current = null;
+    return next;
+  }
+  if (next.phase === "graduated" && hasRealOmnipairPoolOnChain(next)) {
+    lock.current = null;
+    return next;
+  }
+  if ((next.chainVirtualSolLamports ?? "") === held.virtualSol) {
+    lock.current = null;
+    return next;
+  }
+  return {
+    ...next,
+    solRaised: prev.solRaised,
+    tokensSold: prev.tokensSold,
+    currentPrice: prev.currentPrice,
+    marketCap: prev.marketCap,
+    creatorFeesEarned: prev.creatorFeesEarned,
+    chainRealSolReserveSol: prev.chainRealSolReserveSol,
+    chainRealSolReserveLamports: prev.chainRealSolReserveLamports,
+    chainRealTokenReserveRaw: prev.chainRealTokenReserveRaw,
+    chainVirtualSolLamports: prev.chainVirtualSolLamports,
+    chainVirtualTokenReserveRaw: prev.chainVirtualTokenReserveRaw,
+  };
+}
+
 export default function TokenPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const searchParams = useSearchParams();
@@ -293,6 +328,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
   /** Latest SOL/USD for post-trade token merge without re-subscribing trade-history on every tick. */
   const solUsdRef = useRef(solUsd);
   solUsdRef.current = solUsd;
+  const curveLockRef = useRef<{ until: number; virtualSol: string } | null>(null);
   /** For debug logs only — do not put `connectedWallet` in trade-history effect deps (wallet switches must not reset listener). */
   const walletLogRef = useRef<string | null>(null);
   walletLogRef.current = connectedWallet?.toBase58() ?? null;
@@ -458,7 +494,9 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
           prev.chainRealSolReserveLamports === next.chainRealSolReserveLamports &&
           prev.chainRealTokenReserveRaw === next.chainRealTokenReserveRaw;
         if (same) return prev;
-        return applyTokenMarketCapUsd(
+        return preferOptimisticCurve(
+          prev,
+          applyTokenMarketCapUsd(
           {
             ...prev,
             phase: next.phase,
@@ -476,6 +514,8 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             creatorFeesEarned: next.creatorFeesEarned,
           },
           su
+        ),
+          curveLockRef
         );
       });
       if (becameGraduated) {
@@ -486,7 +526,7 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
 
     const timer = window.setInterval(() => {
       void pullChain().catch(() => {});
-    }, 20_000);
+    }, 2_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -885,7 +925,11 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
             );
             next = mergeTokenMetadataFromSupabaseRow(next, sbRow);
             next = applyTokenMarketCapUsd(next, su);
-            setToken(next);
+            setToken(prev =>
+              prev && prev.mint === next.mint
+                ? preferOptimisticCurve(prev, next, curveLockRef)
+                : next
+            );
             requestTokenPhaseSync(canonicalMint);
             if (next.phase === "graduated") {
               requestTokenGraduationSync(canonicalMint);
@@ -902,8 +946,40 @@ export default function TokenPage({ params }: { params: Promise<{ id: string }> 
     }
 
     const onTradeComplete = (e: Event) => {
-      const detail = (e as CustomEvent<{ mint?: string }>).detail;
-      if (detail?.mint === mintAddress) void refreshAfterTradeComplete();
+      const detail = (
+        e as CustomEvent<{
+          mint?: string;
+          source?: string;
+          side?: string;
+          sol_amount_raw?: string;
+          token_amount_raw?: string;
+        }>
+      ).detail;
+      if (detail?.mint !== mintAddress) return;
+      if (
+        detail.source === "bonding" &&
+        (detail.side === "buy" || detail.side === "sell") &&
+        detail.token_amount_raw
+      ) {
+        const su = solUsdRef.current;
+        setToken(prev => {
+          if (!prev || prev.mint !== mintAddress) return prev;
+          const patched = applyTokenMarketCapUsd(
+            applyBondingFillToToken(prev, {
+              side: detail.side as "buy" | "sell",
+              solAmountRaw: detail.sol_amount_raw || "0",
+              tokenAmountRaw: detail.token_amount_raw || "0",
+            }),
+            su
+          );
+          curveLockRef.current = {
+            until: Date.now() + 20_000,
+            virtualSol: patched.chainVirtualSolLamports || "",
+          };
+          return patched;
+        });
+      }
+      void refreshAfterTradeComplete();
     };
     window.addEventListener("tales:trade-complete", onTradeComplete);
     return () => {
