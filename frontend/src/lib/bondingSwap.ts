@@ -10,7 +10,7 @@ import {
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import { BN, type Program } from "@coral-xyz/anchor";
-import { INITIAL_VIRTUAL_SOL_LAMPORTS, TOTAL_FEE_BPS } from "@/types";
+import { TOTAL_FEE_BPS } from "@/types";
 import { priceSolFromRaw } from "@/lib/utils";
 import {
   calculateSolOut,
@@ -26,8 +26,8 @@ import {
   maxBuyGrossLamportsWithinInventory,
 } from "@/lib/bondingCurveQuote";
 
-/** Matches `create_token` initial virtual SOL. Re-exported from `@/types`. */
-export { INITIAL_VIRTUAL_SOL_LAMPORTS };
+/** Matches `create_token` initial virtual SOL (30 SOL). */
+export const INITIAL_VIRTUAL_SOL_LAMPORTS = "30000000000";
 /** Matches `VIRTUAL_TOKEN_RESERVE_INITIAL` on-chain. */
 export const INITIAL_VIRTUAL_TOKEN_RAW = "1073000191000000000";
 /** Matches `BONDING_CURVE_ALLOCATION` on-chain. */
